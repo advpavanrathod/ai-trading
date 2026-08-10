@@ -1,0 +1,897 @@
+import type { OiRow, OiSignal } from "../types";
+
+type Bias = "BULLISH" | "BEARISH" | "NEUTRAL";
+
+type MarketState =
+  | "STRONG_BULLISH"
+  | "WEAK_BULLISH"
+  | "STRONG_BEARISH"
+  | "WEAK_BEARISH"
+  | "MIXED"
+  | "WAIT";
+
+type Readiness = "WAIT" | "WATCH" | "READY";
+
+interface TradeReadinessResult {
+  readiness: Readiness;
+  reason: string;
+  confidence: number;
+
+  oneMinBias: Bias;
+  fiveMinBias: Bias;
+
+  ceBullish: number;
+  ceBearish: number;
+
+  peBullish: number;
+  peBearish: number;
+
+  timeframeAgreement: boolean;
+  optionChainAgreement: boolean;
+  atmAgreement: boolean;
+
+  weightedScore: number;
+  activeContracts: number;
+}
+
+/*
+===========================================================
+SIGNAL → NIFTY DIRECTION
+===========================================================
+
+CE:
+  LONG_BUILDUP   = Bullish
+  SHORT_COVERING = Bullish
+  SHORT_BUILDUP  = Bearish
+  LONG_UNWINDING = Bearish
+
+PE:
+  SHORT_BUILDUP  = Bullish
+  LONG_UNWINDING = Bullish
+  LONG_BUILDUP   = Bearish
+  SHORT_COVERING = Bearish
+
+Why?
+
+We are measuring the signal's implication for the
+UNDERLYING NIFTY, not simply the option premium.
+===========================================================
+*/
+
+function getSignalDirection(
+  optionType: "CE" | "PE",
+  signal: OiSignal
+): number {
+  if (
+    signal === "NEUTRAL" ||
+    signal === "PENDING" ||
+    signal === "NONE"
+  ) {
+    return 0;
+  }
+
+  if (optionType === "CE") {
+    if (
+      signal === "LONG_BUILDUP" ||
+      signal === "SHORT_COVERING"
+    ) {
+      return 1;
+    }
+
+    if (
+      signal === "SHORT_BUILDUP" ||
+      signal === "LONG_UNWINDING"
+    ) {
+      return -1;
+    }
+  }
+
+  if (optionType === "PE") {
+    if (
+      signal === "SHORT_BUILDUP" ||
+      signal === "LONG_UNWINDING"
+    ) {
+      return 1;
+    }
+
+    if (
+      signal === "LONG_BUILDUP" ||
+      signal === "SHORT_COVERING"
+    ) {
+      return -1;
+    }
+  }
+
+  return 0;
+}
+
+/*
+===========================================================
+STRIKE WEIGHT
+
+ATM       = 3.0
+±50       = 2.0
+±100      = 1.5
+±150      = 1.0
+outside   = ignored
+===========================================================
+*/
+
+function getStrikeWeight(
+  strike: number,
+  atmStrike: number | null
+): number {
+  if (atmStrike === null) {
+    return 1;
+  }
+
+  const distance = Math.abs(strike - atmStrike);
+
+  if (distance === 0) {
+    return 3;
+  }
+
+  if (distance <= 50) {
+    return 2;
+  }
+
+  if (distance <= 100) {
+    return 1.5;
+  }
+
+  if (distance <= 150) {
+    return 1;
+  }
+
+  return 0;
+}
+
+/*
+===========================================================
+TIMEFRAME BIAS
+
+Nearby strikes receive higher weight.
+
+5-minute signals are intentionally handled separately from
+1-minute signals because the 5M structure is more important.
+===========================================================
+*/
+
+function calculateTimeframeBias(
+  rows: OiRow[],
+  timeframe: "oneMin" | "fiveMin",
+  atmStrike: number | null
+): {
+  bias: Bias;
+  bullish: number;
+  bearish: number;
+  weightedBullish: number;
+  weightedBearish: number;
+  weightedScore: number;
+} {
+  let bullish = 0;
+  let bearish = 0;
+
+  let weightedBullish = 0;
+  let weightedBearish = 0;
+
+  for (const row of rows) {
+    const weight = getStrikeWeight(
+      row.strike,
+      atmStrike
+    );
+
+    if (weight <= 0) {
+      continue;
+    }
+
+    const signal =
+      timeframe === "oneMin"
+        ? row.oneMin.signal
+        : row.fiveMin.signal;
+
+    const direction = getSignalDirection(
+      row.optionType,
+      signal
+    );
+
+    if (direction > 0) {
+      bullish += 1;
+      weightedBullish += weight;
+    }
+
+    if (direction < 0) {
+      bearish += 1;
+      weightedBearish += weight;
+    }
+  }
+
+  let bias: Bias = "NEUTRAL";
+
+  if (weightedBullish > weightedBearish) {
+    bias = "BULLISH";
+  } else if (weightedBearish > weightedBullish) {
+    bias = "BEARISH";
+  }
+
+  return {
+    bias,
+    bullish,
+    bearish,
+    weightedBullish,
+    weightedBearish,
+    weightedScore:
+      weightedBullish - weightedBearish,
+  };
+}
+
+/*
+===========================================================
+OPTION CHAIN AGREEMENT
+
+CE + PE must support the same NIFTY direction.
+
+Only ATM ±150 is considered.
+===========================================================
+*/
+
+function calculateOptionChainAgreement(
+  rows: OiRow[],
+  overallBias: Bias,
+  atmStrike: number | null
+) {
+  let ceBullish = 0;
+  let ceBearish = 0;
+
+  let peBullish = 0;
+  let peBearish = 0;
+
+  let weightedBullish = 0;
+  let weightedBearish = 0;
+
+  for (const row of rows) {
+    const weight = getStrikeWeight(
+      row.strike,
+      atmStrike
+    );
+
+    if (weight <= 0) {
+      continue;
+    }
+
+    const direction = getSignalDirection(
+      row.optionType,
+      row.fiveMin.signal
+    );
+
+    if (direction > 0) {
+      weightedBullish += weight;
+    }
+
+    if (direction < 0) {
+      weightedBearish += weight;
+    }
+
+    if (row.optionType === "CE") {
+      if (direction > 0) {
+        ceBullish++;
+      }
+
+      if (direction < 0) {
+        ceBearish++;
+      }
+    }
+
+    if (row.optionType === "PE") {
+      if (direction > 0) {
+        peBullish++;
+      }
+
+      if (direction < 0) {
+        peBearish++;
+      }
+    }
+  }
+
+  let agreement = false;
+
+  if (overallBias === "BULLISH") {
+    agreement =
+      ceBullish > ceBearish &&
+      peBullish > peBearish;
+  }
+
+  if (overallBias === "BEARISH") {
+    agreement =
+      ceBearish > ceBullish &&
+      peBearish > peBullish;
+  }
+
+  return {
+    agreement,
+
+    ceBullish,
+    ceBearish,
+
+    peBullish,
+    peBearish,
+
+    weightedBullish,
+    weightedBearish,
+  };
+}
+
+/*
+===========================================================
+ATM CONFIRMATION
+===========================================================
+*/
+
+function calculateAtmAgreement(
+  rows: OiRow[],
+  overallBias: Bias,
+  atmStrike: number | null
+): boolean {
+  if (
+    atmStrike === null ||
+    overallBias === "NEUTRAL"
+  ) {
+    return false;
+  }
+
+  const atmRows = rows.filter(
+    (row) => row.strike === atmStrike
+  );
+
+  if (atmRows.length === 0) {
+    return false;
+  }
+
+  let bullish = 0;
+  let bearish = 0;
+
+  for (const row of atmRows) {
+    const direction = getSignalDirection(
+      row.optionType,
+      row.fiveMin.signal
+    );
+
+    if (direction > 0) {
+      bullish++;
+    }
+
+    if (direction < 0) {
+      bearish++;
+    }
+  }
+
+  if (overallBias === "BULLISH") {
+    return bullish > bearish;
+  }
+
+  if (overallBias === "BEARISH") {
+    return bearish > bullish;
+  }
+
+  return false;
+}
+
+/*
+===========================================================
+FINAL READINESS CALCULATION
+===========================================================
+*/
+
+export function calculateTradeReadiness(
+  rows: OiRow[],
+  overallBias: Bias,
+  marketState: MarketState,
+  confidence: number,
+  atmStrike: number | null
+): TradeReadinessResult {
+  const oneMin = calculateTimeframeBias(
+    rows,
+    "oneMin",
+    atmStrike
+  );
+
+  const fiveMin = calculateTimeframeBias(
+    rows,
+    "fiveMin",
+    atmStrike
+  );
+
+  /*
+  ---------------------------------------------------------
+  CONDITION 1 — TIMEFRAME AGREEMENT
+  ---------------------------------------------------------
+  */
+
+  const timeframeAgreement =
+    overallBias !== "NEUTRAL" &&
+    oneMin.bias === overallBias &&
+    fiveMin.bias === overallBias;
+
+  /*
+  ---------------------------------------------------------
+  CONDITION 2 — OPTION CHAIN AGREEMENT
+  ---------------------------------------------------------
+  */
+
+  const chain =
+    calculateOptionChainAgreement(
+      rows,
+      overallBias,
+      atmStrike
+    );
+
+  /*
+  ---------------------------------------------------------
+  CONDITION 3 — ATM AGREEMENT
+  ---------------------------------------------------------
+  */
+
+  const atmAgreement =
+    calculateAtmAgreement(
+      rows,
+      overallBias,
+      atmStrike
+    );
+
+  /*
+  ---------------------------------------------------------
+  WEIGHTED MARKET SCORE
+  ---------------------------------------------------------
+  5M receives more importance than 1M.
+
+  This score is NOT the same as the Overall Bias score.
+  It is used only to judge readiness.
+  ---------------------------------------------------------
+  */
+
+  const weightedScore =
+    fiveMin.weightedScore * 2 +
+    oneMin.weightedScore;
+
+  const activeContracts =
+    rows.filter((row) => {
+      const one =
+        row.oneMin.signal;
+
+      const five =
+        row.fiveMin.signal;
+
+      return (
+        one !== "NEUTRAL" &&
+        one !== "PENDING" &&
+        one !== "NONE"
+      ) || (
+        five !== "NEUTRAL" &&
+        five !== "PENDING" &&
+        five !== "NONE"
+      );
+    }).length;
+
+  /*
+  =========================================================
+  HARD WAIT CONDITIONS
+  =========================================================
+  */
+
+  if (
+    overallBias === "NEUTRAL" ||
+    confidence < 35
+  ) {
+    return {
+      readiness: "WAIT",
+      reason:
+        "Directional bias is too weak.",
+      confidence,
+
+      oneMinBias: oneMin.bias,
+      fiveMinBias: fiveMin.bias,
+
+      ceBullish: chain.ceBullish,
+      ceBearish: chain.ceBearish,
+
+      peBullish: chain.peBullish,
+      peBearish: chain.peBearish,
+
+      timeframeAgreement,
+      optionChainAgreement:
+        chain.agreement,
+      atmAgreement,
+
+      weightedScore,
+      activeContracts,
+    };
+  }
+
+  /*
+  ---------------------------------------------------------
+  MARKET STATE WAIT
+  ---------------------------------------------------------
+  */
+
+  if (marketState === "WAIT") {
+    return {
+      readiness: "WAIT",
+      reason:
+        "1-minute and 5-minute signals are conflicting.",
+      confidence,
+
+      oneMinBias: oneMin.bias,
+      fiveMinBias: fiveMin.bias,
+
+      ceBullish: chain.ceBullish,
+      ceBearish: chain.ceBearish,
+
+      peBullish: chain.peBullish,
+      peBearish: chain.peBearish,
+
+      timeframeAgreement,
+      optionChainAgreement:
+        chain.agreement,
+      atmAgreement,
+
+      weightedScore,
+      activeContracts,
+    };
+  }
+
+  /*
+  =========================================================
+  STRONG READY
+  =========================================================
+
+  ALL major confirmations required:
+
+  ✓ Confidence >= 70
+  ✓ 1M agrees
+  ✓ 5M agrees
+  ✓ CE agrees
+  ✓ PE agrees
+  ✓ ATM agrees
+  ✓ enough active contracts
+  =========================================================
+  */
+
+  if (
+    confidence >= 70 &&
+    timeframeAgreement &&
+    chain.agreement &&
+    atmAgreement &&
+    activeContracts >= 4
+  ) {
+    return {
+      readiness: "READY",
+      reason:
+        "Strong directional alignment across 1M, 5M, CE/PE and ATM.",
+      confidence,
+
+      oneMinBias: oneMin.bias,
+      fiveMinBias: fiveMin.bias,
+
+      ceBullish: chain.ceBullish,
+      ceBearish: chain.ceBearish,
+
+      peBullish: chain.peBullish,
+      peBearish: chain.peBearish,
+
+      timeframeAgreement,
+      optionChainAgreement:
+        chain.agreement,
+      atmAgreement,
+
+      weightedScore,
+      activeContracts,
+    };
+  }
+
+  /*
+  =========================================================
+  WATCH
+
+  Bias exists but one or more confirmations are missing.
+  =========================================================
+  */
+
+  let reason =
+    "Directional bias exists, but confirmation is incomplete.";
+
+  if (!timeframeAgreement) {
+    reason =
+      "Waiting for 1M and 5M timeframe alignment.";
+  } else if (!chain.agreement) {
+    reason =
+      "Waiting for CE/PE option-chain agreement.";
+  } else if (!atmAgreement) {
+    reason =
+      "Waiting for ATM confirmation.";
+  } else if (confidence < 70) {
+    reason =
+      "Bias is aligned but confidence is below 70%.";
+  } else if (activeContracts < 4) {
+    reason =
+      "Not enough active contracts for confirmation.";
+  }
+
+  return {
+    readiness: "WATCH",
+    reason,
+    confidence,
+
+    oneMinBias: oneMin.bias,
+    fiveMinBias: fiveMin.bias,
+
+    ceBullish: chain.ceBullish,
+    ceBearish: chain.ceBearish,
+
+    peBullish: chain.peBullish,
+    peBearish: chain.peBearish,
+
+    timeframeAgreement,
+    optionChainAgreement:
+      chain.agreement,
+    atmAgreement,
+
+    weightedScore,
+    activeContracts,
+  };
+}
+
+/*
+===========================================================
+READINESS BADGE
+===========================================================
+*/
+
+function ReadinessBadge({
+  readiness,
+}: {
+  readiness: Readiness;
+}) {
+  const config = {
+    WAIT: {
+      label: "🔴 WAIT",
+      background: "#842029",
+      color: "#f8d7da",
+    },
+
+    WATCH: {
+      label: "🟡 WATCH",
+      background: "#664d03",
+      color: "#fff3cd",
+    },
+
+    READY: {
+      label: "🟢 READY",
+      background: "#0f5132",
+      color: "#d1e7dd",
+    },
+  }[readiness];
+
+  return (
+    <span
+      style={{
+        display: "inline-block",
+        padding: "7px 16px",
+        borderRadius: 6,
+        fontSize: 17,
+        fontWeight: 700,
+        backgroundColor: config.background,
+        color: config.color,
+      }}
+    >
+      {config.label}
+    </span>
+  );
+}
+
+/*
+===========================================================
+CHECK COMPONENT
+===========================================================
+*/
+
+function Check({
+  label,
+  value,
+}: {
+  label: string;
+  value: boolean;
+}) {
+  return (
+    <span
+      style={{
+        color: value
+          ? "#d1e7dd"
+          : "#adb5bd",
+        fontWeight: 600,
+      }}
+    >
+      {value ? "✓" : "○"} {label}
+    </span>
+  );
+}
+
+/*
+===========================================================
+TRADE READINESS COMPONENT
+===========================================================
+*/
+
+export function TradeReadiness({
+  rows,
+  overallBias,
+  marketState,
+  confidence,
+  atmStrike,
+}: {
+  rows: OiRow[];
+  overallBias: Bias;
+  marketState: MarketState;
+  confidence: number;
+  atmStrike: number | null;
+}) {
+  const result =
+    calculateTradeReadiness(
+      rows,
+      overallBias,
+      marketState,
+      confidence,
+      atmStrike
+    );
+
+  return (
+    <div
+      style={{
+        marginBottom: 16,
+        padding: 18,
+        borderRadius: 10,
+        border: "1px solid #343a40",
+        backgroundColor: "#17191c",
+        color: "#e9ecef",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 20,
+          flexWrap: "wrap",
+        }}
+      >
+        <div>
+          <div
+            style={{
+              fontSize: 13,
+              color: "#adb5bd",
+              marginBottom: 6,
+            }}
+          >
+            TRADE READINESS
+          </div>
+
+          <ReadinessBadge
+            readiness={result.readiness}
+          />
+        </div>
+
+        <div
+          style={{
+            fontSize: 14,
+            color: "#adb5bd",
+            maxWidth: 650,
+          }}
+        >
+          {result.reason}
+        </div>
+      </div>
+
+      <div
+        style={{
+          marginTop: 16,
+          paddingTop: 12,
+          borderTop: "1px solid #343a40",
+          display: "flex",
+          gap: 24,
+          flexWrap: "wrap",
+          fontSize: 13,
+        }}
+      >
+        <Check
+          label={`1M ${result.oneMinBias}`}
+          value={
+            result.oneMinBias ===
+            overallBias
+          }
+        />
+
+        <Check
+          label={`5M ${result.fiveMinBias}`}
+          value={
+            result.fiveMinBias ===
+            overallBias
+          }
+        />
+
+        <Check
+          label="CE/PE aligned"
+          value={
+            result.optionChainAgreement
+          }
+        />
+
+        <Check
+          label="ATM confirms"
+          value={result.atmAgreement}
+        />
+
+        <span
+          style={{
+            color: "#adb5bd",
+          }}
+        >
+          Confidence:{" "}
+          <strong
+            style={{
+              color: "#e9ecef",
+            }}
+          >
+            {result.confidence}%
+          </strong>
+        </span>
+
+        <span
+          style={{
+            color: "#adb5bd",
+          }}
+        >
+          Active:{" "}
+          <strong
+            style={{
+              color: "#e9ecef",
+            }}
+          >
+            {result.activeContracts}
+          </strong>
+        </span>
+
+        <span
+          style={{
+            color: "#adb5bd",
+          }}
+        >
+          Weighted Score:{" "}
+          <strong
+            style={{
+              color:
+                result.weightedScore > 0
+                  ? "#75b798"
+                  : result.weightedScore < 0
+                  ? "#ea868f"
+                  : "#e9ecef",
+            }}
+          >
+            {result.weightedScore > 0
+              ? `+${result.weightedScore.toFixed(1)}`
+              : result.weightedScore.toFixed(1)}
+          </strong>
+        </span>
+      </div>
+
+      <div
+        style={{
+          marginTop: 12,
+          fontSize: 12,
+          color: "#868e96",
+        }}
+      >
+        READY = structural alignment only. Wait for
+        price-action/entry confirmation before placing a trade.
+      </div>
+    </div>
+  );
+}

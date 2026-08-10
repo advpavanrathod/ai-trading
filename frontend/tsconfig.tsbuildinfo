@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/historyTypes.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/HistoryPanel.tsx","./src/components/OiTable.tsx","./src/components/SignalBadge.tsx","./src/hooks/useOiSocket.ts"],"version":"5.9.3"}
