@@ -93,15 +93,17 @@ function signalDirection(
 }
 
 /*
- * ATM gets maximum importance.
+ * MASTER STRIKE WEIGHT
  *
- * ATM       = 1.00
- * ±50       = 0.90
- * ±100      = 0.75
- * ±150      = 0.60
- * farther   = 0.40
- */
-function getStrikeWeight(
+ * ATM       = 3.00
+ * ATM ±50   = 2.00
+ * ATM ±100  = 1.50
+ * ATM ±150  = 1.00
+ * farther   = 0
+ *
+ * ATM receives maximum importance.
+ * Distant strikes are excluded from directional scoring.
+ */function getStrikeWeight(
   strike: number,
   atmStrike: number | null
 ): number {
@@ -111,23 +113,28 @@ function getStrikeWeight(
 
   const distance = Math.abs(strike - atmStrike);
 
+  // ATM = maximum importance
   if (distance === 0) {
-    return 1.0;
+    return 3;
   }
 
+  // ATM ±50
   if (distance <= 50) {
-    return 0.9;
+    return 2;
   }
 
+  // ATM ±100
   if (distance <= 100) {
-    return 0.75;
+    return 1.5;
   }
 
+  // ATM ±150
   if (distance <= 150) {
-    return 0.6;
+    return 1;
   }
 
-  return 0.4;
+  // Ignore distant strikes
+  return 0;
 }
 
 function getMarketState(
@@ -205,76 +212,107 @@ export function calculateOverallNiftyBias(
   let fiveMinMaxScore = 0;
 
   for (const row of rows) {
-    const strikeWeight = getStrikeWeight(
-      row.strike,
-      atmStrike
-    );
+  const strikeWeight = getStrikeWeight(
+    row.strike,
+    atmStrike
+  );
 
-    /*
-     * ================================
-     * 1 MINUTE — 40%
-     * ================================
-     */
-    const oneMinDirection = signalDirection(
-      row.optionType,
-      row.oneMin.signal
-    );
-
-    if (oneMinDirection !== 0) {
-      const weight = strikeWeight * 0.4;
-
-      score += oneMinDirection * weight;
-      maxScore += weight;
-
-      oneMinScore += oneMinDirection * weight;
-      oneMinMaxScore += weight;
-
-      if (oneMinDirection > 0) {
-        bullishPoints += weight;
-        bullishContracts += 1;
-      } else {
-        bearishPoints += weight;
-        bearishContracts += 1;
-      }
-
-      activeContracts += 1;
-    }
-
-    /*
-     * ================================
-     * 5 MINUTE — 60%
-     * ================================
-     */
-    const fiveMinDirection = signalDirection(
-      row.optionType,
-      row.fiveMin.signal
-    );
-
-    if (fiveMinDirection !== 0) {
-      const weight = strikeWeight * 0.6;
-
-      score += fiveMinDirection * weight;
-      maxScore += weight;
-
-      fiveMinScore += fiveMinDirection * weight;
-      fiveMinMaxScore += weight;
-
-      if (fiveMinDirection > 0) {
-        bullishPoints += weight;
-        bullishContracts += 1;
-      } else {
-        bearishPoints += weight;
-        bearishContracts += 1;
-      }
-
-      activeContracts += 1;
-    }
+  // Ignore strikes outside ATM ±150
+  if (strikeWeight <= 0) {
+    continue;
   }
+
+  /*
+   * ============================================================
+   * MASTER WEIGHTING
+   *
+   * Strike weight:
+   * ATM       = 3.00
+   * ATM ±50   = 2.00
+   * ATM ±100  = 1.50
+   * ATM ±150  = 1.00
+   *
+   * Timeframe weight:
+   * 1M = 40%
+   * 5M = 60%
+   *
+   * IMPORTANT:
+   * The maximum possible score is counted even when a signal
+   * is missing. This prevents missing data from artificially
+   * increasing confidence.
+   * ============================================================
+   */
+
+  const oneMinWeight = strikeWeight * 0.40;
+  const fiveMinWeight = strikeWeight * 0.60;
+
+  /*
+   * ------------------------------------------------------------
+   * 1 MINUTE — 40%
+   * ------------------------------------------------------------
+   */
+
+  oneMinMaxScore += oneMinWeight;
+
+  const oneMinDirection = signalDirection(
+    row.optionType,
+    row.oneMin.signal
+  );
+
+  if (oneMinDirection !== 0) {
+    oneMinScore +=
+      oneMinDirection * oneMinWeight;
+
+    score +=
+      oneMinDirection * oneMinWeight;
+
+    if (oneMinDirection > 0) {
+      bullishPoints += oneMinWeight;
+      bullishContracts += 1;
+    } else {
+      bearishPoints += oneMinWeight;
+      bearishContracts += 1;
+    }
+
+    activeContracts += 1;
+  }
+
+  /*
+   * ------------------------------------------------------------
+   * 5 MINUTE — 60%
+   * ------------------------------------------------------------
+   */
+
+  fiveMinMaxScore += fiveMinWeight;
+
+  const fiveMinDirection = signalDirection(
+    row.optionType,
+    row.fiveMin.signal
+  );
+
+  if (fiveMinDirection !== 0) {
+    fiveMinScore +=
+      fiveMinDirection * fiveMinWeight;
+
+    score +=
+      fiveMinDirection * fiveMinWeight;
+
+    if (fiveMinDirection > 0) {
+      bullishPoints += fiveMinWeight;
+      bullishContracts += 1;
+    } else {
+      bearishPoints += fiveMinWeight;
+      bearishContracts += 1;
+    }
+
+    activeContracts += 1;
+  }
+}
 
   /*
    * No signals yet.
    */
-  if (maxScore === 0) {
+  if (activeContracts === 0) {
     return {
       bias: "NEUTRAL",
       confidence: 0,
@@ -299,6 +337,21 @@ export function calculateOverallNiftyBias(
     };
   }
 
+  /*
+ * ============================================================
+ * TOTAL THEORETICAL SCORE
+ *
+ * 1M = 40%
+ * 5M = 60%
+ *
+ * maxScore represents the full scoring capacity,
+ * not only the contracts that currently have signals.
+ * ============================================================
+ */
+
+maxScore =
+  oneMinMaxScore +
+  fiveMinMaxScore;
   /*
    * Overall confidence.
    */

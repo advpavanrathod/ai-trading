@@ -11,6 +11,23 @@ from typing import Any, Iterable
 ONE_MINUTE_SECONDS = 60.0
 FIVE_MINUTE_SECONDS = 300.0
 
+# ------------------------------------------------------------
+# Dynamic option-chain readiness coverage
+#
+# The option-chain universe can change when ATM moves.
+# A newly introduced contract may have only a few seconds
+# of history while the established contracts already have
+# sufficient history.
+#
+# We therefore do NOT allow one new contract to reset the
+# entire readiness calculation.
+#
+# At least 80% of the tracked contracts must support the
+# effective history level.
+# ------------------------------------------------------------
+
+READINESS_COVERAGE_PERCENT = 80.0
+
 
 # ============================================================
 # READINESS STATES
@@ -30,7 +47,6 @@ class TimeframeReadiness:
 class DataReadinessResult:
     one_minute: TimeframeReadiness
     five_minute: TimeframeReadiness
-
     overall_state: str
     fully_ready: bool
 
@@ -168,28 +184,88 @@ def _minimum_history_seconds(
     states: Iterable[Any],
 ) -> float:
     """
-    Determine the common history available across the tracked
-    contracts.
+    Determine the effective historical time available across
+    the currently tracked option contracts.
 
-    We deliberately use the MINIMUM history.
+    IMPORTANT:
 
-    Why?
+    The option-chain universe can change when ATM moves.
 
-    Because the 5-minute engine should not be declared ready
-    if some contracts still lack sufficient historical data.
+    Example:
+
+        14 tracked contracts
+
+        12 contracts -> 300 seconds
+         2 contracts -> 15 seconds
+
+    A strict min() would produce:
+
+        15 seconds
+
+    That would incorrectly reset the entire dashboard.
+
+    Instead, we use an 80% coverage rule.
+
+    For 14 contracts:
+
+        80% coverage = 12 contracts
+
+    Therefore the effective history is based on the
+    12th-most-mature contract.
+
+    This allows newly introduced contracts to warm up without
+    resetting the established analysis universe.
+
+    The rule is deliberately conservative: at least 80% of the
+    tracked contracts must support the effective history level.
     """
 
     histories: list[float] = []
 
     for state in states:
-        histories.append(
-            get_history_seconds(state)
-        )
+        history_seconds = get_history_seconds(state)
+
+        if history_seconds >= 0:
+            histories.append(history_seconds)
 
     if not histories:
         return 0.0
 
-    return min(histories)
+    # --------------------------------------------------------
+    # Sort strongest / most mature histories first.
+    # --------------------------------------------------------
+
+    mature_histories = sorted(
+        histories,
+        reverse=True,
+    )
+
+    # --------------------------------------------------------
+    # Calculate how many contracts are required to satisfy
+    # the coverage threshold.
+    #
+    # Ceiling behaviour:
+    #
+    # 14 × 80% = 11.2 -> 12
+    # 13 × 80% = 10.4 -> 11
+    # 10 × 80% = 8
+    # --------------------------------------------------------
+
+    required_count = max(
+        1,
+        int(
+            len(mature_histories)
+            * READINESS_COVERAGE_PERCENT
+            / 100.0
+            + 0.999999
+        ),
+    )
+
+    effective_index = required_count - 1
+
+    return mature_histories[
+        effective_index
+    ]
 
 
 # ============================================================
@@ -210,17 +286,55 @@ def calculate_data_readiness(
     This function is completely offline.
 
     It does NOT:
+
         - call a broker
         - call an API
         - access NIFTY
         - access the internet
+
+    Dynamic option-chain behaviour:
+
+        Newly introduced contracts are allowed to warm up
+        without immediately resetting the established
+        readiness of the whole tracked universe.
     """
 
     states = list(states)
 
+    # --------------------------------------------------------
+    # No tracked contracts
+    # --------------------------------------------------------
+
+    if not states:
+        one_minute = _calculate_timeframe_readiness(
+            0.0,
+            ONE_MINUTE_SECONDS,
+        )
+
+        five_minute = _calculate_timeframe_readiness(
+            0.0,
+            FIVE_MINUTE_SECONDS,
+        )
+
+        return DataReadinessResult(
+            one_minute=one_minute,
+            five_minute=five_minute,
+            overall_state="NO_DATA",
+            fully_ready=False,
+        )
+
+    # --------------------------------------------------------
+    # Effective history across the established contract
+    # coverage.
+    # --------------------------------------------------------
+
     available_seconds = _minimum_history_seconds(
         states
     )
+
+    # --------------------------------------------------------
+    # Calculate timeframe readiness
+    # --------------------------------------------------------
 
     one_minute = _calculate_timeframe_readiness(
         available_seconds,
@@ -232,10 +346,11 @@ def calculate_data_readiness(
         FIVE_MINUTE_SECONDS,
     )
 
-    if not states:
-        overall_state = "NO_DATA"
+    # --------------------------------------------------------
+    # Overall readiness state
+    # --------------------------------------------------------
 
-    elif not one_minute.ready:
+    if not one_minute.ready:
         overall_state = "COLLECTING"
 
     elif not five_minute.ready:

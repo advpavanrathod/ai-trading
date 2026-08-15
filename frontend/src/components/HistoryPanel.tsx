@@ -155,25 +155,69 @@ export function HistoryPanel() {
             <thead>
               <tr style={{ borderBottom: "1px solid #495057", textAlign: "left" }}>
                 <th style={cellStyle}>Time</th>
-                <th style={cellStyle}>Close</th>
-                <th style={cellStyle}>OI</th>
-                <th style={cellStyle}>ΔOI</th>
-                <th style={cellStyle}>Signal</th>
+                  <th style={cellStyle}>Close</th>
+                  <th style={cellStyle}>Price Δ</th>
+                  <th style={cellStyle}>Volume</th>
+                  <th style={cellStyle}>OI</th>
+                  <th style={cellStyle}>OI Δ</th>
+                  <th style={cellStyle}>OI Δ%</th>
+                  <th style={cellStyle}>Writer OI</th>
+                  <th style={cellStyle}>Signal</th>
               </tr>
             </thead>
             <tbody>
-              {result.rows.map((row) => (
-                <tr key={row.timestamp} style={{ borderBottom: "1px solid #2b2f33" }}>
-                  <td style={cellStyle}>{row.timestamp}</td>
-                  <td style={cellStyle}>{row.close}</td>
-                  <td style={cellStyle}>{row.oi?.toLocaleString() ?? "—"}</td>
-                  <td style={cellStyle}>{row.oi_change.toLocaleString()}</td>
-                  <td style={cellStyle}>
-                    <SignalBadge signal={row.oi_signal as OiSignal} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
+  {result.rows.map((row) => (
+    <tr
+      key={row.timestamp}
+      style={{
+        borderBottom: "1px solid #2b2f33",
+      }}
+    >
+      <td style={cellStyle}>
+        {row.timestamp}
+      </td>
+
+      <td style={cellStyle}>
+        {row.close}
+      </td>
+
+      <td style={cellStyle}>
+        {row.price_change > 0 ? "+" : ""}
+        {row.price_change.toFixed(2)}
+      </td>
+
+      <td style={cellStyle}>
+        {row.volume.toLocaleString()}
+      </td>
+
+      <td style={cellStyle}>
+        {row.oi?.toLocaleString() ?? "-"}
+      </td>
+
+      <td style={cellStyle}>
+        {row.oi_change > 0 ? "+" : ""}
+        {row.oi_change.toLocaleString()}
+      </td>
+
+      <td style={cellStyle}>
+        {row.oi_change_pct > 0 ? "+" : ""}
+        {row.oi_change_pct.toFixed(2)}%
+      </td>
+
+      <td style={cellStyle}>
+        {row.writer_oi_change > 0
+          ? row.writer_oi_change.toLocaleString()
+          : "-"}
+      </td>
+
+      <td style={cellStyle}>
+        <SignalBadge
+          signal={row.oi_signal as OiSignal}
+        />
+      </td>
+    </tr>
+  ))}
+</tbody>
           </table>
         </div>
       )}

@@ -74,6 +74,7 @@ def _calculate_writer_oi(data):
         if i == 0:
             data[i]["price_change"] = 0
             data[i]["oi_change"] = 0
+            data[i]["oi_change_pct"] = 0
             data[i]["writer_oi_change"] = 0
             data[i]["oi_signal"] = "NONE"
             continue
@@ -81,9 +82,20 @@ def _calculate_writer_oi(data):
         price_change = data[i]["close"] - data[i - 1]["close"]
         oi_change = data[i]["oi"] - data[i - 1]["oi"]
 
+        previous_oi = data[i - 1]["oi"]
+
+        if previous_oi != 0:
+            oi_change_pct = (oi_change / previous_oi) * 100
+        else:
+            oi_change_pct = 0
+
         data[i]["price_change"] = round(price_change, 2)
         data[i]["oi_change"] = oi_change
-        data[i]["writer_oi_change"] = oi_change if (price_change < 0 and oi_change > 0) else 0
+        data[i]["oi_change_pct"] = round(oi_change_pct, 2)
+
+        data[i]["writer_oi_change"] = (
+            oi_change if (price_change < 0 and oi_change > 0) else 0
+        )
 
         if price_change > 0 and oi_change > 0:
             data[i]["oi_signal"] = "LONG_BUILDUP"

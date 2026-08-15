@@ -1,4 +1,5 @@
 import type { OiRow, OiSignal } from "../types";
+import type { PriceActionResult } from "./priceActionEngine";
 
 type Bias = "BULLISH" | "BEARISH" | "NEUTRAL";
 
@@ -29,6 +30,7 @@ interface TradeReadinessResult {
   timeframeAgreement: boolean;
   optionChainAgreement: boolean;
   atmAgreement: boolean;
+  priceActionConfirmed: boolean;
 
   weightedScore: number;
   activeContracts: number;
@@ -168,6 +170,7 @@ function calculateTimeframeBias(
   weightedBullish: number;
   weightedBearish: number;
   weightedScore: number;
+  strength: number;
 } {
   let bullish = 0;
   let bearish = 0;
@@ -214,6 +217,18 @@ function calculateTimeframeBias(
     bias = "BEARISH";
   }
 
+    const totalWeighted =
+  weightedBullish + weightedBearish;
+
+    const strength =
+      totalWeighted > 0
+    ? Math.round(
+        (Math.abs(weightedBullish - weightedBearish) /
+          totalWeighted) *
+          100
+      )
+    : 0;
+
   return {
     bias,
     bullish,
@@ -222,6 +237,7 @@ function calculateTimeframeBias(
     weightedBearish,
     weightedScore:
       weightedBullish - weightedBearish,
+    strength,
   };
 }
 
@@ -245,6 +261,12 @@ function calculateOptionChainAgreement(
 
   let peBullish = 0;
   let peBearish = 0;
+
+  let ceWeightedBullish = 0;
+  let ceWeightedBearish = 0;
+
+  let peWeightedBullish = 0;
+  let peWeightedBearish = 0;
 
   let weightedBullish = 0;
   let weightedBearish = 0;
@@ -273,52 +295,61 @@ function calculateOptionChainAgreement(
     }
 
     if (row.optionType === "CE") {
-      if (direction > 0) {
-        ceBullish++;
-      }
-
-      if (direction < 0) {
-        ceBearish++;
-      }
-    }
-
-    if (row.optionType === "PE") {
-      if (direction > 0) {
-        peBullish++;
-      }
-
-      if (direction < 0) {
-        peBearish++;
-      }
-    }
+  if (direction > 0) {
+    ceBullish++;
+    ceWeightedBullish += weight;
   }
 
-  let agreement = false;
+  if (direction < 0) {
+    ceBearish++;
+    ceWeightedBearish += weight;
+  }
+}
+    if (row.optionType === "PE") {
+  if (direction > 0) {
+    peBullish++;
+    peWeightedBullish += weight;
+  }
+
+    if (direction < 0) {
+    peBearish++;
+    peWeightedBearish += weight;
+  }
+}  // closes PE block
+}  // closes for (const row of rows)
+
+let agreement = false;
 
   if (overallBias === "BULLISH") {
-    agreement =
-      ceBullish > ceBearish &&
-      peBullish > peBearish;
-  }
+  agreement =
+    ceWeightedBullish > ceWeightedBearish &&
+    peWeightedBullish > peWeightedBearish;
+}
 
-  if (overallBias === "BEARISH") {
-    agreement =
-      ceBearish > ceBullish &&
-      peBearish > peBullish;
-  }
+if (overallBias === "BEARISH") {
+  agreement =
+    ceWeightedBearish > ceWeightedBullish &&
+    peWeightedBearish > peWeightedBullish;
+}
 
   return {
-    agreement,
+  agreement,
 
-    ceBullish,
-    ceBearish,
+  ceBullish,
+  ceBearish,
 
-    peBullish,
-    peBearish,
+  peBullish,
+  peBearish,
 
-    weightedBullish,
-    weightedBearish,
-  };
+  ceWeightedBullish,
+  ceWeightedBearish,
+
+  peWeightedBullish,
+  peWeightedBearish,
+
+  weightedBullish,
+  weightedBearish,
+};
 }
 
 /*
@@ -382,12 +413,13 @@ FINAL READINESS CALCULATION
 ===========================================================
 */
 
-export function calculateTradeReadiness(
+function calculateTradeReadiness(
   rows: OiRow[],
   overallBias: Bias,
   marketState: MarketState,
   confidence: number,
-  atmStrike: number | null
+  atmStrike: number | null,
+  priceAction: PriceActionResult
 ): TradeReadinessResult {
   const oneMin = calculateTimeframeBias(
     rows,
@@ -401,6 +433,8 @@ export function calculateTradeReadiness(
     atmStrike
   );
 
+  const MIN_TIMEFRAME_STRENGTH = 60;
+
   /*
   ---------------------------------------------------------
   CONDITION 1 — TIMEFRAME AGREEMENT
@@ -408,9 +442,11 @@ export function calculateTradeReadiness(
   */
 
   const timeframeAgreement =
-    overallBias !== "NEUTRAL" &&
-    oneMin.bias === overallBias &&
-    fiveMin.bias === overallBias;
+  overallBias !== "NEUTRAL" &&
+  oneMin.bias === overallBias &&
+  fiveMin.bias === overallBias &&
+  oneMin.strength >= MIN_TIMEFRAME_STRENGTH &&
+  fiveMin.strength >= MIN_TIMEFRAME_STRENGTH;
 
   /*
   ---------------------------------------------------------
@@ -440,6 +476,19 @@ export function calculateTradeReadiness(
 
   /*
   ---------------------------------------------------------
+  PRICE ACTION CONFIRMATION
+  ---------------------------------------------------------
+  Price action is the final directional confirmation.
+  Structural OI alignment alone is not enough.
+  ---------------------------------------------------------
+  */
+
+  const priceActionConfirmed =
+    priceAction.status === "CONFIRMED" &&
+    priceAction.bias === overallBias;
+
+  /*
+  ---------------------------------------------------------
   WEIGHTED MARKET SCORE
   ---------------------------------------------------------
   5M receives more importance than 1M.
@@ -450,8 +499,8 @@ export function calculateTradeReadiness(
   */
 
   const weightedScore =
-    fiveMin.weightedScore * 2 +
-    oneMin.weightedScore;
+  oneMin.weightedScore * 0.4 +
+  fiveMin.weightedScore * 0.6;
 
   const activeContracts =
     rows.filter((row) => {
@@ -502,6 +551,8 @@ export function calculateTradeReadiness(
         chain.agreement,
       atmAgreement,
 
+      priceActionConfirmed,
+
       weightedScore,
       activeContracts,
     };
@@ -534,6 +585,8 @@ export function calculateTradeReadiness(
         chain.agreement,
       atmAgreement,
 
+      priceActionConfirmed,
+
       weightedScore,
       activeContracts,
     };
@@ -552,6 +605,7 @@ export function calculateTradeReadiness(
   ✓ CE agrees
   ✓ PE agrees
   ✓ ATM agrees
+  ✓ Price Action confirms
   ✓ enough active contracts
   =========================================================
   */
@@ -561,12 +615,14 @@ export function calculateTradeReadiness(
     timeframeAgreement &&
     chain.agreement &&
     atmAgreement &&
-    activeContracts >= 4
+    activeContracts >= 4 &&
+    priceActionConfirmed
   ) {
     return {
       readiness: "READY",
       reason:
-        "Strong directional alignment across 1M, 5M, CE/PE and ATM.",
+        "Strong directional alignment across 1M, 5M, CE/PE, ATM and price action.",
+
       confidence,
 
       oneMinBias: oneMin.bias,
@@ -583,6 +639,8 @@ export function calculateTradeReadiness(
         chain.agreement,
       atmAgreement,
 
+      priceActionConfirmed,
+
       weightedScore,
       activeContracts,
     };
@@ -597,24 +655,29 @@ export function calculateTradeReadiness(
   */
 
   let reason =
-    "Directional bias exists, but confirmation is incomplete.";
+  "Directional bias exists, but confirmation is incomplete.";
 
-  if (!timeframeAgreement) {
+if (!priceActionConfirmed) {
+  if (overallBias === "BULLISH") {
     reason =
-      "Waiting for 1M and 5M timeframe alignment.";
-  } else if (!chain.agreement) {
+      "WAIT — Bullish bias exists, but NIFTY price action has not confirmed the upside move.";
+  } else if (overallBias === "BEARISH") {
     reason =
-      "Waiting for CE/PE option-chain agreement.";
-  } else if (!atmAgreement) {
-    reason =
-      "Waiting for ATM confirmation.";
-  } else if (confidence < 70) {
-    reason =
-      "Bias is aligned but confidence is below 70%.";
-  } else if (activeContracts < 4) {
-    reason =
-      "Not enough active contracts for confirmation.";
+      "WAIT — Bearish bias exists, but NIFTY price action has not confirmed the downside move.";
   }
+} else if (!timeframeAgreement) {
+  reason =
+    "WAIT — 1M and 5M timeframe signals are not sufficiently aligned.";
+} else if (!chain.agreement) {
+  reason =
+    "WAIT — CE/PE option-chain confirmation is incomplete.";
+} else if (!atmAgreement) {
+  reason =
+    "WAIT — ATM confirmation is incomplete.";
+} else if (activeContracts < 4) {
+  reason =
+    "WAIT — Not enough active option contracts are confirming the setup.";
+}
 
   return {
     readiness: "WATCH",
@@ -634,6 +697,8 @@ export function calculateTradeReadiness(
     optionChainAgreement:
       chain.agreement,
     atmAgreement,
+
+    priceActionConfirmed,
 
     weightedScore,
     activeContracts,
@@ -727,21 +792,24 @@ export function TradeReadiness({
   marketState,
   confidence,
   atmStrike,
+  priceAction,
 }: {
   rows: OiRow[];
   overallBias: Bias;
   marketState: MarketState;
   confidence: number;
   atmStrike: number | null;
+  priceAction: PriceActionResult;
 }) {
   const result =
-    calculateTradeReadiness(
-      rows,
-      overallBias,
-      marketState,
-      confidence,
-      atmStrike
-    );
+  calculateTradeReadiness(
+    rows,
+    overallBias,
+    marketState,
+    confidence,
+    atmStrike,
+    priceAction
+  );
 
   return (
     <div

@@ -3,9 +3,13 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+import token
 
 from .auth import login
 from .config import settings
+
+from .oi_event_engine import detect_oi_event
+
 from .instruments import (
     get_atm_strike,
     get_current_nifty_price,
@@ -13,7 +17,11 @@ from .instruments import (
     load_nifty_option_tokens,
 )
 from .websocket_manager import manager
-from .data_readiness import DataReadiness
+
+from .data_readiness import (
+    DataReadinessResult,
+    calculate_data_readiness,
+)
 
 logger = logging.getLogger("oi_app.feed")
 
@@ -51,7 +59,30 @@ def _extract_ltp(row: dict):
 
     return None
 
+def _extract_volume(row: dict):
+    """
+    Extract traded volume from Angel One FULL-mode response.
 
+    Angel One field names can vary by API/SDK response.
+    """
+
+    volume_keys = (
+        "tradeVolume",
+        "tradedVolume",
+        "volumeTraded",
+        "volume",
+        "trade_volume",
+        "traded_volume",
+    )
+
+    for key in volume_keys:
+        if key in row and row[key] is not None:
+            try:
+                return float(row[key])
+            except (TypeError, ValueError):
+                return None
+
+    return None
 # ============================================================
 # SNAPSHOT
 # ============================================================
@@ -61,7 +92,15 @@ class Snapshot:
     ts: float
     ltp: float
     oi: float
+    volume: float
+# ============================================================
+# NIFTY SPOT PRICE SNAPSHOT
+# ============================================================
 
+@dataclass
+class SpotSnapshot:
+    ts: float
+    price: float
 
 # ============================================================
 # TOKEN STATE
@@ -210,37 +249,95 @@ def _window_signal(
 
 class OiFeedEngine:
 
-   def __init__(self):
+    def __init__(self):
 
-    self.smart_api = None
+        self.smart_api = None
 
-    self.strikes_map: dict = {}
+        self.strikes_map: dict = {}
 
-    # token -> TokenState
-    self.token_states: dict[str, TokenState] = {}
+        # token -> TokenState
+        self.token_states: dict[str, TokenState] = {}
+
+        # ============================================================
+        # DATA READINESS ENGINE
+        # ============================================================
+        # Tracks historical data availability for:
+        #   - 1 minute analysis
+        #   - 5 minute analysis
+        #
+        # This does NOT require the live market to be open.
+        # ============================================================
+
+        self.data_readiness_result: DataReadinessResult = (
+            calculate_data_readiness([])
+        )
+
+        self.current_atm = None
+
+        # Current live NIFTY spot price.
+        self.current_spot = None
+
+        # Historical NIFTY spot prices.
+        # Used by the frontend for 1-minute and 5-minute
+        # price-action confirmation.
+        self.spot_history: deque = deque()
+
+        self.last_login_ts = 0.0
+
+        self.last_strike_recompute_ts = 0.0
+
+        self._stop = asyncio.Event()
+
+        # ============================================================
+        # DATA READINESS UPDATE
+        # ============================================================
+
+    def _update_data_readiness(self):
+        """
+        Recalculate historical data readiness using
+        the currently tracked TokenState objects.
+
+        This calculation is completely offline.
+        """
+
+        self.data_readiness_result = calculate_data_readiness(
+            self.token_states.values()
+        )
+
+        return self.data_readiness_result
 
     # ============================================================
-    # DATA READINESS ENGINE
+    # NIFTY SPOT HISTORY
     # ============================================================
-    # Tracks historical data availability for:
-    #   - 1 minute analysis
-    #   - 5 minute analysis
-    #
-    # This does NOT require the live market to be open.
-    # ============================================================
-    self.data_readiness = DataReadiness()
 
-    self.current_atm = None
+    def _add_spot_history(
+        self,
+        timestamp: float,
+        price: float,
+    ):
+        """
+        Add the latest NIFTY spot price to the historical
+        buffer and remove data older than the configured
+        retention period.
+        """
 
-    # Current live NIFTY spot price.
-    self.current_spot = None
+        self.spot_history.append(
+            SpotSnapshot(
+                ts=timestamp,
+                price=price,
+            )
+        )
 
-    self.last_login_ts = 0.0
+        cutoff = (
+            timestamp
+            - settings.HISTORY_RETENTION_SECONDS
+        )
 
-    self.last_strike_recompute_ts = 0.0
-
-    self._stop = asyncio.Event()
-
+        while (
+            self.spot_history
+            and self.spot_history[0].ts < cutoff
+        ):
+            self.spot_history.popleft()
 
     # ========================================================
     # START
@@ -339,7 +436,16 @@ class OiFeedEngine:
             self.current_spot = float(
                 spot
             )
+            
+            # ------------------------------------------------
+            # Add NIFTY spot to historical price buffer
+            # ------------------------------------------------
 
+            self._add_spot_history(
+                time.time(),
+                self.current_spot,
+            )
+            
         except Exception as exc:
 
             logger.warning(
@@ -508,6 +614,14 @@ class OiFeedEngine:
             self.current_spot = float(
                 spot
             )
+            # ------------------------------------------------
+            # Add live NIFTY spot to historical price buffer
+            # ------------------------------------------------
+
+            self._add_spot_history(
+                time.time(),
+                self.current_spot,
+            )
 
         except Exception as exc:
 
@@ -570,7 +684,6 @@ class OiFeedEngine:
 
             return
 
-
         fetched = (
             resp.get(
                 "data",
@@ -581,6 +694,19 @@ class OiFeedEngine:
             )
         )
 
+        if fetched:
+            diagnostic_row = fetched[0]
+
+            logger.info(
+                "MARKET DATA DIAGNOSTIC | keys=%s | ltp=%s | opnInterest=%s | openInterest=%s | oi=%s | symbolToken=%s | symboltoken=%s",
+                list(diagnostic_row.keys()),
+                diagnostic_row.get("ltp"),
+                diagnostic_row.get("opnInterest"),
+                diagnostic_row.get("openInterest"),
+                diagnostic_row.get("oi"),
+                diagnostic_row.get("symbolToken"),
+                diagnostic_row.get("symboltoken"),
+            )
 
         now = time.time()
 
@@ -618,10 +744,13 @@ class OiFeedEngine:
 
             oi = _extract_oi(row)
 
+            volume = _extract_volume(row)
+
 
             if (
                 ltp is None
                 or oi is None
+                or volume is None
             ):
 
                 logger.warning(
@@ -644,10 +773,10 @@ class OiFeedEngine:
                     ts=now,
                     ltp=ltp,
                     oi=oi,
+                    volume=volume if volume is not None else 0.0,
                 ),
                 settings.HISTORY_RETENTION_SECONDS,
             )
-
 
             # ------------------------------------------------
             # Calculate signals
@@ -672,25 +801,86 @@ class OiFeedEngine:
                 state,
                 seconds_ago=300,
             )
+            # ------------------------------------------------
+            # STEP 33.8
+            # ADVANCED OI EVENT ENGINE
+            # ------------------------------------------------
 
+            oi_event = detect_oi_event(
+                state.history
+            )
+
+            if token == "45105":
+                logger.info(
+                    "24350 PE DIAGNOSTIC | "
+                    "history=%d | "
+                    "latest_ltp=%s | "
+                    "latest_oi=%s | "
+                    "latest_volume=%s | "
+                    "instant=%s | "
+                    "oneMin=%s | "
+                    "fiveMin=%s | "
+                    "OI_EVENT=%s | "
+                    "STRENGTH=%s | "
+                    "CONFIDENCE=%s",
+                    len(state.history),
+                    ltp,
+                    oi,
+                    volume,
+                    instant,
+                    one_min,
+                    five_min,
+                    oi_event.event,
+                    oi_event.strength,
+                    oi_event.confidence,
+                )
+
+            # ------------------------------------------------
+            # Frontend row
+            # ------------------------------------------------
 
             # ------------------------------------------------
             # Frontend row
             # ------------------------------------------------
 
             payload_rows.append(
-                {
-                    "strike": state.strike,
-                    "optionType": state.option_type,
-                    "token": token,
-                    "ltp": ltp,
-                    "oi": oi,
-                    "instant": instant,
-                    "oneMin": one_min,
-                    "fiveMin": five_min,
-                }
-            )
+            {
+                "strike": state.strike,
+                "optionType": state.option_type,
+                "token": token,
+                "ltp": ltp,
+                "oi": oi,
+                "volume": volume,
+                "instant": instant,
+                "oneMin": one_min,
+                "fiveMin": five_min,
 
+                # ====================================================
+                # STEP 33.8
+                # ADVANCED OI EVENT
+                # ====================================================
+                "oiEvent": {
+                    "event": oi_event.event,
+                    "strength": oi_event.strength,
+                    "confidence": oi_event.confidence,
+                    "priceChange": oi_event.price_change,
+                    "priceChangePct": oi_event.price_change_pct,
+                    "oiChange": oi_event.oi_change,
+                    "oiChangePct": oi_event.oi_change_pct,
+                    "volumeChange": oi_event.volume_change,
+                    "volumeRatio": oi_event.volume_ratio,
+                    "reason": oi_event.reason,
+                },
+            }
+        )
+        # ====================================================
+        # UPDATE HISTORICAL DATA READINESS
+        #
+        # Calculate readiness once after the complete
+        # market-data batch has been processed.
+        # ====================================================
+
+        self._update_data_readiness()
 
         # ====================================================
         # BROADCAST LIVE SNAPSHOT
@@ -709,6 +899,13 @@ class OiFeedEngine:
                 # Current live NIFTY spot price
                 # =================================================
                 "spotPrice": spot,
+                "spotHistory": [
+                    {
+                        "timestamp": item.ts,
+                        "price": item.price,
+                    }
+                    for item in self.spot_history
+                ],
 
                 "data": payload_rows,
             }
