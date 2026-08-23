@@ -1,519 +1,180 @@
-// ============================================================
-// PAVAN AI — PRICE ACTION CONFIRMATION ENGINE
-// STEP 32
-//
-// Purpose:
-// Confirm whether NIFTY SPOT PRICE is actually supporting
-// the existing structural market bias.
-//
-// IMPORTANT:
-// This engine does NOT:
-// - place orders
-// - call broker APIs
-// - access the internet
-// - override the Overall NIFTY Bias
-//
-// It only answers:
-//
-//     Is price confirming the existing direction?
-//
-// Possible result:
-//
-//     BULLISH
-//     BEARISH
-//     NEUTRAL
-//
-// Final confirmation:
-//
-//     CONFIRMED
-//     WAIT
-// ============================================================
+// PAVAN AI — PRICE ACTION CONFIRMATION ENGINE (STEP 35.19)
+// Analysis only: confirms an existing OI bias; never trades or overrides it.
+// 15M = directional context, 5M = momentum trigger.
 
-export type PriceActionBias =
-  | "BULLISH"
-  | "BEARISH"
-  | "NEUTRAL";
+export type PriceActionBias = "BULLISH" | "BEARISH" | "NEUTRAL";
+export type PriceActionStatus = "CONFIRMED" | "WAIT";
+export type PriceActionMarketRegime = "TRENDING" | "SIDEWAYS" | "WARMING_UP";
+export type PriceSample = { timestamp: number; price: number };
 
-export type PriceActionStatus =
-  | "CONFIRMED"
-  | "WAIT";
-
-export type PriceSample = {
-  timestamp: number;
-  price: number;
+/** Caller-owned state: makes reversal cooldown explicit and deterministic. */
+export type PriceActionConfirmationState = {
+  lastConfirmedBias: Exclude<PriceActionBias, "NEUTRAL">;
+  lastConfirmedAt: number;
 };
 
 export type PriceActionInput = {
   overallBias: PriceActionBias;
   currentPrice: number | null;
   history: PriceSample[];
+  confirmationState?: PriceActionConfirmationState | null;
 };
 
 export type PriceActionResult = {
   status: PriceActionStatus;
   bias: PriceActionBias;
-
   currentPrice: number | null;
-
+  // Existing public fields retained for dashboard and TradeReadiness.
   oneMinChange: number | null;
   fiveMinChange: number | null;
-
   oneMinPercent: number | null;
   fiveMinPercent: number | null;
-
   recentHigh: number | null;
   recentLow: number | null;
-
   breakout: boolean;
   breakdown: boolean;
-
   reason: string;
+  // STEP 35.19 diagnostics.
+  fifteenMinChange: number | null;
+  fifteenMinPercent: number | null;
+  fifteenMinDirection: PriceActionBias;
+  marketRegime: PriceActionMarketRegime;
+  rangeSize: number | null;
+  cooldownRemainingSeconds: number;
 };
-
-// ============================================================
-// CONFIGURATION
-// ============================================================
 
 export const PRICE_ACTION_CONFIG = {
-  ONE_MIN_MIN_MOVE: 4,
-  FIVE_MIN_MIN_MOVE: 7,
-
-  BREAKOUT_BUFFER: 2,
-  BREAKDOWN_BUFFER: 2,
-
-  RECENT_RANGE_MINUTES: 5,
+  FIVE_MIN_MIN_MOVE: 9,
+  FIFTEEN_MIN_MIN_MOVE: 18,
+  BREAKOUT_BUFFER: 4,
+  BREAKDOWN_BUFFER: 4,
+  RANGE_WINDOW_MINUTES: 15,
+  MAX_CHOP_EFFICIENCY: 0.55,
+  ABSOLUTE_CHOP_EFFICIENCY: 0.3,
+  MIN_MEANINGFUL_RANGE: 10,
+  CHOP_RANGE_POINTS: 40,
+  DIRECTION_REVERSAL_BUFFER: 2,
+  REVERSAL_COOLDOWN_SECONDS: 5 * 60,
 };
 
-// ============================================================
-// HELPERS
-// ============================================================
-
-function getPriceAtOrBefore(
-  history: PriceSample[],
-  targetTimestamp: number
-): PriceSample | null {
+function referenceAtOrBefore(history: PriceSample[], timestamp: number): PriceSample | null {
   let selected: PriceSample | null = null;
-
   for (const sample of history) {
-    if (sample.timestamp <= targetTimestamp) {
-      if (
-        selected === null ||
-        sample.timestamp > selected.timestamp
-      ) {
-        selected = sample;
-      }
-    }
+    if (sample.timestamp <= timestamp && (selected === null || sample.timestamp > selected.timestamp)) selected = sample;
   }
-
   return selected;
 }
 
-function getRecentSamples(
-  history: PriceSample[],
-  currentTimestamp: number,
-  minutes: number
-): PriceSample[] {
-  const cutoff =
-    currentTimestamp - minutes * 60;
-
-  return history.filter(
-    (sample) =>
-      sample.timestamp >= cutoff &&
-      sample.timestamp <= currentTimestamp
-  );
+function recentSamples(history: PriceSample[], timestamp: number, minutes: number): PriceSample[] {
+  return history.filter((sample) => sample.timestamp >= timestamp - minutes * 60 && sample.timestamp <= timestamp);
 }
 
-// ============================================================
-// MAIN ENGINE
-// ============================================================
+function highLow(samples: PriceSample[]): { high: number | null; low: number | null } {
+  let high: number | null = null;
+  let low: number | null = null;
+  for (const sample of samples) {
+    high = high === null || sample.price > high ? sample.price : high;
+    low = low === null || sample.price < low ? sample.price : low;
+  }
+  return { high, low };
+}
 
-export function calculatePriceActionConfirmation(
-  input: PriceActionInput
-): PriceActionResult {
-  const {
-    overallBias,
-    currentPrice,
-    history,
-  } = input;
+function percent(change: number | null, reference: PriceSample | null): number | null {
+  return change !== null && reference !== null && reference.price !== 0 ? (change / reference.price) * 100 : null;
+}
 
-  // ----------------------------------------------------------
-  // HARD WAIT #1
-  // No price available.
-  // ----------------------------------------------------------
+function opposite(a: PriceActionBias, b: PriceActionBias): boolean {
+  return a !== "NEUTRAL" && b !== "NEUTRAL" && a !== b;
+}
 
-  if (
-    currentPrice === null ||
-    !Number.isFinite(currentPrice)
-  ) {
+export function getNextPriceActionConfirmationState(
+  result: PriceActionResult,
+  currentState: PriceActionConfirmationState | null | undefined,
+  timestamp: number
+): PriceActionConfirmationState | null {
+  if (result.status !== "CONFIRMED" || result.bias === "NEUTRAL") return currentState ?? null;
+  return { lastConfirmedBias: result.bias, lastConfirmedAt: timestamp };
+}
+
+export function calculatePriceActionConfirmation(input: PriceActionInput): PriceActionResult {
+  const { overallBias, currentPrice, history, confirmationState } = input;
+  const empty = (reason: string): PriceActionResult => ({
+    status: "WAIT", bias: "NEUTRAL", currentPrice,
+    oneMinChange: null, fiveMinChange: null, oneMinPercent: null, fiveMinPercent: null,
+    recentHigh: null, recentLow: null, breakout: false, breakdown: false, reason,
+    fifteenMinChange: null, fifteenMinPercent: null, fifteenMinDirection: "NEUTRAL",
+    marketRegime: "WARMING_UP", rangeSize: null, cooldownRemainingSeconds: 0,
+  });
+
+  if (currentPrice === null || !Number.isFinite(currentPrice)) return empty("WAIT — NIFTY spot price is unavailable.");
+  if (overallBias === "NEUTRAL") return empty("WAIT — No directional OI bias to confirm.");
+
+  const validHistory = history
+    .filter((sample) => Number.isFinite(sample.timestamp) && Number.isFinite(sample.price))
+    .sort((a, b) => a.timestamp - b.timestamp);
+  const latest = validHistory[validHistory.length - 1];
+  if (!latest) return empty("WAIT — Collecting NIFTY price history.");
+
+  const timestamp = latest.timestamp;
+  const oneMinute = referenceAtOrBefore(validHistory, timestamp - 60);
+  const fiveMinute = referenceAtOrBefore(validHistory, timestamp - 5 * 60);
+  const fifteenMinute = referenceAtOrBefore(validHistory, timestamp - 15 * 60);
+  const oneMinChange = oneMinute ? currentPrice - oneMinute.price : null;
+  const fiveMinChange = fiveMinute ? currentPrice - fiveMinute.price : null;
+  const fifteenMinChange = fifteenMinute ? currentPrice - fifteenMinute.price : null;
+  const oneMinPercent = percent(oneMinChange, oneMinute);
+  const fiveMinPercent = percent(fiveMinChange, fiveMinute);
+  const fifteenMinPercent = percent(fifteenMinChange, fifteenMinute);
+  const rangeSamples = recentSamples(validHistory, timestamp, PRICE_ACTION_CONFIG.RANGE_WINDOW_MINUTES);
+  const { high: recentHigh, low: recentLow } = highLow(rangeSamples);
+  const rangeSize = recentHigh !== null && recentLow !== null ? recentHigh - recentLow : null;
+
+  if (fiveMinChange === null || fifteenMinChange === null || rangeSize === null) {
     return {
-      status: "WAIT",
-      bias: "NEUTRAL",
-      currentPrice,
-      oneMinChange: null,
-      fiveMinChange: null,
-      oneMinPercent: null,
-      fiveMinPercent: null,
-      recentHigh: null,
-      recentLow: null,
-      breakout: false,
-      breakdown: false,
-      reason:
-        "WAIT — NIFTY spot price is unavailable.",
+      ...empty("WAIT — Building 5-minute and 15-minute price history."),
+      oneMinChange, fiveMinChange, oneMinPercent, fiveMinPercent, recentHigh, recentLow,
+      fifteenMinChange, fifteenMinPercent, rangeSize,
     };
   }
 
-  // ----------------------------------------------------------
-  // HARD WAIT #2
-  // Overall bias is neutral.
-  // ----------------------------------------------------------
+  const priorRange = highLow(rangeSamples.filter((sample) => sample.timestamp < timestamp));
+  const breakout = priorRange.high !== null && currentPrice >= priorRange.high + PRICE_ACTION_CONFIG.BREAKOUT_BUFFER;
+  const breakdown = priorRange.low !== null && currentPrice <= priorRange.low - PRICE_ACTION_CONFIG.BREAKDOWN_BUFFER;
+  const efficiency = rangeSize === 0 ? 0 : Math.abs(fifteenMinChange) / rangeSize;
+  const marketRegime: PriceActionMarketRegime =
+    rangeSize < PRICE_ACTION_CONFIG.MIN_MEANINGFUL_RANGE ||
+    efficiency < PRICE_ACTION_CONFIG.ABSOLUTE_CHOP_EFFICIENCY ||
+    (rangeSize <= PRICE_ACTION_CONFIG.CHOP_RANGE_POINTS && efficiency < PRICE_ACTION_CONFIG.MAX_CHOP_EFFICIENCY)
+      ? "SIDEWAYS" : "TRENDING";
+  const fifteenMinDirection: PriceActionBias =
+    fifteenMinChange >= PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BULLISH" :
+    fifteenMinChange <= -PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BEARISH" : "NEUTRAL";
+  // Extra buffer prevents a marginal 5M reversal from immediately switching direction.
+  const fiveMinDirection: PriceActionBias =
+    fiveMinChange >= PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER ? "BULLISH" :
+    fiveMinChange <= -(PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER) ? "BEARISH" : "NEUTRAL";
+  const cooldownRemainingSeconds = confirmationState && opposite(confirmationState.lastConfirmedBias, overallBias)
+    ? Math.max(0, PRICE_ACTION_CONFIG.REVERSAL_COOLDOWN_SECONDS - (timestamp - confirmationState.lastConfirmedAt)) : 0;
+  const details = {
+    currentPrice, oneMinChange, fiveMinChange, oneMinPercent, fiveMinPercent, recentHigh, recentLow,
+    breakout, breakdown, fifteenMinChange, fifteenMinPercent, fifteenMinDirection, marketRegime,
+    rangeSize, cooldownRemainingSeconds,
+  };
 
-  if (overallBias === "NEUTRAL") {
-    return {
-      status: "WAIT",
-      bias: "NEUTRAL",
-      currentPrice,
-      oneMinChange: null,
-      fiveMinChange: null,
-      oneMinPercent: null,
-      fiveMinPercent: null,
-      recentHigh: null,
-      recentLow: null,
-      breakout: false,
-      breakdown: false,
-      reason:
-        "WAIT — No directional bias to confirm.",
-    };
-  }
-
-  // ----------------------------------------------------------
-  // Need sufficient history.
-  // ----------------------------------------------------------
-
-  if (history.length < 2) {
-    return {
-      status: "WAIT",
-      bias: "NEUTRAL",
-      currentPrice,
-      oneMinChange: null,
-      fiveMinChange: null,
-      oneMinPercent: null,
-      fiveMinPercent: null,
-      recentHigh: null,
-      recentLow: null,
-      breakout: false,
-      breakdown: false,
-      reason:
-        "WAIT — Collecting NIFTY price history.",
-    };
-  }
-
-  // ----------------------------------------------------------
-  // Current timestamp
-  // ----------------------------------------------------------
-
-  const latest =
-    history[history.length - 1];
-
-  const currentTimestamp =
-    latest?.timestamp ??
-    Math.floor(Date.now() / 1000);
-
-  // ----------------------------------------------------------
-  // 1-MINUTE REFERENCE
-  // ----------------------------------------------------------
-
-  const oneMinuteReference =
-    getPriceAtOrBefore(
-      history,
-      currentTimestamp - 60
-    );
-
-  // ----------------------------------------------------------
-  // 5-MINUTE REFERENCE
-  // ----------------------------------------------------------
-
-  const fiveMinuteReference =
-    getPriceAtOrBefore(
-      history,
-      currentTimestamp - 300
-    );
-
-  // ----------------------------------------------------------
-  // Recent 5-minute range
-  // ----------------------------------------------------------
-
-  const recentSamples =
-    getRecentSamples(
-      history,
-      currentTimestamp,
-      PRICE_ACTION_CONFIG.RECENT_RANGE_MINUTES
-    );
-
-  let recentHigh: number | null = null;
-  let recentLow: number | null = null;
-
-  for (const sample of recentSamples) {
-    if (
-      recentHigh === null ||
-      sample.price > recentHigh
-    ) {
-      recentHigh = sample.price;
-    }
-
-    if (
-      recentLow === null ||
-      sample.price < recentLow
-    ) {
-      recentLow = sample.price;
-    }
-  }
-
-  // ----------------------------------------------------------
-  // Calculate price changes
-  // ----------------------------------------------------------
-
-  const oneMinChange =
-    oneMinuteReference !== null
-      ? currentPrice -
-        oneMinuteReference.price
-      : null;
-
-  const fiveMinChange =
-    fiveMinuteReference !== null
-      ? currentPrice -
-        fiveMinuteReference.price
-      : null;
-
-  const oneMinPercent =
-    oneMinuteReference !== null &&
-    oneMinuteReference.price !== 0
-      ? (oneMinChange! /
-          oneMinuteReference.price) *
-        100
-      : null;
-
-  const fiveMinPercent =
-    fiveMinuteReference !== null &&
-    fiveMinuteReference.price !== 0
-      ? (fiveMinChange! /
-          fiveMinuteReference.price) *
-        100
-      : null;
-
-  // ----------------------------------------------------------
-  // DATA WARM-UP PROTECTION
-  // ----------------------------------------------------------
-
-  if (
-    oneMinChange === null ||
-    fiveMinChange === null
-  ) {
-    return {
-      status: "WAIT",
-      bias: "NEUTRAL",
-      currentPrice,
-      oneMinChange,
-      fiveMinChange,
-      oneMinPercent,
-      fiveMinPercent,
-      recentHigh,
-      recentLow,
-      breakout: false,
-      breakdown: false,
-      reason:
-        "WAIT — Building 1-minute and 5-minute price history.",
-    };
-  }
-
-  // ----------------------------------------------------------
-  // IMPORTANT:
-  //
-  // From this point onward TypeScript knows:
-  //
-  // oneMinChange  = number
-  // fiveMinChange = number
-  //
-  // We create explicit constants to make that guarantee
-  // completely clear.
-  // ----------------------------------------------------------
-
-  const oneMinMove: number =
-    oneMinChange;
-
-  const fiveMinMove: number =
-    fiveMinChange;
-
-  // ----------------------------------------------------------
-  // Previous range
-  //
-  // Exclude current price from the range.
-  // ----------------------------------------------------------
-
-  const previousSamples =
-    recentSamples.filter(
-      (sample) =>
-        sample.timestamp <
-        currentTimestamp
-    );
-
-  let previousHigh: number | null = null;
-  let previousLow: number | null = null;
-
-  for (const sample of previousSamples) {
-    if (
-      previousHigh === null ||
-      sample.price > previousHigh
-    ) {
-      previousHigh = sample.price;
-    }
-
-    if (
-      previousLow === null ||
-      sample.price < previousLow
-    ) {
-      previousLow = sample.price;
-    }
-  }
-
-  // ----------------------------------------------------------
-  // BREAKOUT
-  // ----------------------------------------------------------
-
-  const breakout =
-    previousHigh !== null &&
-    currentPrice >=
-      previousHigh +
-        PRICE_ACTION_CONFIG.BREAKOUT_BUFFER;
-
-  // ----------------------------------------------------------
-  // BREAKDOWN
-  // ----------------------------------------------------------
-
-  const breakdown =
-    previousLow !== null &&
-    currentPrice <=
-      previousLow -
-        PRICE_ACTION_CONFIG.BREAKDOWN_BUFFER;
-
-  // ----------------------------------------------------------
-  // BULLISH PRICE CONFIRMATION
-  // ----------------------------------------------------------
-
-  if (overallBias === "BULLISH") {
-    const momentumBullish =
-      oneMinMove >=
-        PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE &&
-      fiveMinMove >=
-        PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE;
-
-    if (
-      momentumBullish ||
-      breakout
-    ) {
-      return {
-        status: "CONFIRMED",
-        bias: "BULLISH",
-        currentPrice,
-        oneMinChange: oneMinMove,
-        fiveMinChange: fiveMinMove,
-        oneMinPercent,
-        fiveMinPercent,
-        recentHigh,
-        recentLow,
-        breakout,
-        breakdown,
-        reason:
-          breakout
-            ? "BULLISH — NIFTY has broken above the recent 5-minute range."
-            : "BULLISH — 1M and 5M price momentum confirm the bullish bias.",
-      };
-    }
-
-    return {
-      status: "WAIT",
-      bias: "NEUTRAL",
-      currentPrice,
-      oneMinChange: oneMinMove,
-      fiveMinChange: fiveMinMove,
-      oneMinPercent,
-      fiveMinPercent,
-      recentHigh,
-      recentLow,
-      breakout,
-      breakdown,
-      reason:
-        "WAIT — Bullish bias exists, but NIFTY price has not confirmed the move.",
-    };
-  }
-
-  // ----------------------------------------------------------
-  // BEARISH PRICE CONFIRMATION
-  // ----------------------------------------------------------
-
-  if (overallBias === "BEARISH") {
-    const momentumBearish =
-      oneMinMove <=
-        -PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE &&
-      fiveMinMove <=
-        -PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE;
-
-    if (
-      momentumBearish ||
-      breakdown
-    ) {
-      return {
-        status: "CONFIRMED",
-        bias: "BEARISH",
-        currentPrice,
-        oneMinChange: oneMinMove,
-        fiveMinChange: fiveMinMove,
-        oneMinPercent,
-        fiveMinPercent,
-        recentHigh,
-        recentLow,
-        breakout,
-        breakdown,
-        reason:
-          breakdown
-            ? "BEARISH — NIFTY has broken below the recent 5-minute range."
-            : "BEARISH — 1M and 5M price momentum confirm the bearish bias.",
-      };
-    }
-
-    return {
-      status: "WAIT",
-      bias: "NEUTRAL",
-      currentPrice,
-      oneMinChange: oneMinMove,
-      fiveMinChange: fiveMinMove,
-      oneMinPercent,
-      fiveMinPercent,
-      recentHigh,
-      recentLow,
-      breakout,
-      breakdown,
-      reason:
-        "WAIT — Bearish bias exists, but NIFTY price has not confirmed the move.",
-    };
-  }
-
-  // ----------------------------------------------------------
-  // SAFETY FALLBACK
-  // ----------------------------------------------------------
-
+  if (marketRegime === "SIDEWAYS") return {
+    status: "WAIT", bias: "NEUTRAL", ...details,
+    reason: `WAIT — Sideways/choppy market (15M range ${rangeSize.toFixed(1)} pts; efficiency ${(efficiency * 100).toFixed(0)}%).`,
+  };
+  if (fifteenMinDirection !== overallBias || fiveMinDirection !== overallBias) return {
+    status: "WAIT", bias: "NEUTRAL", ...details,
+    reason: `WAIT — ${overallBias} OI bias needs aligned 15M direction and 5M momentum.`,
+  };
+  if (cooldownRemainingSeconds > 0) return {
+    status: "WAIT", bias: "NEUTRAL", ...details,
+    reason: `WAIT — Reversal cooldown active for ${Math.ceil(cooldownRemainingSeconds / 60)} more minute(s).`,
+  };
   return {
-    status: "WAIT",
-    bias: "NEUTRAL",
-    currentPrice,
-    oneMinChange,
-    fiveMinChange,
-    oneMinPercent,
-    fiveMinPercent,
-    recentHigh,
-    recentLow,
-    breakout,
-    breakdown,
-    reason:
-      "WAIT — No valid price-action confirmation.",
+    status: "CONFIRMED", bias: overallBias, ...details,
+    reason: `${overallBias} — 15M direction and 5M momentum align; market is trending${breakout || breakdown ? " with range break confirmation" : ""}.`,
   };
 }

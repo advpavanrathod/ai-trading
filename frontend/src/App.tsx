@@ -1,7 +1,10 @@
 import {
   useEffect,
   useState,
+  useRef,
 } from "react";
+
+import type { OiRow } from "./types";
 
 import { useOiSocket } from "./hooks/useOiSocket";
 import { OiTable } from "./components/OiTable";
@@ -18,8 +21,17 @@ import DataReadiness from "./components/DataReadiness";
 
 import {
   calculatePriceActionConfirmation,
+  getNextPriceActionConfirmationState,
+  type PriceActionConfirmationState,
 } from "./components/priceActionEngine";
+import {
+  calculateFourLegTransition,
+  type FourLegTransitionResult,
+} from "./components/fourLegTransitionEngine";
 
+import {
+  calculateFourLegConfirmation,
+} from "./components/fourLegConfirmationEngine";
 
 // ============================================================
 // MARKET SESSION TYPE
@@ -90,6 +102,21 @@ export default function App() {
     status,
   } = useOiSocket();
 
+  /*
+   =========================================================
+   STEP 35.5 — FOUR-LEG TRANSITION MEMORY
+   =========================================================
+  */
+
+  const previousFourLegRowsRef =
+    useRef<OiRow[]>([]);
+
+  const previousFourLegAtmRef =
+    useRef<number | null>(null);
+
+  // STEP 35.19 — Price-action reversal memory. It is diagnostic only.
+  const priceActionConfirmationRef =
+    useRef<PriceActionConfirmationState | null>(null);
 
   // ==========================================================
   // MARKET SESSION STATE
@@ -211,7 +238,503 @@ export default function App() {
       rows,
       atmStrike
     );
+  // ==========================================================
+  // STEP 34.7
+  // LIVE FOUR-LEG CORE DIAGNOSTIC
+  //
+  // Analysis only.
+  // Does NOT modify Overall Bias,
+  // Trade Readiness or Sniper.
+  // ==========================================================
 
+  const fourLeg =
+    calculateFourLegConfirmation(
+      rows,
+      atmStrike
+    );
+
+      // ==========================================================
+  // STEP 34.7 — LIVE FOUR-LEG CORE DIAGNOSTIC
+  //
+  // Analysis only.
+  // Does NOT modify Overall Bias,
+  // Trade Readiness or Sniper.
+  // ==========================================================
+
+  useEffect(() => {
+
+    if (rows.length === 0) {
+      return;
+    }
+
+    console.log(
+      "============================================================"
+    );
+
+    console.log(
+      "PAVAN AI — LIVE FOUR LEG DIAGNOSTIC"
+    );
+
+    console.log(
+      "============================================================"
+    );
+
+    console.log(
+      "ATM           :",
+      fourLeg.atmStrike
+    );
+
+    console.log(
+      "Lower Strike  :",
+      fourLeg.lowerStrike
+    );
+
+    console.log(
+      "Available Legs:",
+      `${fourLeg.availableLegs}/${fourLeg.requiredLegs}`
+    );
+
+    console.log(
+      "Bullish Legs  :",
+      fourLeg.bullishLegs
+    );
+
+    console.log(
+      "Bearish Legs  :",
+      fourLeg.bearishLegs
+    );
+
+    console.log(
+      "Mixed Legs    :",
+      fourLeg.mixedLegs
+    );
+
+    console.log(
+      "1M Direction  :",
+      fourLeg.oneMin.direction
+    );
+
+    console.log(
+      "5M Direction  :",
+      fourLeg.fiveMin.direction
+    );
+
+    console.log(
+      "CORE RESULT   :",
+      fourLeg.direction
+    );
+
+    console.log(
+      "Reason        :",
+      fourLeg.reason
+    );
+
+    console.log(
+      "============================================================"
+    );
+
+  }, [
+    fourLeg,
+    rows.length,
+  ]);
+
+      // ==========================================================
+  // STEP 35.6 — FOUR-LEG TRANSITION CALCULATION
+  //
+  // Compare CURRENT four-leg structure against the PREVIOUS
+  // comparable four-leg snapshot.
+  //
+  // Analysis only.
+  // Does NOT modify:
+  // - Overall NIFTY Bias
+  // - Trade Readiness
+  // - Price Action
+  // - Sniper Decision
+  // ==========================================================
+
+  const previousRows =
+    previousFourLegRowsRef.current;
+
+  const previousAtm =
+    previousFourLegAtmRef.current;
+
+  const canCompareFourLeg =
+    atmStrike !== null &&
+    previousAtm !== null &&
+    previousAtm === atmStrike &&
+    previousRows.length > 0;
+
+  let fourLegTransition:
+    FourLegTransitionResult | null = null;
+
+  if (
+    canCompareFourLeg &&
+    atmStrike !== null
+  ) {
+    fourLegTransition =
+      calculateFourLegTransition(
+        rows,
+        previousRows,
+        atmStrike
+      );
+  }
+
+// ==========================================================
+// STEP 35.8 — SAVE FOUR-LEG SNAPSHOT
+//
+// Save the CURRENT live snapshot so that the NEXT
+// render can compare against it.
+//
+// Analysis / memory only.
+// Does NOT modify:
+// - Overall NIFTY Bias
+// - Trade Readiness
+// - Price Action
+// - Sniper Decision
+// ==========================================================
+
+useEffect(() => {
+  if (
+    rows.length === 0 ||
+    atmStrike === null
+  ) {
+    return;
+  }
+
+  previousFourLegRowsRef.current = rows;
+  previousFourLegAtmRef.current = atmStrike;
+
+}, [
+  rows,
+  atmStrike,
+]);
+
+  // ==========================================================
+  // STEP 35.6 — TEMPORARY TRANSITION DIAGNOSTIC
+  //
+  // Analysis only.
+  // Prints the complete transition result.
+  //
+  // IMPORTANT:
+  // No individual properties are assumed here.
+  // This prevents the diagnostic from depending on fields
+  // that may not exist in FourLegTransitionResult.
+  // ==========================================================
+
+  // ==========================================================
+// STEP 35.9 — RAW FOUR-LEG TRANSITION DIAGNOSTIC
+//
+// Purpose:
+// Inspect exactly what changed between the previous
+// four-leg snapshot and the current four-leg snapshot.
+//
+// ANALYSIS ONLY.
+// Does NOT modify:
+// - Overall NIFTY Bias
+// - Trade Readiness
+// - Price Action
+// - Sniper Decision
+// ==========================================================
+
+useEffect(() => {
+
+  if (!fourLegTransition) {
+    return;
+  }
+
+  console.log(
+    "============================================================"
+  );
+
+  console.log(
+    "PAVAN AI — RAW FOUR LEG TRANSITION DIAGNOSTIC"
+  );
+
+  console.log(
+    "============================================================"
+  );
+
+  // ----------------------------------------------------------
+  // BASIC STRUCTURE
+  // ----------------------------------------------------------
+
+  console.log(
+    "ATM              :",
+    fourLegTransition.atmStrike
+  );
+
+  console.log(
+    "Lower Strike     :",
+    fourLegTransition.lowerStrike
+  );
+
+  console.log(
+    "Required Legs    :",
+    fourLegTransition.requiredLegs
+  );
+
+  console.log(
+    "Available Legs   :",
+    fourLegTransition.availableLegs
+  );
+
+  console.log(
+    "Baseline Ready   :",
+    fourLegTransition.baselineReady
+  );
+
+  // ----------------------------------------------------------
+  // 1-MINUTE TRANSITIONS
+  // ----------------------------------------------------------
+
+  console.log(
+    "1M Transitions   :",
+    fourLegTransition.oneMinTransitions
+  );
+
+  console.log(
+    "1M Bullish Trans :",
+    fourLegTransition.oneMinBullishTransitions
+  );
+
+  console.log(
+    "1M Bearish Trans :",
+    fourLegTransition.oneMinBearishTransitions
+  );
+
+  console.log(
+    "1M Bullish Activ :",
+    fourLegTransition.oneMinBullishActivations
+  );
+
+  console.log(
+    "1M Bearish Activ :",
+    fourLegTransition.oneMinBearishActivations
+  );
+  
+  // ----------------------------------------------------------
+  // 5-MINUTE TRANSITIONS
+  // ----------------------------------------------------------
+
+  console.log(
+    "5M Transitions   :",
+    fourLegTransition.fiveMinTransitions
+  );
+
+  console.log(
+    "5M Bullish Trans :",
+    fourLegTransition.fiveMinBullishTransitions
+  );
+
+  console.log(
+    "5M Bearish Trans :",
+    fourLegTransition.fiveMinBearishTransitions
+  );
+
+  console.log(
+    "5M Bullish Activ :",
+    fourLegTransition.fiveMinBullishActivations
+  );
+
+  console.log(
+    "5M Bearish Activ :",
+    fourLegTransition.fiveMinBearishActivations
+  );
+  
+  // ----------------------------------------------------------
+  // TOTAL TRANSITIONS
+  // ----------------------------------------------------------
+
+  console.log(
+    "Bullish Total    :",
+    fourLegTransition.bullishTransitions
+  );
+
+  console.log(
+    "Bearish Total    :",
+    fourLegTransition.bearishTransitions
+  );
+
+  // ----------------------------------------------------------
+  // ENGINE RESULT
+  // ----------------------------------------------------------
+
+  console.log(
+    "Transition State :",
+    fourLegTransition.transitionState
+  );
+
+  console.log(
+    "Strength         :",
+    fourLegTransition.strength
+  );
+
+  console.log(
+    "Reason           :",
+    fourLegTransition.reason
+  );
+
+  // ----------------------------------------------------------
+  // INDIVIDUAL FOUR LEGS
+  // ----------------------------------------------------------
+
+  console.log(
+    "============================================================"
+  );
+
+  console.log(
+    "PAVAN AI — FOUR LEG RAW TRANSITIONS"
+  );
+
+  console.log(
+    "============================================================"
+  );
+
+  for (
+    const leg of fourLegTransition.legs
+  ) {
+
+    console.log(
+      `${leg.strike} ${leg.optionType}`
+    );
+
+    console.log(
+      "  1M Previous Signal :",
+      leg.oneMinPrevious
+    );
+
+    console.log(
+      "  1M Current Signal  :",
+      leg.oneMinCurrent
+    );
+
+    console.log(
+      "  1M Signal Changed  :",
+      leg.oneMinSignalChanged
+    );
+
+    console.log(
+      "  1M Previous Dir    :",
+      leg.oneMinDirectionPrevious
+    );
+
+    console.log(
+      "  1M Current Dir     :",
+      leg.oneMinDirectionCurrent
+    );
+
+    console.log(
+      "  1M Direction Chg   :",
+      leg.oneMinDirectionChanged
+    );
+
+    console.log(
+      "  1M Transition      :",
+      leg.oneMinTransition
+    );
+
+    console.log(
+      "  5M Previous Signal :",
+      leg.fiveMinPrevious
+    );
+
+    console.log(
+      "  5M Current Signal  :",
+      leg.fiveMinCurrent
+    );
+
+    console.log(
+      "  5M Signal Changed  :",
+      leg.fiveMinSignalChanged
+    );
+
+    console.log(
+      "  5M Previous Dir    :",
+      leg.fiveMinDirectionPrevious
+    );
+
+    console.log(
+      "  5M Current Dir     :",
+      leg.fiveMinDirectionCurrent
+    );
+
+    console.log(
+      "  5M Direction Chg   :",
+      leg.fiveMinDirectionChanged
+    );
+
+    console.log(
+      "  5M Transition      :",
+      leg.fiveMinTransition
+    );
+
+    console.log(
+      "------------------------------------------------------------"
+    );
+  }
+
+  // ----------------------------------------------------------
+  // CONSOLE TABLE
+  // ----------------------------------------------------------
+
+  console.table(
+    fourLegTransition.legs.map(
+      (leg) => ({
+        Strike: leg.strike,
+        Type: leg.optionType,
+
+        "1M Previous":
+          leg.oneMinPrevious,
+
+        "1M Current":
+          leg.oneMinCurrent,
+
+        "1M Signal Changed":
+          leg.oneMinSignalChanged,
+
+        "1M Previous Direction":
+          leg.oneMinDirectionPrevious,
+
+        "1M Current Direction":
+          leg.oneMinDirectionCurrent,
+
+        "1M Direction Changed":
+          leg.oneMinDirectionChanged,
+
+        "1M Transition":
+          leg.oneMinTransition,
+
+        "5M Previous":
+          leg.fiveMinPrevious,
+
+        "5M Current":
+          leg.fiveMinCurrent,
+
+        "5M Signal Changed":
+          leg.fiveMinSignalChanged,
+
+        "5M Previous Direction":
+          leg.fiveMinDirectionPrevious,
+
+        "5M Current Direction":
+          leg.fiveMinDirectionCurrent,
+
+        "5M Direction Changed":
+          leg.fiveMinDirectionChanged,
+
+        "5M Transition":
+          leg.fiveMinTransition,
+      })
+    )
+  );
+
+  console.log(
+    "============================================================"
+  );
+
+}, [
+  fourLegTransition,
+]);
 
   // ==========================================================
   // PRICE ACTION CONFIRMATION
@@ -227,7 +750,106 @@ export default function App() {
 
       history:
         priceHistory,
+
+      confirmationState:
+        priceActionConfirmationRef.current,
     });
+    // ==========================================================
+  // STEP 37 — PRICE ACTION DIAGNOSTIC
+  // ==========================================================
+
+  console.log("========== PRICE ACTION DIAGNOSTIC ==========");
+  console.log("NIFTY SPOT:", spotPrice);
+  console.log("PRICE HISTORY SAMPLES:", priceHistory.length);
+
+  console.log(
+    "1M CHANGE:",
+    priceAction.oneMinChange
+  );
+
+  console.log(
+    "5M CHANGE:",
+    priceAction.fiveMinChange
+  );
+
+  console.log(
+    "15M CHANGE:",
+    priceAction.fifteenMinChange
+  );
+
+  console.log(
+    "15M DIRECTION:",
+    priceAction.fifteenMinDirection
+  );
+
+  console.log(
+    "5M PERCENT:",
+    priceAction.fiveMinPercent
+  );
+
+  console.log(
+    "15M PERCENT:",
+    priceAction.fifteenMinPercent
+  );
+
+  console.log(
+    "15M RANGE:",
+    priceAction.rangeSize
+  );
+
+  console.log(
+    "MARKET REGIME:",
+    priceAction.marketRegime
+  );
+
+  console.log(
+    "OI BIAS:",
+    overall.bias
+  );
+
+  console.log(
+    "PRICE ACTION STATUS:",
+    priceAction.status
+  );
+
+  console.log(
+    "PRICE ACTION BIAS:",
+    priceAction.bias
+  );
+
+  console.log(
+    "BREAKOUT:",
+    priceAction.breakout
+  );
+
+  console.log(
+    "BREAKDOWN:",
+    priceAction.breakdown
+  );
+
+  console.log(
+    "REASON:",
+    priceAction.reason
+  );
+
+  console.log("==============================================");
+  // Preserve the last confirmed direction so an opposite OI reading
+  // cannot immediately flip price-action confirmation during chop.
+  useEffect(() => {
+    const latest =
+      priceHistory[priceHistory.length - 1];
+
+    if (!latest) {
+      return;
+    }
+
+    priceActionConfirmationRef.current =
+      getNextPriceActionConfirmationState(
+        priceAction,
+        priceActionConfirmationRef.current,
+        latest.timestamp
+      );
+  }, [priceAction, priceHistory]);
 
 
   // ==========================================================
@@ -571,6 +1193,19 @@ export default function App() {
 
           {marketSession.description}
 
+          {marketSession.isClosed && (
+        <div
+          style={{
+            marginTop: 6,
+            fontSize: 12,
+            color: "#adb5bd",
+          }}
+        >
+            Latest available market snapshot is shown.
+            Live OI signal generation is paused.
+          </div>
+        )}
+
         </div>
 
       )}
@@ -754,7 +1389,90 @@ export default function App() {
           </span>
 
 
-          {/* Recent High */}
+          {/* 15M Direction */}
+          <span
+            style={{
+              color:
+                priceAction.fifteenMinDirection === "BULLISH"
+                  ? "#75b798"
+                  : priceAction.fifteenMinDirection === "BEARISH"
+                  ? "#ea868f"
+                  : "#f0ad4e",
+              fontWeight: 600,
+            }}
+          >
+            15M:{" "}
+            {priceAction.fifteenMinDirection}
+          </span>
+          {/* 15M Change */}
+          <span
+            style={{
+              color:
+                priceAction.fifteenMinChange !== null
+                  ? priceAction.fifteenMinChange > 0
+                    ? "#75b798"
+                    : priceAction.fifteenMinChange < 0
+                    ? "#ea868f"
+                    : "#adb5bd"
+                  : "#adb5bd",
+            }}
+          >
+            15M Δ:{" "}
+            <strong>
+              {priceAction.fifteenMinChange !== null
+                ? `${
+                    priceAction.fifteenMinChange > 0 ? "+" : ""
+                  }${priceAction.fifteenMinChange.toFixed(2)}`
+                : "--"}
+            </strong>
+        </span>
+        {/* 15M Percentage */}
+        <span style={{ color: "#adb5bd" }}>
+          15M %:{" "}
+          <strong style={{ color: "#e9ecef" }}>
+            {priceAction.fifteenMinPercent !== null
+              ? `${
+                  priceAction.fifteenMinPercent > 0 ? "+" : ""
+                }${priceAction.fifteenMinPercent.toFixed(3)}%`
+              : "--"}
+          </strong>
+        </span>  
+        {/* Market Regime */}
+        <span
+          style={{
+            color:
+              priceAction.marketRegime === "TRENDING"
+                ? "#75b798"
+                : priceAction.marketRegime === "SIDEWAYS"
+                ? "#f0ad4e"
+                : "#adb5bd",
+            fontWeight: 600,
+          }}
+        >
+          Regime:{" "}
+          {priceAction.marketRegime}
+        </span>
+        {/* 15M Range */}
+        <span style={{ color: "#adb5bd" }}>
+          15M Range:{" "}
+          <strong style={{ color: "#e9ecef" }}>
+            {priceAction.rangeSize !== null
+              ? `${priceAction.rangeSize.toFixed(2)} pts`
+              : "--"}
+          </strong>
+        </span>
+        {/* Reversal Cooldown */}
+        <span style={{ color: "#adb5bd" }}>
+          Cooldown:{" "}
+          <strong style={{ color: "#e9ecef" }}>
+            {priceAction.cooldownRemainingSeconds > 0
+              ? `${Math.ceil(
+                  priceAction.cooldownRemainingSeconds / 60
+                )} min`
+              : "READY"}
+          </strong>
+        </span>
+        {/* Recent High */}
 
           <span
             style={{

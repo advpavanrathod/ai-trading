@@ -18,9 +18,10 @@ const WS_URL =
 
 const RECONNECT_DELAY_MS = 2000;
 
-// Keep enough history for 5-minute price analysis,
-// while preventing unlimited memory growth.
-const MAX_PRICE_HISTORY = 600;
+// STEP 35.19.1
+// Keep a 20-minute safety buffer for 15-minute
+// price-action historical analysis.
+const MAX_PRICE_HISTORY = 1200;
 
 export function useOiSocket() {
   const [rows, setRows] = useState<OiRow[]>([]);

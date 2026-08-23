@@ -59,7 +59,7 @@ class Settings:
     # ---------------------------------------------------------
     # Must cover the 5-minute calculation window.
     HISTORY_RETENTION_SECONDS = int(
-        os.getenv("HISTORY_RETENTION_SECONDS", "420")
+        os.getenv("HISTORY_RETENTION_SECONDS", "1200")
     )
 
     # ---------------------------------------------------------
