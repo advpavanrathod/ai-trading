@@ -97,12 +97,12 @@ export interface SnapshotMessage {
   // Current live NIFTY spot price
   spotPrice?: number | null;
 
-  // Historical NIFTY spot prices
-  // Used for 1-minute and 5-minute price-action confirmation.
-  spotHistory?: {
+  // Backend historical NIFTY spot prices
+  spotHistory?: Array<{
     timestamp: number;
     price: number;
-  }[];
+  }>;
+
 
   // Live option-chain rows
   data: OiRow[];
