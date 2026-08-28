@@ -1,10 +1,18 @@
-// PAVAN AI — PRICE ACTION CONFIRMATION ENGINE (STEP 35.19)
+// PAVAN AI — MULTI-TIMEFRAME PRICE ACTION DECISION ENGINE (STEP 36)
 // Analysis only: confirms an existing OI bias; never trades or overrides it.
-// 15M = directional context, 5M = momentum trigger.
+// Hierarchy: 15M (directional context) > 5M (momentum trigger) > 1M (noise filter).
 
 export type PriceActionBias = "BULLISH" | "BEARISH" | "NEUTRAL";
 export type PriceActionStatus = "CONFIRMED" | "WAIT";
 export type PriceActionMarketRegime = "TRENDING" | "SIDEWAYS" | "WARMING_UP";
+export type TimeframeAlignment =
+  | "STRONG_BULLISH"
+  | "BULLISH"
+  | "NEUTRAL"
+  | "BEARISH"
+  | "STRONG_BEARISH"
+  | "TIMEFRAME_CONFLICT";
+
 export type PriceSample = { timestamp: number; price: number };
 
 /** Caller-owned state: makes reversal cooldown explicit and deterministic. */
@@ -34,16 +42,20 @@ export type PriceActionResult = {
   breakout: boolean;
   breakdown: boolean;
   reason: string;
-  // STEP 35.19 diagnostics.
+  // STEP 35.19 & STEP 36 Multi-Timeframe diagnostics.
   fifteenMinChange: number | null;
   fifteenMinPercent: number | null;
+  oneMinDirection: PriceActionBias;
+  fiveMinDirection: PriceActionBias;
   fifteenMinDirection: PriceActionBias;
+  timeframeAlignment: TimeframeAlignment;
   marketRegime: PriceActionMarketRegime;
   rangeSize: number | null;
   cooldownRemainingSeconds: number;
 };
 
 export const PRICE_ACTION_CONFIG = {
+  ONE_MIN_MIN_MOVE: 4,
   FIVE_MIN_MIN_MOVE: 9,
   FIFTEEN_MIN_MIN_MOVE: 18,
   BREAKOUT_BUFFER: 4,
@@ -87,6 +99,42 @@ function opposite(a: PriceActionBias, b: PriceActionBias): boolean {
   return a !== "NEUTRAL" && b !== "NEUTRAL" && a !== b;
 }
 
+/**
+ * Multi-Timeframe Alignment Evaluator (STEP 36)
+ * Hierarchy: 15M (context) > 5M (momentum) > 1M (short-term noise)
+ */
+export function calculateTimeframeAlignment(
+  fifteenMinDirection: PriceActionBias,
+  fiveMinDirection: PriceActionBias,
+  oneMinDirection: PriceActionBias
+): TimeframeAlignment {
+  if (fifteenMinDirection === "BULLISH") {
+    if (fiveMinDirection === "BULLISH") {
+      return oneMinDirection === "BULLISH" ? "STRONG_BULLISH" : "BULLISH";
+    }
+    if (fiveMinDirection === "BEARISH") {
+      return "TIMEFRAME_CONFLICT";
+    }
+    return "NEUTRAL";
+  }
+
+  if (fifteenMinDirection === "BEARISH") {
+    if (fiveMinDirection === "BEARISH") {
+      return oneMinDirection === "BEARISH" ? "STRONG_BEARISH" : "BEARISH";
+    }
+    if (fiveMinDirection === "BULLISH") {
+      return "TIMEFRAME_CONFLICT";
+    }
+    return "NEUTRAL";
+  }
+
+  if (fiveMinDirection !== "NEUTRAL" && oneMinDirection !== "NEUTRAL" && fiveMinDirection !== oneMinDirection) {
+    return "TIMEFRAME_CONFLICT";
+  }
+
+  return "NEUTRAL";
+}
+
 export function getNextPriceActionConfirmationState(
   result: PriceActionResult,
   currentState: PriceActionConfirmationState | null | undefined,
@@ -102,7 +150,9 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
     status: "WAIT", bias: "NEUTRAL", currentPrice,
     oneMinChange: null, fiveMinChange: null, oneMinPercent: null, fiveMinPercent: null,
     recentHigh: null, recentLow: null, breakout: false, breakdown: false, reason,
-    fifteenMinChange: null, fifteenMinPercent: null, fifteenMinDirection: "NEUTRAL",
+    fifteenMinChange: null, fifteenMinPercent: null,
+    oneMinDirection: "NEUTRAL", fiveMinDirection: "NEUTRAL", fifteenMinDirection: "NEUTRAL",
+    timeframeAlignment: "NEUTRAL",
     marketRegime: "WARMING_UP", rangeSize: null, cooldownRemainingSeconds: 0,
   });
 
@@ -129,11 +179,19 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   const { high: recentHigh, low: recentLow } = highLow(rangeSamples);
   const rangeSize = recentHigh !== null && recentLow !== null ? recentHigh - recentLow : null;
 
+  const oneMinDirection: PriceActionBias =
+    oneMinChange !== null && oneMinChange >= PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE
+      ? "BULLISH"
+      : oneMinChange !== null && oneMinChange <= -PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE
+        ? "BEARISH"
+        : "NEUTRAL";
+
   if (fiveMinChange === null || fifteenMinChange === null || rangeSize === null) {
     return {
       ...empty("WAIT — Building 5-minute and 15-minute price history."),
       oneMinChange, fiveMinChange, oneMinPercent, fiveMinPercent, recentHigh, recentLow,
       fifteenMinChange, fifteenMinPercent, rangeSize,
+      oneMinDirection,
     };
   }
 
@@ -143,38 +201,69 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   const efficiency = rangeSize === 0 ? 0 : Math.abs(fifteenMinChange) / rangeSize;
   const marketRegime: PriceActionMarketRegime =
     rangeSize < PRICE_ACTION_CONFIG.MIN_MEANINGFUL_RANGE ||
-    efficiency < PRICE_ACTION_CONFIG.ABSOLUTE_CHOP_EFFICIENCY ||
-    (rangeSize <= PRICE_ACTION_CONFIG.CHOP_RANGE_POINTS && efficiency < PRICE_ACTION_CONFIG.MAX_CHOP_EFFICIENCY)
+      efficiency < PRICE_ACTION_CONFIG.ABSOLUTE_CHOP_EFFICIENCY ||
+      (rangeSize <= PRICE_ACTION_CONFIG.CHOP_RANGE_POINTS && efficiency < PRICE_ACTION_CONFIG.MAX_CHOP_EFFICIENCY)
       ? "SIDEWAYS" : "TRENDING";
+
   const fifteenMinDirection: PriceActionBias =
     fifteenMinChange >= PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BULLISH" :
-    fifteenMinChange <= -PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BEARISH" : "NEUTRAL";
+      fifteenMinChange <= -PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BEARISH" : "NEUTRAL";
+
   // Extra buffer prevents a marginal 5M reversal from immediately switching direction.
   const fiveMinDirection: PriceActionBias =
     fiveMinChange >= PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER ? "BULLISH" :
-    fiveMinChange <= -(PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER) ? "BEARISH" : "NEUTRAL";
+      fiveMinChange <= -(PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER) ? "BEARISH" : "NEUTRAL";
+
+  const timeframeAlignment = calculateTimeframeAlignment(fifteenMinDirection, fiveMinDirection, oneMinDirection);
+
   const cooldownRemainingSeconds = confirmationState && opposite(confirmationState.lastConfirmedBias, overallBias)
     ? Math.max(0, PRICE_ACTION_CONFIG.REVERSAL_COOLDOWN_SECONDS - (timestamp - confirmationState.lastConfirmedAt)) : 0;
+
   const details = {
     currentPrice, oneMinChange, fiveMinChange, oneMinPercent, fiveMinPercent, recentHigh, recentLow,
-    breakout, breakdown, fifteenMinChange, fifteenMinPercent, fifteenMinDirection, marketRegime,
-    rangeSize, cooldownRemainingSeconds,
+    breakout, breakdown, fifteenMinChange, fifteenMinPercent,
+    oneMinDirection, fiveMinDirection, fifteenMinDirection,
+    timeframeAlignment, marketRegime, rangeSize, cooldownRemainingSeconds,
   };
 
-  if (marketRegime === "SIDEWAYS") return {
-    status: "WAIT", bias: "NEUTRAL", ...details,
-    reason: `WAIT — Sideways/choppy market (15M range ${rangeSize.toFixed(1)} pts; efficiency ${(efficiency * 100).toFixed(0)}%).`,
-  };
-  if (fifteenMinDirection !== overallBias || fiveMinDirection !== overallBias) return {
-    status: "WAIT", bias: "NEUTRAL", ...details,
-    reason: `WAIT — ${overallBias} OI bias needs aligned 15M direction and 5M momentum.`,
-  };
-  if (cooldownRemainingSeconds > 0) return {
-    status: "WAIT", bias: "NEUTRAL", ...details,
-    reason: `WAIT — Reversal cooldown active for ${Math.ceil(cooldownRemainingSeconds / 60)} more minute(s).`,
-  };
+  if (marketRegime === "SIDEWAYS") {
+    return {
+      status: "WAIT", bias: "NEUTRAL", ...details,
+      reason: `WAIT — Sideways/choppy market (15M range ${rangeSize.toFixed(1)} pts; efficiency ${(efficiency * 100).toFixed(0)}%).`,
+    };
+  }
+
+  if (timeframeAlignment === "TIMEFRAME_CONFLICT") {
+    return {
+      status: "WAIT", bias: "NEUTRAL", ...details,
+      reason: `WAIT — Timeframe conflict: 15M (${fifteenMinDirection}) and 5M (${fiveMinDirection}) directions disagree.`,
+    };
+  }
+
+  const isBullishAligned = overallBias === "BULLISH" && (timeframeAlignment === "STRONG_BULLISH" || timeframeAlignment === "BULLISH");
+  const isBearishAligned = overallBias === "BEARISH" && (timeframeAlignment === "STRONG_BEARISH" || timeframeAlignment === "BEARISH");
+
+  if (!isBullishAligned && !isBearishAligned) {
+    return {
+      status: "WAIT", bias: "NEUTRAL", ...details,
+      reason: `WAIT — ${overallBias} OI bias requires aligned 15M context and 5M momentum (Current: 15M ${fifteenMinDirection}, 5M ${fiveMinDirection}, 1M ${oneMinDirection}).`,
+    };
+  }
+
+  if (cooldownRemainingSeconds > 0) {
+    return {
+      status: "WAIT", bias: "NEUTRAL", ...details,
+      reason: `WAIT — Reversal cooldown active for ${Math.ceil(cooldownRemainingSeconds / 60)} more minute(s).`,
+    };
+  }
+
+  const alignmentQualifier =
+    timeframeAlignment === "STRONG_BULLISH" || timeframeAlignment === "STRONG_BEARISH"
+      ? "Strong multi-timeframe alignment (15M+5M+1M)"
+      : `Higher-timeframe 15M+5M aligned${oneMinDirection !== overallBias ? ` (1M short-term ${oneMinDirection === "NEUTRAL" ? "flat" : "pullback"})` : ""}`;
+
   return {
     status: "CONFIRMED", bias: overallBias, ...details,
-    reason: `${overallBias} — 15M direction and 5M momentum align; market is trending${breakout || breakdown ? " with range break confirmation" : ""}.`,
+    reason: `${overallBias} — ${alignmentQualifier}; market is trending${breakout || breakdown ? " with range break confirmation" : ""}.`,
   };
 }
