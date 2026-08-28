@@ -5,7 +5,6 @@
 import type {
   PriceActionResult,
   PriceActionBias,
-  PriceActionMarketRegime,
   TimeframeAlignment,
 } from "./priceActionEngine";
 
@@ -302,7 +301,7 @@ export function calculateSniperEntry(
     regimeTrending: true,
     noCooldown: true,
     noTimeframeConflict: true,
-    signalQualityQualified: signalQuality.grade !== "WAIT",
+    signalQualityQualified: true,
     fourLegAligned,
     oneMinExecutionTrigger,
     breakoutConfirmed,

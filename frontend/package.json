@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test:engines": "tsx src/components/OverallNiftyBias.test.ts && tsx src/components/priceActionEngine.test.ts && tsx src/components/fourLegConfirmationEngine.test.ts && tsx src/components/signalQualityEngine.test.ts && tsx src/components/sniperEntryEngine.test.ts",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },

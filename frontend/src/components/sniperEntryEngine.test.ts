@@ -1,7 +1,6 @@
 import {
   calculateSniperEntry,
   getNextSniperEntryState,
-  type SniperEntryInput,
   type SniperEntryState,
 } from "./sniperEntryEngine";
 
