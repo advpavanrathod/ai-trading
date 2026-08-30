@@ -5,6 +5,48 @@ import {
 } from "react";
 
 import type { OiRow } from "./types";
+// import {
+//   calculateSniperAgreement,
+//   type SniperAgreementResult,
+// } from "./components/sniperAgreementEngine";
+
+// import {
+//   calculateSniperQuality,
+//   type SniperQualityResult,
+// } from "./components/sniperQualityEngine";
+
+// import {
+//   calculateSniperTrigger,
+//   type SniperTriggerResult,
+// } from "./components/sniperTriggerEngine";
+
+// import {
+//   calculateSniperDecision,
+//   type SniperDecisionResult,
+// } from "./components/sniperDecisionEngine";
+
+import {
+  calculateSniperAgreement,
+  inferAtmOiAgreement,
+  type SniperAgreementResult,
+} from "./components/sniperAgreementEngine";
+
+import {
+  calculateSniperQuality,
+  type SniperQualityInput,
+  type SniperQualityResult,
+} from "./components/sniperQualityEngine";
+
+import {
+  calculateSniperTrigger,
+  type SniperTriggerResult,
+} from "./components/sniperTriggerEngine";
+
+import {
+  calculateSniperDecision,
+} from "./components/sniperDecisionEngine";
+
+import SniperDecisionPanel from "./components/SniperDecisionPanel";
 
 import { useOiSocket } from "./hooks/useOiSocket";
 import { OiTable } from "./components/OiTable";
@@ -36,6 +78,9 @@ import {
   calculateFourLegStability,
   type FourLegStabilityState,
 } from "./components/fourLegStabilityEngine";
+import {
+  calculateAtmVwapConfirmation,
+} from "./components/optionVwapEngine";
 
 import {
   calculateSignalQuality,
@@ -262,6 +307,14 @@ export default function App() {
 
   const overall =
     calculateOverallNiftyBias(
+      rows,
+      atmStrike
+    );
+
+  // Diagnostic-only confirmation from the ATM option pair's own 10-minute
+  // volume-weighted prices. It does not alter existing entry gates.
+  const atmVwapConfirmation =
+    calculateAtmVwapConfirmation(
       rows,
       atmStrike
     );
@@ -922,7 +975,558 @@ export default function App() {
   console.log("==============================================");
 
   // ==========================================================
-  // STEP 38 — SNIPER ENTRY TRIGGER & EXECUTION
+  // STEP 38.1 — SNIPER DATA READINESS
+  // ==========================================================
+
+  const sniperDataReady =
+    spotPrice !== null &&
+    atmStrike !== null &&
+    lastUpdate !== null &&
+    rows.length >= 4 &&
+    priceHistory.length > 0;
+
+  // ==========================================================
+  // STEP 38.2 — SNIPER DIRECTION
+  //
+  // IMPORTANT:
+  // Never convert NEUTRAL into SHORT.
+  // Prefer the existing Overall NIFTY bias. If that is neutral,
+  // use the directional Four-Leg confirmation as a fallback.
+  // ==========================================================
+
+  const sniperDirection:
+    | "LONG"
+    | "SHORT"
+    | null =
+    overall.bias === "BULLISH"
+      ? "LONG"
+      : overall.bias === "BEARISH"
+        ? "SHORT"
+        : fourLeg.direction === "BULLISH"
+          ? "LONG"
+          : fourLeg.direction === "BEARISH"
+            ? "SHORT"
+            : null;
+
+  // ==========================================================
+  // STEP 38.3 — ATM OI + PRICE CONFIRMATION
+  // ==========================================================
+
+  const atmOiAgreement =
+    sniperDirection !== null &&
+    atmStrike !== null
+      ? inferAtmOiAgreement(
+          rows,
+          atmStrike,
+          sniperDirection
+        )
+      : {
+          confirmed: false,
+          signal: null,
+          reason:
+            "No valid directional bias is available for ATM OI confirmation.",
+        };
+
+  // ==========================================================
+  // STEP 38.4 — MARKET REGIME NORMALISATION
+  //
+  // priceActionEngine exposes TRENDING/SIDEWAYS/WARMING_UP.
+  // Sniper Agreement requires directional regime values.
+  // ==========================================================
+
+  const sniperMarketRegime =
+    priceAction.marketRegime === "TRENDING"
+      ? sniperDirection === "LONG"
+        ? "TRENDING_UP" as const
+        : sniperDirection === "SHORT"
+          ? "TRENDING_DOWN" as const
+          : "UNKNOWN" as const
+      : priceAction.breakout
+        ? sniperDirection === "LONG"
+          ? "BREAKOUT_UP" as const
+          : sniperDirection === "SHORT"
+            ? "BREAKOUT_DOWN" as const
+            : "UNKNOWN" as const
+        : priceAction.breakdown
+          ? sniperDirection === "SHORT"
+            ? "BREAKOUT_DOWN" as const
+            : sniperDirection === "LONG"
+              ? "BREAKOUT_UP" as const
+              : "UNKNOWN" as const
+          : priceAction.marketRegime === "SIDEWAYS"
+            ? "SIDEWAYS" as const
+            : "UNKNOWN" as const;
+
+  // ==========================================================
+  // STEP 38.5 — VOLUME / LIQUIDITY PARTICIPATION PROXY
+  //
+  // The current frontend has live option volume but no bid/ask
+  // spread or dedicated liquidity feed. Therefore we do NOT
+  // invent a volume ratio. We only confirm participation when
+  // all four core option rows have positive live volume.
+  // ==========================================================
+
+  const sniperCoreRows =
+    atmStrike !== null
+      ? rows.filter(
+          (row) =>
+            (row.strike === atmStrike ||
+              row.strike === atmStrike - 100) &&
+            (row.optionType === "CE" ||
+              row.optionType === "PE")
+        )
+      : [];
+
+  const sniperVolumeConfirmed =
+    sniperCoreRows.length === 4 &&
+    sniperCoreRows.every(
+      (row) =>
+        typeof row.volume === "number" &&
+        Number.isFinite(row.volume) &&
+        row.volume > 0
+    );
+
+  const sniperLiquidity =
+    sniperCoreRows.length === 0
+      ? {
+          state: "NOT_READY" as const,
+          score: 0,
+          reason:
+            "Four core option rows are not available.",
+        }
+      : sniperVolumeConfirmed
+        ? {
+            state: "HIGH" as const,
+            score: 100,
+            reason:
+              "All four core option contracts have live volume; participation proxy is HIGH.",
+          }
+        : sniperCoreRows.length >= 2
+          ? {
+              state: "MEDIUM" as const,
+              score: 60,
+              reason:
+                "Core option data is available but full four-leg volume participation is not confirmed.",
+            }
+          : {
+              state: "LOW" as const,
+              score: 30,
+              reason:
+                "Insufficient live option volume participation.",
+            };
+
+  // ==========================================================
+  // STEP 38.6 — SNIPER AGREEMENT ENGINE
+  // ==========================================================
+
+  let sniperAgreement:
+    | SniperAgreementResult
+    | null = null;
+
+  if (
+    sniperDirection !== null
+  ) {
+    sniperAgreement =
+      calculateSniperAgreement({
+        direction:
+          sniperDirection,
+
+        marketRegime:
+          sniperMarketRegime,
+
+        structure15m:
+          priceAction.fifteenMinDirection,
+
+        momentum5m:
+          priceAction.fiveMinDirection,
+
+        oiSignal:
+          atmOiAgreement.signal,
+
+        oiPriceConfirmed:
+          atmOiAgreement.confirmed,
+
+        oiPriceReason:
+          atmOiAgreement.reason,
+
+        volumeRatio:
+          null,
+
+        volumeConfirmed:
+          sniperVolumeConfirmed,
+
+        atmVwapBias:
+          atmVwapConfirmation.bias,
+
+        atmVwapConfirmed:
+          atmVwapConfirmation.status ===
+          "CONFIRMED",
+
+        fourLegBias:
+          fourLeg.direction,
+
+        fourLegStable:
+          fourLegStability.isStable,
+
+        fourLegConfirmed:
+          fourLeg.availableLegs ===
+            fourLeg.requiredLegs &&
+          (
+            fourLeg.direction ===
+              "BULLISH" ||
+            fourLeg.direction ===
+              "BEARISH"
+          ),
+
+        breakoutRetest:
+          priceAction.breakout
+            ? "BULLISH"
+            : priceAction.breakdown
+              ? "BEARISH"
+              : "NONE",
+
+        // PriceAction currently confirms breakout/breakdown,
+        // but it does not provide a separate retest confirmation.
+        // Leave this undefined rather than inventing a retest.
+        breakoutRetestConfirmed:
+          undefined,
+
+        liquidity:
+          sniperLiquidity,
+
+        dataReady:
+          sniperDataReady,
+
+        dangerousMarket:
+          false,
+
+        reversalCooldown:
+          priceAction.cooldownRemainingSeconds >
+          0,
+
+        existingEngineVeto:
+          false,
+      });
+  }
+
+  console.log(
+    "========== STEP 38.6 — SNIPER AGREEMENT =========="
+  );
+  console.log(
+    "DATA READY:",
+    sniperDataReady
+  );
+  console.log(
+    "DIRECTION:",
+    sniperDirection
+  );
+  console.log(
+    "STATE:",
+    sniperAgreement?.state ??
+      "DATA_NOT_READY"
+  );
+  console.log(
+    "SCORE:",
+    sniperAgreement?.score ??
+      0
+  );
+  console.log(
+    "AGREEMENT:",
+    sniperAgreement
+      ? `${sniperAgreement.agreementCount}/${sniperAgreement.legs.length}`
+      : "0/8"
+  );
+  console.log(
+    "LIQUIDITY:",
+    sniperAgreement?.liquidity ??
+      sniperLiquidity
+  );
+  console.log(
+    "SUMMARY:",
+    sniperAgreement?.summary ??
+      "Waiting for a valid directional setup."
+  );
+  console.log(
+    "LEGS:",
+    sniperAgreement?.legs ??
+      []
+  );
+  console.log(
+    "=================================================="
+  );
+
+  // ==========================================================
+  // STEP 38.6 — SNIPER QUALITY ENGINE
+  //
+  // Quality receives the SAME upstream confirmations used by
+  // the Agreement Engine. It does not create a new signal.
+  // ==========================================================
+
+  let sniperQuality:
+    | SniperQualityResult
+    | null = null;
+
+  let sniperTrigger:
+    | SniperTriggerResult
+    | null = null;
+
+  if (
+    sniperAgreement !== null &&
+    sniperDirection !== null
+  ) {
+    const sniperQualityInput: SniperQualityInput = {
+      direction:
+        sniperDirection,
+
+      agreementState:
+        sniperAgreement.state,
+
+      agreementCount:
+        sniperAgreement.agreementCount,
+
+      marketRegime:
+        sniperMarketRegime,
+
+      structure15m:
+        priceAction.fifteenMinDirection,
+
+      momentum5m:
+        priceAction.fiveMinDirection,
+
+      oiSignal:
+        atmOiAgreement.signal,
+
+      oiPriceConfirmed:
+        atmOiAgreement.confirmed,
+
+      oiPriceReason:
+        atmOiAgreement.reason,
+
+      volumeRatio:
+        null,
+
+      volumeConfirmed:
+        sniperVolumeConfirmed,
+
+      atmVwapBias:
+        atmVwapConfirmation.bias,
+
+      atmVwapConfirmed:
+        atmVwapConfirmation.status ===
+        "CONFIRMED",
+
+      fourLegBias:
+        fourLeg.direction,
+
+      fourLegStable:
+        fourLegStability.isStable,
+
+      fourLegConfirmed:
+        fourLeg.availableLegs ===
+          fourLeg.requiredLegs &&
+        (
+          fourLeg.direction ===
+            "BULLISH" ||
+          fourLeg.direction ===
+            "BEARISH"
+        ),
+
+      breakoutRetest:
+        priceAction.breakout
+          ? "BULLISH"
+          : priceAction.breakdown
+            ? "BEARISH"
+            : "NONE",
+
+      breakoutRetestConfirmed:
+        undefined,
+
+      liquidity:
+        sniperLiquidity,
+
+      dataReady:
+        sniperDataReady,
+
+      dangerousMarket:
+        false,
+
+      reversalCooldown:
+        priceAction.cooldownRemainingSeconds >
+        0,
+    };
+
+    sniperQuality =
+      calculateSniperQuality(
+        sniperQualityInput
+      );
+
+    // ========================================================
+    // STEP 38.7 — SNIPER TRIGGER ENGINE
+    //
+    // Trigger uses the same quality input and only treats an
+    // actual PriceAction breakout/breakdown as trigger-confirmed.
+    // No artificial retest confirmation is created.
+    // ========================================================
+
+    const triggerPrice =
+      sniperDirection === "LONG"
+        ? priceAction.recentHigh
+        : priceAction.recentLow;
+
+    const triggerConfirmed =
+      sniperDirection === "LONG"
+        ? priceAction.breakout
+        : priceAction.breakdown;
+
+    const chaseRisk =
+      spotPrice !== null &&
+      triggerPrice !== null
+        ? sniperDirection === "LONG"
+          ? spotPrice >
+            triggerPrice * 1.0025
+          : spotPrice <
+            triggerPrice * 0.9975
+        : false;
+
+    // Use a typed local object so the exact quality input passed
+    // to the Trigger Engine remains visible and auditable.
+    sniperTrigger =
+      calculateSniperTrigger({
+        direction:
+          sniperDirection,
+
+        quality:
+          sniperQualityInput,
+
+        currentPrice:
+          spotPrice,
+
+        triggerPrice,
+
+        retestLow:
+          null,
+
+        retestHigh:
+          null,
+
+        extensionATR:
+          null,
+
+        atr:
+          null,
+
+        invalidationPrice:
+          null,
+
+        triggerConfirmed,
+
+        retestConfirmed:
+          false,
+
+        chaseRisk,
+      });
+  }
+
+  console.log(
+    "========== STEP 38.6 — SNIPER QUALITY =========="
+  );
+  console.log(
+    "STATE:",
+    sniperQuality?.state ??
+      "DATA_NOT_READY"
+  );
+  console.log(
+    "DIRECTION:",
+    sniperQuality?.direction ??
+      null
+  );
+  console.log(
+    "SCORE:",
+    sniperQuality?.score ??
+      0
+  );
+  console.log(
+    "TRIGGER READY:",
+    sniperQuality?.triggerReady ??
+      false
+  );
+  console.log(
+    "REASON:",
+    sniperQuality?.reason ??
+      "Quality engine is waiting for Agreement."
+  );
+  console.log(
+    "FACTORS:",
+    sniperQuality?.factors ??
+      []
+  );
+  console.log(
+    "================================================"
+  );
+
+  console.log(
+    "========== STEP 38.7 — SNIPER TRIGGER =========="
+  );
+  console.log(
+    "STATE:",
+    sniperTrigger?.state ??
+      "DATA_NOT_READY"
+  );
+  console.log(
+    "TYPE:",
+    sniperTrigger?.triggerType ??
+      "NONE"
+  );
+  console.log(
+    "ENTRY:",
+    sniperTrigger?.entryPrice ??
+      null
+  );
+  console.log(
+    "STOP:",
+    sniperTrigger?.stopLoss ??
+      null
+  );
+  console.log(
+    "TARGET 1:",
+    sniperTrigger?.target1 ??
+      null
+  );
+  console.log(
+    "TARGET 2:",
+    sniperTrigger?.target2 ??
+      null
+  );
+  console.log(
+    "RR1:",
+    sniperTrigger?.riskReward1 ??
+      0
+  );
+  console.log(
+    "RR2:",
+    sniperTrigger?.riskReward2 ??
+      0
+  );
+  console.log(
+    "TRIGGER READY:",
+    sniperTrigger?.triggerReady ??
+      false
+  );
+  console.log(
+    "REASON:",
+    sniperTrigger?.reason ??
+      "Trigger engine is waiting for a qualified setup."
+  );
+  console.log(
+    "================================================"
+  );
+
+  // ==========================================================
+  // STEP 38.8 — EXISTING SNIPER ENTRY DIAGNOSTIC
+  //
+  // Preserved intentionally. This legacy/diagnostic engine is
+  // NOT used to override the new Agreement → Quality → Trigger
+  // → Decision pipeline.
   // ==========================================================
 
   const latestSpotSample =
@@ -962,6 +1566,108 @@ export default function App() {
   console.log("IS DUPLICATE:", sniperEntry.isDuplicateTrigger);
   console.log("==============================================");
 
+  // ==========================================================
+  // STEP 39 — FINAL SNIPER DECISION
+  // ==========================================================
+
+  const sniperDecision =
+    calculateSniperDecision({
+      agreementState:
+        sniperAgreement?.state ??
+        "DATA_NOT_READY",
+
+      quality:
+        sniperQuality,
+
+      trigger:
+        sniperTrigger,
+
+      dataReady:
+        sniperDataReady,
+
+      dangerousMarket:
+        false,
+
+      reversalCooldown:
+        priceAction.cooldownRemainingSeconds >
+        0,
+    });
+
+  console.log(
+    "========== FINAL SNIPER DECISION =========="
+  );
+  console.log(
+    "STATE:",
+    sniperDecision.state
+  );
+  console.log(
+    "DIRECTION:",
+    sniperDecision.direction
+  );
+  console.log(
+    "SCORE:",
+    sniperDecision.score
+  );
+  console.log(
+    "TRIGGER READY:",
+    sniperDecision.triggerReady
+  );
+  console.log(
+    "ENTRY:",
+    sniperDecision.entryPrice
+  );
+  console.log(
+    "STOP:",
+    sniperDecision.stopLoss
+  );
+  console.log(
+    "TARGET 1:",
+    sniperDecision.target1
+  );
+  console.log(
+    "TARGET 2:",
+    sniperDecision.target2
+  );
+  console.log(
+    "TRIGGER TYPE:",
+    sniperDecision.triggerType
+  );
+  console.log(
+    "REASON:",
+    sniperDecision.reason
+  );
+  console.log(
+    "FACTORS:",
+    sniperDecision.factors
+  );
+  console.log(
+    "===========================================");
+
+  // Preserve the last confirmed direction so an opposite OI reading
+  // cannot immediately flip price-action confirmation during chop.
+  useEffect(() => {
+    const latest =
+      priceHistory[priceHistory.length - 1];
+
+    if (!latest) {
+      return;
+    }
+
+    priceActionConfirmationRef.current =
+      getNextPriceActionConfirmationState(
+        priceAction,
+        priceActionConfirmationRef.current,
+        latest.timestamp
+      );
+
+    sniperEntryMemoryRef.current =
+      getNextSniperEntryState(
+        sniperEntry,
+        sniperEntryMemoryRef.current,
+        latest.timestamp,
+        latest.price
+      );
+  }, [priceAction, sniperEntry, priceHistory]);
   // Preserve the last confirmed direction so an opposite OI reading
   // cannot immediately flip price-action confirmation during chop.
   useEffect(() => {
@@ -1061,6 +1767,20 @@ export default function App() {
             : "●";
 
 
+  //  const sniperDirection =
+  // overall.bias === "BULLISH"
+  //   ? "LONG"
+  //   : overall.bias === "BEARISH"
+  //     ? "SHORT"
+  //     : null;
+      
+  // const sniperDataReady =
+  // sniperDirection !== null &&
+  // spotPrice !== null &&
+  // rows.length > 0;
+
+  
+
   // ==========================================================
   // RENDER
   // ==========================================================
@@ -1079,6 +1799,7 @@ export default function App() {
           "border-box",
       }}
     >
+      <SniperDecisionPanel decision={sniperDecision} />
 
       {/* =====================================================
           HEADER
@@ -2015,6 +2736,16 @@ export default function App() {
             Four-leg stability: {fourLegStability.isStable ? "STABLE" : "WATCH"}
             {" "}({fourLegStability.consecutiveSnapshots}/{fourLegStability.requiredSnapshots})
           </span>
+          <span
+            style={{
+              color: atmVwapConfirmation.status === "CONFIRMED" ? "#75b798" : "#adb5bd",
+              fontWeight: atmVwapConfirmation.status === "CONFIRMED" ? 700 : 400,
+            }}
+            title={atmVwapConfirmation.reason}
+          >
+            ATM 10M VWAP: {atmVwapConfirmation.status}
+            {atmVwapConfirmation.bias !== "NEUTRAL" ? ` ${atmVwapConfirmation.bias}` : ""}
+          </span>
         </div>
       </div>
 
@@ -2076,3 +2807,7 @@ export default function App() {
     </div>
   );
 }
+
+
+
+

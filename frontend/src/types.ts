@@ -69,6 +69,10 @@ export interface OiRow {
 
   volume: number;
 
+  // Rolling 10-minute option VWAP calculated server-side from incremental
+  // Angel One traded-volume snapshots. Null until enough volume is present.
+  vwap10m?: number | null;
+
   instant: WindowChange;
 
   oneMin: WindowChange;

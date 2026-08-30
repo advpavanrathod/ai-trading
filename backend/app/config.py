@@ -62,6 +62,12 @@ class Settings:
         os.getenv("HISTORY_RETENTION_SECONDS", "1200")
     )
 
+    # Rolling option VWAP uses incremental traded volume from the
+    # Angel One FULL-mode feed. Retention must remain longer than this window.
+    OPTION_VWAP_WINDOW_SECONDS = int(
+        os.getenv("OPTION_VWAP_WINDOW_SECONDS", "600")
+    )
+
     # ---------------------------------------------------------
     # Authentication safety
     # ---------------------------------------------------------

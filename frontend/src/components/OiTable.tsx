@@ -227,6 +227,26 @@ function ChangeCell({
   );
 }
 
+function VwapCell({ row }: { row: OiRow }) {
+  const vwap = row.vwap10m;
+
+  if (vwap === null || vwap === undefined || vwap <= 0) {
+    return <td style={{ padding: "10px 12px", color: "#868e96", fontSize: 12 }}>Warming up…</td>;
+  }
+
+  const difference = row.ltp - vwap;
+  const above = difference > 0;
+
+  return (
+    <td style={{ padding: "10px 12px", fontSize: 12, whiteSpace: "nowrap" }}>
+      <div style={{ fontWeight: 700, color: "#e9ecef" }}>{vwap.toFixed(2)}</div>
+      <div style={{ color: above ? "#75b798" : "#ea868f" }}>
+        {above ? "▲" : "▼"} {difference >= 0 ? "+" : ""}{difference.toFixed(2)}
+      </div>
+    </td>
+  );
+}
+
 /* ============================================================
    EVENT COLOR
    ============================================================ */
@@ -548,7 +568,7 @@ export function OiTable({
       <table
         style={{
           width: "100%",
-          minWidth: 1450,
+          minWidth: 1580,
           borderCollapse: "collapse",
           color: "#e9ecef",
         }}
@@ -587,6 +607,14 @@ export function OiTable({
               }}
             >
               LTP
+            </th>
+
+            <th
+              style={{
+                padding: "9px 12px",
+              }}
+            >
+              10M VWAP
             </th>
 
             <th
@@ -737,6 +765,8 @@ export function OiTable({
                   {row.ltp.toFixed(2)}
                 </td>
 
+                <VwapCell row={row} />
+
                 {/* OI */}
 
                 <td
@@ -823,7 +853,7 @@ export function OiTable({
           {sorted.length === 0 && (
             <tr>
               <td
-                colSpan={10}
+                colSpan={11}
                 style={{
                   padding: 24,
                   textAlign: "center",

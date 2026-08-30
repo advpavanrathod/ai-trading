@@ -1,0 +1,294 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  calculateSniperQuality,
+  type SniperQualityInput,
+} from "./sniperQualityEngine";
+
+function baseInput(
+  overrides: Partial<SniperQualityInput> = {}
+): SniperQualityInput {
+  return {
+    direction: "LONG",
+
+    agreementState: "SNIPER_ARMED",
+    agreementCount: 8,
+
+    marketRegime: "TRENDING_UP",
+
+    structure15m: "BULLISH",
+    momentum5m: "BULLISH",
+
+    oiSignal: "LONG_BUILDUP",
+    oiPriceConfirmed: true,
+
+    volumeRatio: 1.8,
+    volumeConfirmed: true,
+
+    atmVwapBias: "BULLISH",
+    atmVwapConfirmed: true,
+
+    fourLegBias: "BULLISH",
+    fourLegStable: true,
+    fourLegConfirmed: true,
+
+    breakoutRetest: "BULLISH",
+    breakoutRetestConfirmed: true,
+
+    liquidity: {
+      state: "HIGH",
+      score: 95,
+      reason: "Strong liquidity",
+    },
+
+    dataReady: true,
+
+    dangerousMarket: false,
+    reversalCooldown: false,
+
+    ...overrides,
+  };
+}
+
+describe("sniperQualityEngine", () => {
+  it("returns a high-quality LONG setup for a clean sniper setup", () => {
+    const result = calculateSniperQuality(baseInput());
+
+    expect(result.state).toBe("QUALIFIED");
+    expect(result.direction).toBe("LONG");
+    expect(result.score).toBeGreaterThanOrEqual(80);
+    expect(result.score).toBeLessThanOrEqual(100);
+    expect(result.triggerReady).toBe(true);
+  });
+
+  it("returns a high-quality SHORT setup when all signals are bearish", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        direction: "SHORT",
+        marketRegime: "TRENDING_DOWN",
+        structure15m: "BEARISH",
+        momentum5m: "BEARISH",
+        oiSignal: "SHORT_BUILDUP",
+        atmVwapBias: "BEARISH",
+        fourLegBias: "BEARISH",
+        breakoutRetest: "BEARISH",
+      })
+    );
+
+    expect(result.state).toBe("QUALIFIED");
+    expect(result.direction).toBe("SHORT");
+    expect(result.score).toBeGreaterThanOrEqual(80);
+    expect(result.triggerReady).toBe(true);
+  });
+
+  it("does not qualify when sniper agreement is only WATCH", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        agreementState: "WATCH",
+        agreementCount: 7,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("hard-vetoes AVOID agreement state", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        agreementState: "AVOID",
+      })
+    );
+
+    expect(result.state).toBe("AVOID");
+    expect(result.triggerReady).toBe(false);
+    expect(result.score).toBe(0);
+  });
+
+  it("returns DATA_NOT_READY when upstream data is not ready", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        dataReady: false,
+      })
+    );
+
+    expect(result.state).toBe("DATA_NOT_READY");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("hard-vetoes dangerous market conditions", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        dangerousMarket: true,
+      })
+    );
+
+    expect(result.state).toBe("AVOID");
+    expect(result.triggerReady).toBe(false);
+    expect(result.score).toBe(0);
+  });
+
+  it("hard-vetoes reversal cooldown", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        reversalCooldown: true,
+      })
+    );
+
+    expect(result.state).toBe("AVOID");
+    expect(result.triggerReady).toBe(false);
+    expect(result.score).toBe(0);
+  });
+
+  it("rejects low liquidity even when technical signals are strong", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        liquidity: {
+          state: "LOW",
+          score: 20,
+          reason: "Insufficient liquidity",
+        },
+      })
+    );
+
+    expect(result.state).toBe("AVOID");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify when 15M structure opposes the trade direction", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        structure15m: "BEARISH",
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify when 5M momentum opposes the trade direction", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        momentum5m: "BEARISH",
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify without directional OI/price confirmation", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        oiPriceConfirmed: false,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify when ATM VWAP opposes the trade", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        atmVwapBias: "BEARISH",
+        atmVwapConfirmed: true,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify when four-leg confirmation opposes the trade", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        fourLegBias: "BEARISH",
+        fourLegStable: true,
+        fourLegConfirmed: true,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify when breakout-retest confirmation opposes the trade", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        breakoutRetest: "BEARISH",
+        breakoutRetestConfirmed: true,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify a sideways market", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        marketRegime: "SIDEWAYS",
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("does not qualify neutral OI signal", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        oiSignal: "NEUTRAL",
+        oiPriceConfirmed: false,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("accepts SHORT_COVERING as directional confirmation for LONG", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        direction: "LONG",
+        oiSignal: "SHORT_COVERING",
+      })
+    );
+
+    expect(result.state).toBe("QUALIFIED");
+    expect(result.direction).toBe("LONG");
+  });
+
+  it("accepts LONG_UNWINDING as directional confirmation for SHORT", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        direction: "SHORT",
+        marketRegime: "TRENDING_DOWN",
+        structure15m: "BEARISH",
+        momentum5m: "BEARISH",
+        oiSignal: "LONG_UNWINDING",
+        atmVwapBias: "BEARISH",
+        fourLegBias: "BEARISH",
+        breakoutRetest: "BEARISH",
+      })
+    );
+
+    expect(result.state).toBe("QUALIFIED");
+    expect(result.direction).toBe("SHORT");
+  });
+
+  it("keeps score within 0-100", () => {
+    const result = calculateSniperQuality(baseInput());
+
+    expect(result.score).toBeGreaterThanOrEqual(0);
+    expect(result.score).toBeLessThanOrEqual(100);
+  });
+
+  it("provides reasons for the quality decision", () => {
+    const result = calculateSniperQuality(baseInput());
+
+    expect(result.reason.length).toBeGreaterThan(0);
+    expect(result.factors.length).toBeGreaterThan(0);
+  });
+});
