@@ -32,6 +32,10 @@ import {
 import {
   calculateFourLegConfirmation,
 } from "./components/fourLegConfirmationEngine";
+import {
+  calculateFourLegStability,
+  type FourLegStabilityState,
+} from "./components/fourLegStabilityEngine";
 
 import {
   calculateSignalQuality,
@@ -112,6 +116,11 @@ export default function App() {
     status,
   } = useOiSocket();
 
+  const snapshotLabel =
+    lastUpdate === null
+      ? "Snapshot: waiting for live data"
+      : `Snapshot: ${new Date(lastUpdate * 1000).toLocaleTimeString()}`;
+
   /*
    =========================================================
    STEP 35.5 — FOUR-LEG TRANSITION MEMORY
@@ -131,6 +140,10 @@ export default function App() {
   // STEP 38 — Sniper entry execution memory.
   const sniperEntryMemoryRef =
     useRef<SniperEntryState | null>(null);
+
+  // Diagnostic-only: records consecutive, timestamped four-leg confirmations.
+  const fourLegStabilityRef =
+    useRef<FourLegStabilityState | null>(null);
 
   // ==========================================================
   // MARKET SESSION STATE
@@ -266,6 +279,17 @@ export default function App() {
       rows,
       atmStrike
     );
+
+  const fourLegStability =
+    calculateFourLegStability({
+      previousState: fourLegStabilityRef.current,
+      direction: fourLeg.direction,
+      timestamp: lastUpdate,
+    });
+
+  useEffect(() => {
+    fourLegStabilityRef.current = fourLegStability.nextState;
+  }, [fourLegStability.nextState]);
 
   // ==========================================================
   // STEP 34.7 — LIVE FOUR-LEG CORE DIAGNOSTIC
@@ -1796,6 +1820,15 @@ export default function App() {
               >
                 SIGNAL QUALITY & SNIPER QUALIFICATION
               </div>
+              <div
+                style={{
+                  fontSize: 12,
+                  color: "#75b798",
+                  marginBottom: 8,
+                }}
+              >
+                {snapshotLabel}
+              </div>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 {/* Grade Badge */}
                 <span
@@ -1972,6 +2005,16 @@ export default function App() {
               ⚠️ 1M Pullback In Progress
             </span>
           )}
+          <span
+            style={{
+              color: fourLegStability.isStable ? "#75b798" : "#adb5bd",
+              fontWeight: fourLegStability.isStable ? 700 : 400,
+            }}
+            title={fourLegStability.reason}
+          >
+            Four-leg stability: {fourLegStability.isStable ? "STABLE" : "WATCH"}
+            {" "}({fourLegStability.consecutiveSnapshots}/{fourLegStability.requiredSnapshots})
+          </span>
         </div>
       </div>
 
@@ -1997,6 +2040,7 @@ export default function App() {
         priceAction={
           priceAction
         }
+        snapshotLabel={snapshotLabel}
       />
 
 

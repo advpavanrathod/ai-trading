@@ -793,6 +793,7 @@ export function TradeReadiness({
   confidence,
   atmStrike,
   priceAction,
+  snapshotLabel,
 }: {
   rows: OiRow[];
   overallBias: Bias;
@@ -800,6 +801,7 @@ export function TradeReadiness({
   confidence: number;
   atmStrike: number | null;
   priceAction: PriceActionResult;
+  snapshotLabel: string;
 }) {
   const result =
   calculateTradeReadiness(
@@ -840,6 +842,16 @@ export function TradeReadiness({
             }}
           >
             TRADE READINESS
+          </div>
+
+          <div
+            style={{
+              fontSize: 12,
+              color: "#75b798",
+              marginBottom: 8,
+            }}
+          >
+            {snapshotLabel}
           </div>
 
           <ReadinessBadge
