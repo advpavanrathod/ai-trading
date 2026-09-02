@@ -21,7 +21,16 @@ function toApiDate(local: string): string {
   return local.replace("T", " ");
 }
 
-export function HistoryPanel() {
+export function HistoryPanel({
+  history,
+}: {
+  history: {
+    timestamp: number;
+    price: number;
+  }[];
+}) {
+  console.log("HISTORY PANEL RECEIVED:", history.length, history);
+  
   const [strike, setStrike] = useState("24500");
   const [optionType, setOptionType] = useState<"CE" | "PE">("CE");
   const [interval, setInterval_] = useState("ONE_MINUTE");

@@ -83,6 +83,7 @@ export function SniperDecisionPanel({
   decision,
 }: SniperDecisionPanelProps) {
   const stateColor = getStateColor(decision.state);
+  console.log("SniperDecisionPanel decision:", decision);
 
   const directionColor =
     decision.direction === "LONG"

@@ -1,16 +1,17 @@
-﻿import asyncio
+from __future__ import annotations
+
+import asyncio
 import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
-import token
+from typing import Any
+
+from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
 from .auth import login
-from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 from .config import settings
-
 from .oi_event_engine import detect_oi_event
-
 from .instruments import (
     get_atm_strike,
     get_current_nifty_price,
@@ -18,10 +19,15 @@ from .instruments import (
     load_nifty_option_tokens,
 )
 from .websocket_manager import manager
-
 from .data_readiness import (
     DataReadinessResult,
     calculate_data_readiness,
+)
+from .signal_engine import (
+    SignalEngineConfig,
+    calculate_contract_oi_metrics,
+    calculate_relative_volume,
+    evaluate_market_signal,
 )
 
 logger = logging.getLogger("oi_app.feed")
@@ -29,8 +35,6 @@ logger = logging.getLogger("oi_app.feed")
 
 # ============================================================
 # OI FIELD COMPATIBILITY
-# Angel FULL-mode response may use different OI field names
-# depending on SDK/API version.
 # ============================================================
 
 _OI_KEYS = (
@@ -60,13 +64,8 @@ def _extract_ltp(row: dict):
 
     return None
 
+
 def _extract_volume(row: dict):
-    """
-    Extract traded volume from Angel One FULL-mode response.
-
-    Angel One field names can vary by API/SDK response.
-    """
-
     volume_keys = (
         "tradeVolume",
         "tradedVolume",
@@ -84,6 +83,8 @@ def _extract_volume(row: dict):
                 return None
 
     return None
+
+
 # ============================================================
 # SNAPSHOT
 # ============================================================
@@ -94,14 +95,17 @@ class Snapshot:
     ltp: float
     oi: float
     volume: float
+
+
 # ============================================================
-# NIFTY SPOT PRICE SNAPSHOT
+# NIFTY SPOT SNAPSHOT
 # ============================================================
 
 @dataclass
 class SpotSnapshot:
     ts: float
     price: float
+
 
 # ============================================================
 # TOKEN STATE
@@ -110,11 +114,11 @@ class SpotSnapshot:
 @dataclass
 class TokenState:
     strike: float
-    option_type: str  # "CE" / "PE"
+    option_type: str
     token: str
 
     history: deque = field(
-        default_factory=lambda: deque()
+        default_factory=deque
     )
 
     def add(
@@ -122,14 +126,12 @@ class TokenState:
         snap: Snapshot,
         retention_seconds: int,
     ):
-        """
-        Add a snapshot and remove snapshots older than
-        the configured retention period.
-        """
-
         self.history.append(snap)
 
-        cutoff = snap.ts - retention_seconds
+        cutoff = (
+            snap.ts
+            - retention_seconds
+        )
 
         while (
             self.history
@@ -141,14 +143,6 @@ class TokenState:
         self,
         seconds_ago: float,
     ):
-        """
-        Find the closest snapshot at or before
-        (latest timestamp - seconds_ago).
-
-        Returns None if historical data is not
-        available yet.
-        """
-
         if not self.history:
             return None
 
@@ -168,39 +162,57 @@ class TokenState:
         return best
 
 
+# ============================================================
+# ROLLING VWAP
+# ============================================================
+
 def _rolling_option_vwap(
     history: deque,
     window_seconds: int,
 ):
-    """Return a rolling option VWAP from cumulative traded-volume snapshots.
-
-    Angel One supplies cumulative volume. Each positive volume increment is
-    weighted at the latest sampled LTP. Negative increments are ignored as a
-    volume reset/correction, preventing them from corrupting VWAP.
-    """
-
     if len(history) < 2:
         return None
 
-    cutoff = history[-1].ts - window_seconds
+    cutoff = (
+        history[-1].ts
+        - window_seconds
+    )
+
     weighted_price = 0.0
     traded_volume = 0.0
+
     previous = history[0]
 
     for current in list(history)[1:]:
+
         if current.ts > cutoff:
-            volume_delta = current.volume - previous.volume
+
+            volume_delta = (
+                current.volume
+                - previous.volume
+            )
 
             if volume_delta > 0:
-                weighted_price += current.ltp * volume_delta
-                traded_volume += volume_delta
+
+                weighted_price += (
+                    current.ltp
+                    * volume_delta
+                )
+
+                traded_volume += (
+                    volume_delta
+                )
 
         previous = current
 
     if traded_volume <= 0:
         return None
 
-    return round(weighted_price / traded_volume, 2)
+    return round(
+        weighted_price
+        / traded_volume,
+        2,
+    )
 
 
 # ============================================================
@@ -212,20 +224,28 @@ def _classify(
     oi_change: float,
 ) -> str:
 
-    # Price â†‘ + OI â†‘
-    if price_change > 0 and oi_change > 0:
+    if (
+        price_change > 0
+        and oi_change > 0
+    ):
         return "LONG_BUILDUP"
 
-    # Price â†“ + OI â†‘
-    if price_change < 0 and oi_change > 0:
+    if (
+        price_change < 0
+        and oi_change > 0
+    ):
         return "SHORT_BUILDUP"
 
-    # Price â†‘ + OI â†“
-    if price_change > 0 and oi_change < 0:
+    if (
+        price_change > 0
+        and oi_change < 0
+    ):
         return "SHORT_COVERING"
 
-    # Price â†“ + OI â†“
-    if price_change < 0 and oi_change < 0:
+    if (
+        price_change < 0
+        and oi_change < 0
+    ):
         return "LONG_UNWINDING"
 
     return "NEUTRAL"
@@ -253,7 +273,10 @@ def _window_signal(
         seconds_ago
     )
 
-    if prior is None or prior is latest:
+    if (
+        prior is None
+        or prior is latest
+    ):
         return {
             "oiChange": None,
             "priceChange": None,
@@ -261,12 +284,14 @@ def _window_signal(
         }
 
     price_change = round(
-        latest.ltp - prior.ltp,
+        latest.ltp
+        - prior.ltp,
         2,
     )
 
     oi_change = (
-        latest.oi - prior.oi
+        latest.oi
+        - prior.oi
     )
 
     return {
@@ -288,86 +313,102 @@ class OiFeedEngine:
     def __init__(self):
 
         self.smart_api = None
-        # ============================================================
-        # LIVE WEBSOCKET V2
-        # ============================================================
-        # SmartWebSocketV2 provides the live NFO market feed.
-        # REST getMarketData() remains available as a fallback
-        # during the migration.
-        # ============================================================
+
+        self.strikes_map: dict = {}
+
+        self.token_states: dict[
+            str,
+            TokenState
+        ] = {}
+
+        self.data_readiness_result: (
+            DataReadinessResult
+        ) = calculate_data_readiness([])
+
+        self.current_atm = None
+
+        # ----------------------------------------------------
+        # LIVE NIFTY SPOT
+        # ----------------------------------------------------
+
+        self.current_spot = None
+
+        self.spot_history: deque = deque()
+
+        # ----------------------------------------------------
+        # LOGIN
+        # ----------------------------------------------------
+
+        self.last_login_ts = 0.0
+
+        # ----------------------------------------------------
+        # ATM RECOMPUTE
+        # ----------------------------------------------------
+
+        self.last_strike_recompute_ts = 0.0
+
+        # ----------------------------------------------------
+        # STOP
+        # ----------------------------------------------------
+
+        self._stop = asyncio.Event()
+
+        # ----------------------------------------------------
+        # SMART WEBSOCKET
+        # ----------------------------------------------------
 
         self.websocket = None
 
         self.websocket_connected = False
+
         self.websocket_subscribed_tokens = set()
 
-        self.strikes_map: dict = {}
+        self.websocket_loop = None
 
-        # token -> TokenState
-        self.token_states: dict[str, TokenState] = {}
+        # ----------------------------------------------------
+        # DIAGNOSTICS
+        # ----------------------------------------------------
 
-        # ============================================================
-        # DATA READINESS ENGINE
-        # ============================================================
-        # Tracks historical data availability for:
-        #   - 1 minute analysis
-        #   - 5 minute analysis
-        #
-        # This does NOT require the live market to be open.
-        # ============================================================
+        self.websocket_tick_count = 0
 
-        self.data_readiness_result: DataReadinessResult = (
-            calculate_data_readiness([])
-        )
+        self.nifty_tick_count = 0
 
-        self.current_atm = None
+        self.option_tick_count = 0
 
-        # Current live NIFTY spot price.
-        self.current_spot = None
 
-        # Historical NIFTY spot prices.
-        # Used by the frontend for 1-minute and 5-minute
-        # price-action confirmation.
-        self.spot_history: deque = deque()
-
-        self.last_login_ts = 0.0
-
-        self.last_strike_recompute_ts = 0.0
-
-        self._stop = asyncio.Event()
-
-        # ============================================================
-        # DATA READINESS UPDATE
-        # ============================================================
+    # ========================================================
+    # DATA READINESS
+    # ========================================================
 
     def _update_data_readiness(self):
-        """
-        Recalculate historical data readiness using
-        the currently tracked TokenState objects.
 
-        This calculation is completely offline.
-        """
-
-        self.data_readiness_result = calculate_data_readiness(
-            self.token_states.values()
+        self.data_readiness_result = (
+            calculate_data_readiness(
+                self.token_states.values()
+            )
         )
 
         return self.data_readiness_result
 
-    # ============================================================
+
+    # ========================================================
     # NIFTY SPOT HISTORY
-    # ============================================================
+    # ========================================================
 
     def _add_spot_history(
         self,
         timestamp: float,
         price: float,
     ):
-        """
-        Add the latest NIFTY spot price to the historical
-        buffer and remove data older than the configured
-        retention period.
-        """
+
+        print(
+            "[OI WS] SPOT HISTORY APPEND:",
+            {
+                "timestamp": timestamp,
+                "price": price,
+                "history_before": len(self.spot_history),
+            }
+        )
 
         self.spot_history.append(
             SpotSnapshot(
@@ -387,63 +428,350 @@ class OiFeedEngine:
         ):
             self.spot_history.popleft()
 
+
     # ========================================================
-    # START
+    # BUILD SNAPSHOT
     # ========================================================
 
-    async def start(self):
+    def _build_snapshot_payload(self):
 
-        await self._ensure_login()
+        now = time.time()
 
-        self.strikes_map = (
-            load_nifty_option_tokens(
-                settings.EXPIRY_STR
+        engine_config = SignalEngineConfig(
+            WEIGHT_5M_STRUCTURE=getattr(settings, "SIGNAL_WEIGHT_5M", 25.0),
+            WEIGHT_3M_IMPULSE=getattr(settings, "SIGNAL_WEIGHT_3M", 25.0),
+            WEIGHT_1M_EXECUTION=getattr(settings, "SIGNAL_WEIGHT_1M", 20.0),
+            WEIGHT_OI_FLOW=getattr(settings, "SIGNAL_WEIGHT_OI", 15.0),
+            WEIGHT_RELATIVE_VOLUME=getattr(settings, "SIGNAL_WEIGHT_RVOL", 15.0),
+        )
+
+        market_signal = evaluate_market_signal(
+            self.spot_history,
+            self.token_states,
+            self.current_atm,
+            config=engine_config,
+            current_time=now,
+        )
+
+        payload_rows = []
+
+        for token, state in self.token_states.items():
+
+            if not state.history:
+                continue
+
+            latest = state.history[-1]
+
+            ltp = latest.ltp
+            oi = latest.oi
+            volume = latest.volume
+
+            vwap_10m = _rolling_option_vwap(
+                state.history,
+                settings.OPTION_VWAP_WINDOW_SECONDS,
             )
-        )
 
-        await self._recompute_strikes(
-            force=True
-        )
+            instant = _window_signal(
+                state,
+                seconds_ago=(
+                    settings.POLL_INTERVAL_SECONDS
+                    * 1.5
+                ),
+            )
 
-        # Start live NFO WebSocket feed.
-        asyncio.create_task(
-            self._start_websocket()
-        )
+            one_min = _window_signal(
+                state,
+                seconds_ago=60,
+            )
 
-        asyncio.create_task(
-            self._run()
-        )
+            five_min = _window_signal(
+                state,
+                seconds_ago=300,
+            )
+
+            oi_event = detect_oi_event(
+                state.history
+            )
+
+            oi_metrics = calculate_contract_oi_metrics(
+                state.history,
+                config=engine_config,
+            )
+
+            rvol_metric = calculate_relative_volume(
+                state.history,
+                window_seconds=60.0,
+                lookback_seconds=300.0,
+                config=engine_config,
+            )
+
+            payload_rows.append(
+                {
+                    "strike": state.strike,
+                    "optionType": state.option_type,
+                    "token": token,
+                    "ltp": ltp,
+                    "oi": oi,
+                    "volume": volume,
+                    "vwap10m": vwap_10m,
+                    "instant": instant,
+                    "oneMin": one_min,
+                    "fiveMin": five_min,
+                    "oiChange": oi_metrics["oiChange"],
+                    "oiChangePct": oi_metrics["oiChangePct"],
+                    "oiAcceleration": oi_metrics["oiAcceleration"],
+                    "oiTrend": oi_metrics["oiTrend"],
+                    "oiStrength": oi_metrics["oiStrength"],
+                    "oiPersistence": oi_metrics["oiPersistence"],
+                    "oiPersistenceScore": oi_metrics["oiPersistenceScore"],
+                    "relativeVolume": rvol_metric.level,
+                    "volumeRatio": rvol_metric.ratio,
+
+                    "oiEvent": {
+                        "event":
+                            oi_event.event,
+
+                        "strength":
+                            oi_event.strength,
+
+                        "confidence":
+                            oi_event.confidence,
+
+                        "priceChange":
+                            oi_event.price_change,
+
+                        "priceChangePct":
+                            oi_event.price_change_pct,
+
+                        "oiChange":
+                            oi_event.oi_change,
+
+                        "oiChangePct":
+                            oi_event.oi_change_pct,
+
+                        "volumeChange":
+                            oi_event.volume_change,
+
+                        "volumeRatio":
+                            oi_event.volume_ratio,
+
+                        "reason":
+                            oi_event.reason,
+                    },
+                }
+            )
+
+        return {
+            "type": "snapshot",
+
+            "timestamp": now,
+
+            "atmStrike": self.current_atm,
+
+            "spotPrice": self.current_spot,
+
+            "spotHistory": [
+                {
+                    "timestamp": item.ts,
+                    "price": item.price,
+                }
+                for item in self.spot_history
+            ],
+
+            "marketSignal": {
+                "direction": market_signal.direction,
+                "bias": market_signal.bias,
+                "score": market_signal.score,
+                "confidence": market_signal.confidence,
+                "structure5m": market_signal.structure5m,
+                "impulse3m": market_signal.impulse3m,
+                "execution1m": market_signal.execution1m,
+                "alignment": market_signal.alignment,
+                "oiFlow": market_signal.oiFlow,
+                "relativeVolume": market_signal.relativeVolume,
+                "reason": market_signal.reason,
+                "breakdown": market_signal.breakdown,
+            },
+
+            "data": payload_rows,
+        }
 
 
     # ========================================================
-    # STOP
+    # ASYNC BROADCAST HELPER
     # ========================================================
 
-    def stop(self):
+    def _schedule_broadcast(self):
 
-        self._stop.set()
+        if self.websocket_loop is None:
+            return
+
+        try:
+
+            payload = (
+                self._build_snapshot_payload()
+            )
+
+            future = (
+                asyncio.run_coroutine_threadsafe(
+                    manager.broadcast(payload),
+                    self.websocket_loop,
+                )
+            )
+
+            # We intentionally do not block the
+            # SmartAPI WebSocket thread.
+            future.add_done_callback(
+                self._broadcast_done
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to schedule WebSocket broadcast."
+            )
+
+
+    @staticmethod
+    def _broadcast_done(future):
+
+        try:
+            future.result()
+        except Exception:
+            logger.exception(
+                "WebSocket broadcast failed."
+            )
 
 
     # ========================================================
-    # LOGIN
+    # PROCESS SMARTAPI WEBSOCKET TICK
     # ========================================================
 
-    # ============================================================
-    # WEBSOCKET TICK HANDLER
-    # ============================================================
-
-    def _handle_websocket_data(self, message):
+    def _handle_websocket_data(
+        self,
+        ws,
+        message,
+    ):
         """
-        Convert a SmartWebSocketV2 SNAP_QUOTE message into the
-        existing TokenState/Snapshot history pipeline.
+        SmartWebSocketV2 callback.
+
+        Receives every live market-data tick.
         """
 
         try:
-            token = str(
+
+            if not isinstance(
+                message,
+                dict,
+            ):
+                logger.warning(
+                    "Unexpected WebSocket message: %r",
+                    message,
+                )
+                return
+
+            self.websocket_tick_count += 1
+
+            token = (
                 message.get("token")
+                or message.get("symbolToken")
+                or message.get("symboltoken")
             )
 
-            state = self.token_states.get(token)
+            if token is None:
+                logger.debug(
+                    "WebSocket message has no token: %s",
+                    message,
+                )
+                return
+
+            token = str(token)
+
+            # =================================================
+            # NIFTY INDEX TICK
+            # =================================================
+
+            nifty_token = str(
+                getattr(
+                    settings,
+                    "NIFTY_INDEX_TOKEN",
+                    "99926000",
+                )
+            )
+
+            if token == nifty_token:
+
+                ltp_raw = message.get(
+                    "last_traded_price"
+                )
+
+                if ltp_raw is None:
+                    ltp_raw = message.get(
+                        "ltp"
+                    )
+
+                if ltp_raw is None:
+                    logger.debug(
+                        "NIFTY WebSocket tick missing LTP: %s",
+                        message,
+                    )
+                    return
+
+                # SmartWebSocketV2 sends prices
+                # in paise/paisa units.
+                spot = (
+                    float(ltp_raw)
+                    / 100.0
+                )
+
+                self.current_spot = spot
+
+                timestamp_raw = message.get(
+                    "exchange_timestamp"
+                )
+
+                if timestamp_raw is not None:
+
+                    try:
+                        timestamp = (
+                            float(timestamp_raw)
+                            / 1000.0
+                        )
+                    except (
+                        TypeError,
+                        ValueError,
+                    ):
+                        timestamp = time.time()
+
+                else:
+                    timestamp = time.time()
+
+                self._add_spot_history(
+                    timestamp,
+                    spot,
+                )
+
+                self.nifty_tick_count += 1
+
+                logger.info(
+                    "NIFTY WS TICK #%d | spot=%s | token=%s",
+                    self.nifty_tick_count,
+                    spot,
+                    token,
+                )
+
+                # Immediately push the new NIFTY
+                # price to the dashboard.
+                self._schedule_broadcast()
+
+                return
+
+            # =================================================
+            # OPTION TICK
+            # =================================================
+
+            state = self.token_states.get(
+                token
+            )
 
             if state is None:
                 return
@@ -456,37 +784,100 @@ class OiFeedEngine:
                 "open_interest"
             )
 
+            if oi_raw is None:
+                oi_raw = message.get(
+                    "opnInterest"
+                )
+
+            # Angel One SmartWebSocketV2 uses
+            # vol_traded_for_day.
             volume_raw = message.get(
-                "volume_trade_for_the_day"
+                "vol_traded_for_day"
             )
+
+            if volume_raw is None:
+                volume_raw = message.get(
+                    "volume_trade_for_the_day"
+                )
+
+            if volume_raw is None:
+                volume_raw = message.get(
+                    "tradeVolume"
+                )
 
             timestamp_raw = message.get(
                 "exchange_timestamp"
             )
 
-            if (
-                ltp_raw is None
-                or oi_raw is None
-                or volume_raw is None
-            ):
-                logger.debug(
-                    "WebSocket tick missing market data | "
-                    "token=%s | message=%s",
-                    token,
-                    message,
-                )
+            # -------------------------------------------------
+            # LTP
+            # -------------------------------------------------
+
+            if ltp_raw is None:
                 return
 
-            ltp = float(ltp_raw) / 100.0
-            oi = float(oi_raw)
-            volume = float(volume_raw)
+            ltp = (
+                float(ltp_raw)
+                / 100.0
+            )
+
+            # -------------------------------------------------
+            # OI
+            # -------------------------------------------------
+
+            if oi_raw is None:
+
+                # If the WebSocket message does not
+                # contain OI, keep the latest OI.
+                if state.history:
+                    oi = state.history[-1].oi
+                else:
+                    return
+
+            else:
+                oi = float(oi_raw)
+
+            # -------------------------------------------------
+            # VOLUME
+            # -------------------------------------------------
+
+            if volume_raw is None:
+
+                if state.history:
+                    volume = (
+                        state.history[-1].volume
+                    )
+                else:
+                    volume = 0.0
+
+            else:
+                volume = float(
+                    volume_raw
+                )
+
+            # -------------------------------------------------
+            # TIMESTAMP
+            # -------------------------------------------------
 
             if timestamp_raw is not None:
-                timestamp = float(
-                    timestamp_raw
-                ) / 1000.0
+
+                try:
+                    timestamp = (
+                        float(timestamp_raw)
+                        / 1000.0
+                    )
+                except (
+                    TypeError,
+                    ValueError,
+                ):
+                    timestamp = time.time()
+
             else:
                 timestamp = time.time()
+
+            # -------------------------------------------------
+            # STORE TICK
+            # -------------------------------------------------
 
             state.add(
                 Snapshot(
@@ -498,117 +889,183 @@ class OiFeedEngine:
                 settings.HISTORY_RETENTION_SECONDS,
             )
 
+            self.option_tick_count += 1
+
             logger.debug(
-                "WEBSOCKET SNAPSHOT | token=%s | "
-                "ltp=%s | oi=%s | volume=%s | ts=%s",
+                "OPTION WS TICK #%d | token=%s | ltp=%s | oi=%s | volume=%s",
+                self.option_tick_count,
                 token,
                 ltp,
                 oi,
                 volume,
-                timestamp,
             )
+
+            # -------------------------------------------------
+            # Immediately broadcast updated option state.
+            # -------------------------------------------------
+
+            self._schedule_broadcast()
 
         except Exception:
             logger.exception(
-                "Failed to process WebSocket market data: %s",
+                "Failed to process SmartWebSocketV2 tick: %s",
                 message,
             )
 
-    # ============================================================
-    # WEBSOCKET CALLBACKS
-    # ============================================================
 
-    def _on_websocket_open(self, ws):
-        """
-        Called when SmartWebSocketV2 successfully connects.
-        """
+    # ========================================================
+    # WEBSOCKET OPEN
+    # ========================================================
+
+    def _on_websocket_open(
+        self,
+        ws,
+    ):
+
         self.websocket_connected = True
 
         logger.info(
-            "NFO WebSocket connected."
+            "NFO/NSE SmartWebSocketV2 connected."
         )
 
         self._subscribe_websocket_tokens()
 
 
-    def _on_websocket_error(self, ws, error):
-        """
-        Called when SmartWebSocketV2 reports an error.
-        """
+    # ========================================================
+    # WEBSOCKET ERROR
+    # ========================================================
+
+    def _on_websocket_error(
+        self,
+        ws,
+        error,
+    ):
+
         self.websocket_connected = False
 
         logger.error(
-            "NFO WebSocket error: %s",
+            "SmartWebSocketV2 error: %s",
             error,
         )
 
 
-    def _on_websocket_close(self, ws):
-        """
-        Called when SmartWebSocketV2 connection closes.
-        """
+    # ========================================================
+    # WEBSOCKET CLOSE
+    # ========================================================
+
+    def _on_websocket_close(
+        self,
+        ws,
+    ):
+
         self.websocket_connected = False
 
         logger.warning(
-            "NFO WebSocket connection closed."
+            "SmartWebSocketV2 connection closed."
         )
 
 
+    # ========================================================
+    # SUBSCRIBE WEBSOCKET TOKENS
+    # ========================================================
+
     def _subscribe_websocket_tokens(self):
-        """
-        Subscribe the currently tracked NFO option tokens
-        using SNAP_QUOTE mode so that LTP, OI, volume and
-        market-depth data are available.
-        """
 
         if self.websocket is None:
             return
 
         if not self.token_states:
             logger.warning(
-                "WebSocket subscription skipped: no option tokens."
+                "WebSocket subscription skipped: "
+                "no option tokens."
             )
             return
 
-        tokens = list(
+        option_tokens = list(
             self.token_states.keys()
         )
 
+        nifty_token = str(
+            getattr(
+                settings,
+                "NIFTY_INDEX_TOKEN",
+                "99926000",
+            )
+        )
+
+        # ----------------------------------------------------
+        # Subscribe NFO options
+        # ----------------------------------------------------
+
         try:
+
             self.websocket.subscribe(
                 "OI_APP_NFO",
                 self.websocket.SNAP_QUOTE,
                 [
                     {
-                        "exchangeType": self.websocket.NSE_FO,
-                        "tokens": tokens,
+                        "exchangeType":
+                            self.websocket.NSE_FO,
+
+                        "tokens":
+                            option_tokens,
                     }
                 ],
             )
 
-            self.websocket_subscribed_tokens = set(tokens)
-
             logger.info(
-                "NFO WebSocket subscribed: %d tokens.",
-                len(tokens),
+                "NFO WebSocket subscribed: %d option tokens.",
+                len(option_tokens),
             )
 
         except Exception:
             logger.exception(
-                "Failed to subscribe NFO WebSocket tokens."
+                "Failed to subscribe NFO option tokens."
             )
 
-    # ============================================================
-    # START WEBSOCKET
-    # ============================================================
+        # ----------------------------------------------------
+        # Subscribe NIFTY INDEX
+        # ----------------------------------------------------
+
+        try:
+
+            self.websocket.subscribe(
+                "OI_APP_NIFTY",
+                self.websocket.SNAP_QUOTE,
+                [
+                    {
+                        "exchangeType":
+                            self.websocket.NSE_CM,
+
+                        "tokens":
+                            [nifty_token],
+                    }
+                ],
+            )
+
+            logger.info(
+                "NIFTY INDEX WebSocket subscribed: "
+                "exchangeType=%s token=%s",
+                self.websocket.NSE_CM,
+                nifty_token,
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to subscribe NIFTY index WebSocket."
+            )
+
+        self.websocket_subscribed_tokens = (
+            set(option_tokens)
+            | {nifty_token}
+        )
+
+
+    # ========================================================
+    # START SMART WEBSOCKET
+    # ========================================================
 
     async def _start_websocket(self):
-        """
-        Start SmartWebSocketV2 in a background thread.
-
-        SmartWebSocketV2.connect() runs the websocket event loop
-        and therefore does not return while the connection is active.
-        """
 
         if self.websocket is None:
             logger.warning(
@@ -618,8 +1075,12 @@ class OiFeedEngine:
 
         loop = asyncio.get_running_loop()
 
+        self.websocket_loop = loop
+
         def connect_websocket():
+
             try:
+
                 logger.info(
                     "STARTING SmartWebSocketV2.connect()"
                 )
@@ -627,6 +1088,7 @@ class OiFeedEngine:
                 self.websocket.connect()
 
             except Exception:
+
                 self.websocket_connected = False
 
                 logger.exception(
@@ -639,12 +1101,18 @@ class OiFeedEngine:
         )
 
         logger.info(
-            "SmartWebSocketV2 background connection task started."
+            "SmartWebSocketV2 background "
+            "connection task started."
         )
+
+
+    # ========================================================
+    # LOGIN
+    # ========================================================
 
     async def _ensure_login(self):
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         self.smart_api = (
             await loop.run_in_executor(
@@ -654,46 +1122,51 @@ class OiFeedEngine:
         )
 
         self.last_login_ts = time.time()
-        # ============================================================
-        # CREATE LIVE WEBSOCKET V2
-        # ============================================================
-        # Authentication has already completed, so SmartConnect now
-        # contains the access token and feed token required by
-        # SmartWebSocketV2.
-        # ============================================================
-
-        self.websocket = SmartWebSocketV2(
-            self.smart_api.access_token,
-            settings.API_KEY,
-            settings.CLIENT_CODE,
-            self.smart_api.feed_token,
-        )
-
-        self.websocket_connected = False
-
-        self.websocket.on_data = (
-            lambda ws, message:
-                self._handle_websocket_data(message)
-        )
-
-        self.websocket.on_open = (
-            lambda ws:
-                self._on_websocket_open(ws)
-        )
-
-        self.websocket.on_error = (
-            lambda ws, error:
-                self._on_websocket_error(ws, error)
-        )
-
-        self.websocket.on_close = (
-            lambda ws:
-                self._on_websocket_close(ws)
-        )
 
         logger.info(
             "Broker authentication completed."
         )
+
+        # ----------------------------------------------------
+        # CREATE SMART WEBSOCKET V2
+        # ----------------------------------------------------
+
+        self.websocket = (
+            SmartWebSocketV2(
+                self.smart_api.access_token,
+                settings.API_KEY,
+                settings.CLIENT_CODE,
+                self.smart_api.feed_token,
+            )
+        )
+
+        self.websocket_connected = False
+
+        # IMPORTANT:
+        # SmartWebSocketV2 calls on_data with
+        # (wsapp, message).
+
+        self.websocket.on_data = (
+            self._handle_websocket_data
+        )
+
+        self.websocket.on_open = (
+            self._on_websocket_open
+        )
+
+        self.websocket.on_error = (
+            self._on_websocket_error
+        )
+
+        self.websocket.on_close = (
+            self._on_websocket_close
+        )
+
+        logger.info(
+            "SmartWebSocketV2 callbacks configured."
+        )
+
+        await self._start_websocket()
 
 
     # ========================================================
@@ -717,13 +1190,7 @@ class OiFeedEngine:
         ):
             return
 
-
-        loop = asyncio.get_event_loop()
-
-
-        # ----------------------------------------------------
-        # Get current NIFTY spot
-        # ----------------------------------------------------
+        loop = asyncio.get_running_loop()
 
         try:
 
@@ -735,20 +1202,20 @@ class OiFeedEngine:
                 )
             )
 
-            # Keep latest spot price available
             self.current_spot = float(
                 spot
             )
-            
-            # ------------------------------------------------
-            # Add NIFTY spot to historical price buffer
-            # ------------------------------------------------
 
             self._add_spot_history(
                 time.time(),
                 self.current_spot,
             )
-            
+
+            logger.info(
+                "ATM SPOT REFRESH | spot=%s",
+                self.current_spot,
+            )
+
         except Exception as exc:
 
             logger.warning(
@@ -762,16 +1229,10 @@ class OiFeedEngine:
             if spot is None:
                 return
 
-
         atm = get_atm_strike(
             spot,
             settings.STRIKE_STEP,
         )
-
-
-        # ----------------------------------------------------
-        # If ATM has not changed, preserve history
-        # ----------------------------------------------------
 
         if (
             atm == self.current_atm
@@ -782,7 +1243,6 @@ class OiFeedEngine:
 
             return
 
-
         target_strikes = (
             get_target_strikes(
                 spot,
@@ -791,12 +1251,7 @@ class OiFeedEngine:
             )
         )
 
-
-        new_states: dict[
-            str,
-            TokenState
-        ] = {}
-
+        new_states = {}
 
         for strike in target_strikes:
 
@@ -816,7 +1271,6 @@ class OiFeedEngine:
 
                 continue
 
-
             for opt_type in (
                 "CE",
                 "PE",
@@ -831,28 +1285,22 @@ class OiFeedEngine:
                 if not token_info:
 
                     logger.warning(
-                        "No %s token for "
-                        "strike=%s",
+                        "No %s token for strike=%s",
                         opt_type,
                         strike,
                     )
 
                     continue
 
+                token = str(
+                    token_info["token"]
+                )
 
-                token = token_info[
-                    "token"
-                ]
-
-
-                # Preserve existing history
-                # when the token is already tracked.
                 existing = (
                     self.token_states.get(
                         token
                     )
                 )
-
 
                 new_states[token] = (
                     existing
@@ -863,13 +1311,11 @@ class OiFeedEngine:
                     )
                 )
 
-
         self.token_states = new_states
 
         self.current_atm = atm
 
         self.last_strike_recompute_ts = now
-
 
         logger.info(
             "Strikes recomputed. "
@@ -881,6 +1327,14 @@ class OiFeedEngine:
             len(new_states),
         )
 
+        # ----------------------------------------------------
+        # Re-subscribe after ATM/token changes.
+        # ----------------------------------------------------
+
+        if self.websocket_connected:
+
+            self._subscribe_websocket_tokens()
+
 
     # ========================================================
     # ONE MARKET DATA POLL
@@ -891,17 +1345,16 @@ class OiFeedEngine:
         if not self.token_states:
             return
 
-
         tokens = list(
             self.token_states.keys()
         )
 
-        loop = asyncio.get_event_loop()
-
+        loop = asyncio.get_running_loop()
 
         # ----------------------------------------------------
-        # STEP 13:
-        # Get current NIFTY spot price
+        # Polling fallback for NIFTY spot.
+        #
+        # WebSocket remains the primary tick source.
         # ----------------------------------------------------
 
         try:
@@ -917,29 +1370,30 @@ class OiFeedEngine:
             self.current_spot = float(
                 spot
             )
-            # ------------------------------------------------
-            # Add live NIFTY spot to historical price buffer
-            # ------------------------------------------------
 
             self._add_spot_history(
                 time.time(),
                 self.current_spot,
             )
 
+            logger.debug(
+                "NIFTY POLL FALLBACK | spot=%s",
+                self.current_spot,
+            )
+
         except Exception as exc:
 
             logger.warning(
-                "Unable to fetch live "
-                "NIFTY spot price: %s",
+                "Unable to fetch live NIFTY spot: %s",
                 exc,
             )
 
-            # Keep the previous valid value.
             spot = self.current_spot
 
-
         # ----------------------------------------------------
-        # Get option market data
+        # Poll option market data.
+        #
+        # This remains as a fallback/history builder.
         # ----------------------------------------------------
 
         try:
@@ -969,11 +1423,6 @@ class OiFeedEngine:
 
             return
 
-
-        # ----------------------------------------------------
-        # Validate broker response
-        # ----------------------------------------------------
-
         if not resp.get("status"):
 
             logger.error(
@@ -997,72 +1446,19 @@ class OiFeedEngine:
             )
         )
 
-        if fetched:
-            diagnostic_row = fetched[0]
-
-            logger.info(
-                "MARKET DATA DIAGNOSTIC | keys=%s | ltp=%s | opnInterest=%s | openInterest=%s | oi=%s | symbolToken=%s | symboltoken=%s",
-                list(diagnostic_row.keys()),
-                diagnostic_row.get("ltp"),
-                diagnostic_row.get("opnInterest"),
-                diagnostic_row.get("openInterest"),
-                diagnostic_row.get("oi"),
-                diagnostic_row.get("symbolToken"),
-                diagnostic_row.get("symboltoken"),
-            )
-
         now = time.time()
 
-        logger.info(
-            "TOKEN STATE DIAGNOSTIC | tracked=%d | tracked_tokens=%s",
-            len(self.token_states),
-            list(self.token_states.keys()),
-        )
-
-        logger.info(
-            "BROKER TOKEN DIAGNOSTIC | fetched=%d | broker_tokens=%s",
-            len(fetched),
-            [
-                (
-                    row.get("symbolToken")
-                    or row.get("symboltoken")
-                )
-                for row in fetched
-            ],
-        )
-        payload_rows = []
-
-
-        # ====================================================
-        # PROCESS OPTION CONTRACTS
-        # ====================================================
-
         for row in fetched:
-            if (
-                str(
-                    row.get("symbolToken")
-                    or row.get("symboltoken")
-                ) == "47000"
-            ):
-                logger.info(
-                    "RAW 24350 PE | token=%s | ltp=%s | oi=%s | volume=%s | exchFeedTime=%s | exchTradeTime=%s",
-                    row.get("symbolToken") or row.get("symboltoken"),
-                    row.get("ltp"),
-                    row.get("opnInterest"),
-                    row.get("tradeVolume"),
-                    row.get("exchFeedTime"),
-                    row.get("exchTradeTime"),
-                )
 
             token = (
-                row.get(
-                    "symbolToken"
-                )
-                or row.get(
-                    "symboltoken"
-                )
+                row.get("symbolToken")
+                or row.get("symboltoken")
             )
 
+            if token is None:
+                continue
+
+            token = str(token)
 
             state = (
                 self.token_states.get(
@@ -1070,37 +1466,43 @@ class OiFeedEngine:
                 )
             )
 
-
             if state is None:
                 continue
 
+            ltp = _extract_ltp(
+                row
+            )
 
-            ltp = _extract_ltp(row)
+            oi = _extract_oi(
+                row
+            )
 
-            oi = _extract_oi(row)
+            volume = _extract_volume(
+                row
+            )
 
-            volume = _extract_volume(row)
-
-
-            if (
-                ltp is None
-                or oi is None
-                or volume is None
-            ):
-
-                logger.warning(
-                    "Missing ltp/oi "
-                    "for token=%s "
-                    "row=%s",
-                    token,
-                    row,
-                )
-
+            if ltp is None:
                 continue
 
+            if oi is None:
+
+                if state.history:
+                    oi = state.history[-1].oi
+                else:
+                    continue
+
+            if volume is None:
+
+                if state.history:
+                    volume = state.history[-1].volume
+                else:
+                    volume = 0.0
 
             # ------------------------------------------------
-            # Add snapshot to history
+            # IMPORTANT:
+            #
+            # Don't add duplicate poll data if a WebSocket
+            # tick has already arrived very recently.
             # ------------------------------------------------
 
             state.add(
@@ -1108,148 +1510,16 @@ class OiFeedEngine:
                     ts=now,
                     ltp=ltp,
                     oi=oi,
-                    volume=volume if volume is not None else 0.0,
+                    volume=volume,
                 ),
                 settings.HISTORY_RETENTION_SECONDS,
             )
 
-            vwap_10m = _rolling_option_vwap(
-                state.history,
-                settings.OPTION_VWAP_WINDOW_SECONDS,
-            )
-
-            # ------------------------------------------------
-            # Calculate signals
-            # ------------------------------------------------
-
-            instant = _window_signal(
-                state,
-                seconds_ago=(
-                    settings.POLL_INTERVAL_SECONDS
-                    * 1.5
-                ),
-            )
-
-
-            one_min = _window_signal(
-                state,
-                seconds_ago=60,
-            )
-
-
-            five_min = _window_signal(
-                state,
-                seconds_ago=300,
-            )
-            # ------------------------------------------------
-            # STEP 33.8
-            # ADVANCED OI EVENT ENGINE
-            # ------------------------------------------------
-
-            oi_event = detect_oi_event(
-                state.history
-            )
-
-            if token == "47000":
-                logger.info(
-                    "24350 PE DIAGNOSTIC | "
-                    "history=%d | "
-                    "latest_ltp=%s | "
-                    "latest_oi=%s | "
-                    "latest_volume=%s | "
-                    "instant=%s | "
-                    "oneMin=%s | "
-                    "fiveMin=%s | "
-                    "OI_EVENT=%s | "
-                    "STRENGTH=%s | "
-                    "CONFIDENCE=%s",
-                    len(state.history),
-                    ltp,
-                    oi,
-                    volume,
-                    instant,
-                    one_min,
-                    five_min,
-                    oi_event.event,
-                    oi_event.strength,
-                    oi_event.confidence,
-                )
-
-            # ------------------------------------------------
-            # Frontend row
-            # ------------------------------------------------
-
-            # ------------------------------------------------
-            # Frontend row
-            # ------------------------------------------------
-
-            payload_rows.append(
-            {
-                "strike": state.strike,
-                "optionType": state.option_type,
-                "token": token,
-                "ltp": ltp,
-                "oi": oi,
-                "volume": volume,
-                "vwap10m": vwap_10m,
-                "instant": instant,
-                "oneMin": one_min,
-                "fiveMin": five_min,
-
-                # ====================================================
-                # STEP 33.8
-                # ADVANCED OI EVENT
-                # ====================================================
-                "oiEvent": {
-                    "event": oi_event.event,
-                    "strength": oi_event.strength,
-                    "confidence": oi_event.confidence,
-                    "priceChange": oi_event.price_change,
-                    "priceChangePct": oi_event.price_change_pct,
-                    "oiChange": oi_event.oi_change,
-                    "oiChangePct": oi_event.oi_change_pct,
-                    "volumeChange": oi_event.volume_change,
-                    "volumeRatio": oi_event.volume_ratio,
-                    "reason": oi_event.reason,
-                },
-            }
-        )
-        # ====================================================
-        # UPDATE HISTORICAL DATA READINESS
-        #
-        # Calculate readiness once after the complete
-        # market-data batch has been processed.
-        # ====================================================
-
         self._update_data_readiness()
 
-        # ====================================================
-        # BROADCAST LIVE SNAPSHOT
-        # ====================================================
-
+        # Polling snapshot remains as a fallback.
         await manager.broadcast(
-            {
-                "type": "snapshot",
-
-                "timestamp": now,
-
-                "atmStrike": self.current_atm,
-
-                # =================================================
-                # NEW STEP 13 FIELD
-                # Current live NIFTY spot price
-                # =================================================
-                "spotPrice": spot,
-                "spotHistory": [
-                    {
-                        "timestamp": item.ts,
-                        "price": item.price,
-                    }
-                    for item in self.spot_history
-                ],
-
-                "data": payload_rows,
-            }
+            self._build_snapshot_payload()
         )
 
 
@@ -1263,11 +1533,6 @@ class OiFeedEngine:
     ):
 
         text = str(err).lower()
-
-
-        # ----------------------------------------------------
-        # Authentication/session problem
-        # ----------------------------------------------------
 
         if any(
             key in text
@@ -1284,7 +1549,6 @@ class OiFeedEngine:
                 "re-logging in."
             )
 
-
             try:
 
                 await self._ensure_login()
@@ -1296,12 +1560,7 @@ class OiFeedEngine:
                     exc,
                 )
 
-
         else:
-
-            # ------------------------------------------------
-            # Likely transient/rate-limit problem
-            # ------------------------------------------------
 
             await asyncio.sleep(
                 settings.POLL_INTERVAL_SECONDS
@@ -1320,11 +1579,9 @@ class OiFeedEngine:
             settings.POLL_INTERVAL_SECONDS,
         )
 
-
         while not self._stop.is_set():
 
             loop_start = time.time()
-
 
             # ------------------------------------------------
             # Safety-net re-login
@@ -1338,37 +1595,28 @@ class OiFeedEngine:
 
                 await self._ensure_login()
 
-
             # ------------------------------------------------
-            # Recalculate ATM / strikes if required
+            # Recalculate ATM / strikes
             # ------------------------------------------------
 
             await self._recompute_strikes()
 
-
             # ------------------------------------------------
-            # Fetch live OI + NIFTY spot
+            # Poll fallback
             # ------------------------------------------------
 
             await self._poll_once()
-
-
-            # ------------------------------------------------
-            # Maintain polling interval
-            # ------------------------------------------------
 
             elapsed = (
                 time.time()
                 - loop_start
             )
 
-
             sleep_for = max(
                 0.0,
                 settings.POLL_INTERVAL_SECONDS
                 - elapsed,
             )
-
 
             try:
 
@@ -1378,8 +1626,61 @@ class OiFeedEngine:
                 )
 
             except asyncio.TimeoutError:
-
                 pass
+
+
+    # ========================================================
+    # START
+    # ========================================================
+
+    async def start(self):
+
+        await self._ensure_login()
+
+        self.strikes_map = (
+            load_nifty_option_tokens(
+                settings.EXPIRY_STR
+            )
+        )
+
+        await self._recompute_strikes(
+            force=True
+        )
+
+        asyncio.create_task(
+            self._run()
+        )
+
+        logger.info(
+            "NIFTY OI Live Feed engine started."
+        )
+
+
+    # ========================================================
+    # STOP
+    # ========================================================
+
+    def stop(self):
+
+        self._stop.set()
+
+        try:
+
+            if self.websocket is not None:
+
+                self.websocket.close_connection()
+
+        except Exception:
+
+            logger.exception(
+                "Error while closing SmartWebSocketV2."
+            )
+
+        self.websocket_connected = False
+
+        logger.info(
+            "NIFTY OI Live Feed engine stopped."
+        )
 
 
 # ============================================================
@@ -1387,16 +1688,3 @@ class OiFeedEngine:
 # ============================================================
 
 engine = OiFeedEngine()
-
-
-
-
-
-
-
-
-
-
-
-
-

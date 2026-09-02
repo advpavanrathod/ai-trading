@@ -5,6 +5,8 @@ import {
 } from "react";
 
 import type { OiRow } from "./types";
+import LiveSignalMonitor from "./components/LiveSignalMonitor";
+
 // import {
 //   calculateSniperAgreement,
 //   type SniperAgreementResult,
@@ -51,6 +53,7 @@ import SniperDecisionPanel from "./components/SniperDecisionPanel";
 import { useOiSocket } from "./hooks/useOiSocket";
 import { OiTable } from "./components/OiTable";
 import { HistoryPanel } from "./components/HistoryPanel";
+import { MarketSignalDiagnostic } from "./components/MarketSignalDiagnostic";
 
 import {
   OverallNiftyBias,
@@ -154,12 +157,26 @@ export default function App() {
   const {
     rows,
     atmStrike,
+    marketSignal,
     spotPrice,
     previousSpotPrice,
     priceHistory,
     lastUpdate,
     status,
   } = useOiSocket();
+  useEffect(() => {
+    console.log(
+      "========== [APP] HISTORY PROP ==========",
+      {
+        length: priceHistory.length,
+        first: priceHistory[0],
+        last:
+          priceHistory[
+            priceHistory.length - 1
+          ],
+      }
+    );
+  }, [priceHistory]);
 
   const snapshotLabel =
     lastUpdate === null
@@ -853,6 +870,23 @@ export default function App() {
   console.log("NIFTY SPOT:", spotPrice);
   console.log("PRICE HISTORY SAMPLES:", priceHistory.length);
 
+  if (priceHistory.length > 1) {
+    const first = priceHistory[0];
+    const last = priceHistory[priceHistory.length - 1];
+
+    console.log("========== HISTORY TIME SPAN ==========");
+    console.log("FIRST:", first);
+    console.log("LAST:", last);
+    console.log(
+      "SPAN SECONDS:",
+      last.timestamp - first.timestamp
+    );
+    console.log(
+      "SPAN MINUTES:",
+      (last.timestamp - first.timestamp) / 60
+    );
+  }
+
   console.log(
     "1M CHANGE:",
     priceAction.oneMinChange
@@ -1014,18 +1048,18 @@ export default function App() {
 
   const atmOiAgreement =
     sniperDirection !== null &&
-    atmStrike !== null
+      atmStrike !== null
       ? inferAtmOiAgreement(
-          rows,
-          atmStrike,
-          sniperDirection
-        )
+        rows,
+        atmStrike,
+        sniperDirection
+      )
       : {
-          confirmed: false,
-          signal: null,
-          reason:
-            "No valid directional bias is available for ATM OI confirmation.",
-        };
+        confirmed: false,
+        signal: null,
+        reason:
+          "No valid directional bias is available for ATM OI confirmation.",
+      };
 
   // ==========================================================
   // STEP 38.4 — MARKET REGIME NORMALISATION
@@ -1069,12 +1103,12 @@ export default function App() {
   const sniperCoreRows =
     atmStrike !== null
       ? rows.filter(
-          (row) =>
-            (row.strike === atmStrike ||
-              row.strike === atmStrike - 100) &&
-            (row.optionType === "CE" ||
-              row.optionType === "PE")
-        )
+        (row) =>
+          (row.strike === atmStrike ||
+            row.strike === atmStrike - 100) &&
+          (row.optionType === "CE" ||
+            row.optionType === "PE")
+      )
       : [];
 
   const sniperVolumeConfirmed =
@@ -1089,31 +1123,31 @@ export default function App() {
   const sniperLiquidity =
     sniperCoreRows.length === 0
       ? {
-          state: "NOT_READY" as const,
-          score: 0,
-          reason:
-            "Four core option rows are not available.",
-        }
+        state: "NOT_READY" as const,
+        score: 0,
+        reason:
+          "Four core option rows are not available.",
+      }
       : sniperVolumeConfirmed
         ? {
-            state: "HIGH" as const,
-            score: 100,
-            reason:
-              "All four core option contracts have live volume; participation proxy is HIGH.",
-          }
+          state: "HIGH" as const,
+          score: 100,
+          reason:
+            "All four core option contracts have live volume; participation proxy is HIGH.",
+        }
         : sniperCoreRows.length >= 2
           ? {
-              state: "MEDIUM" as const,
-              score: 60,
-              reason:
-                "Core option data is available but full four-leg volume participation is not confirmed.",
-            }
+            state: "MEDIUM" as const,
+            score: 60,
+            reason:
+              "Core option data is available but full four-leg volume participation is not confirmed.",
+          }
           : {
-              state: "LOW" as const,
-              score: 30,
-              reason:
-                "Insufficient live option volume participation.",
-            };
+            state: "LOW" as const,
+            score: 30,
+            reason:
+              "Insufficient live option volume participation.",
+          };
 
   // ==========================================================
   // STEP 38.6 — SNIPER AGREEMENT ENGINE
@@ -1170,12 +1204,12 @@ export default function App() {
 
         fourLegConfirmed:
           fourLeg.availableLegs ===
-            fourLeg.requiredLegs &&
+          fourLeg.requiredLegs &&
           (
             fourLeg.direction ===
-              "BULLISH" ||
+            "BULLISH" ||
             fourLeg.direction ===
-              "BEARISH"
+            "BEARISH"
           ),
 
         breakoutRetest:
@@ -1223,12 +1257,12 @@ export default function App() {
   console.log(
     "STATE:",
     sniperAgreement?.state ??
-      "DATA_NOT_READY"
+    "DATA_NOT_READY"
   );
   console.log(
     "SCORE:",
     sniperAgreement?.score ??
-      0
+    0
   );
   console.log(
     "AGREEMENT:",
@@ -1239,17 +1273,17 @@ export default function App() {
   console.log(
     "LIQUIDITY:",
     sniperAgreement?.liquidity ??
-      sniperLiquidity
+    sniperLiquidity
   );
   console.log(
     "SUMMARY:",
     sniperAgreement?.summary ??
-      "Waiting for a valid directional setup."
+    "Waiting for a valid directional setup."
   );
   console.log(
     "LEGS:",
     sniperAgreement?.legs ??
-      []
+    []
   );
   console.log(
     "=================================================="
@@ -1323,12 +1357,12 @@ export default function App() {
 
       fourLegConfirmed:
         fourLeg.availableLegs ===
-          fourLeg.requiredLegs &&
+        fourLeg.requiredLegs &&
         (
           fourLeg.direction ===
-            "BULLISH" ||
+          "BULLISH" ||
           fourLeg.direction ===
-            "BEARISH"
+          "BEARISH"
         ),
 
       breakoutRetest:
@@ -1380,12 +1414,12 @@ export default function App() {
 
     const chaseRisk =
       spotPrice !== null &&
-      triggerPrice !== null
+        triggerPrice !== null
         ? sniperDirection === "LONG"
           ? spotPrice >
-            triggerPrice * 1.0025
+          triggerPrice * 1.0025
           : spotPrice <
-            triggerPrice * 0.9975
+          triggerPrice * 0.9975
         : false;
 
     // Use a typed local object so the exact quality input passed
@@ -1427,38 +1461,88 @@ export default function App() {
       });
   }
 
+  console.log("========== SNIPER AGREEMENT DIAGNOSTIC ==========");
+
+  if (sniperAgreement) {
+    console.log("STATE:", sniperAgreement.state);
+    console.log("SCORE:", sniperAgreement.score);
+    console.log(
+      "AGREEMENT:",
+      `${sniperAgreement.agreementCount}/${sniperAgreement.legs.length}`
+    );
+    console.log(
+      "REQUIRED:",
+      sniperAgreement.requiredAgreement
+    );
+
+    console.log("---- LEGS ----");
+
+    sniperAgreement.legs.forEach((leg) => {
+      console.log(
+        leg.key,
+        "|",
+        leg.label,
+        "|",
+        leg.status,
+        "|",
+        leg.direction,
+        "|",
+        `${leg.points}/${leg.maxPoints}`,
+        "|",
+        leg.reason
+      );
+    });
+
+    console.log("---- REASONS ----");
+
+    sniperAgreement.reasons.forEach((reason) => {
+      console.log(reason);
+    });
+
+    console.log("---- VETOES ----");
+
+    console.log(
+      sniperAgreement.hardVetoes
+    );
+  } else {
+    console.log("SNIPER AGREEMENT: null");
+  }
+
+  console.log(
+    "===============================================");
+
   console.log(
     "========== STEP 38.6 — SNIPER QUALITY =========="
   );
   console.log(
     "STATE:",
     sniperQuality?.state ??
-      "DATA_NOT_READY"
+    "DATA_NOT_READY"
   );
   console.log(
     "DIRECTION:",
     sniperQuality?.direction ??
-      null
+    null
   );
   console.log(
     "SCORE:",
     sniperQuality?.score ??
-      0
+    0
   );
   console.log(
     "TRIGGER READY:",
     sniperQuality?.triggerReady ??
-      false
+    false
   );
   console.log(
     "REASON:",
     sniperQuality?.reason ??
-      "Quality engine is waiting for Agreement."
+    "Quality engine is waiting for Agreement."
   );
   console.log(
     "FACTORS:",
     sniperQuality?.factors ??
-      []
+    []
   );
   console.log(
     "================================================"
@@ -1470,52 +1554,52 @@ export default function App() {
   console.log(
     "STATE:",
     sniperTrigger?.state ??
-      "DATA_NOT_READY"
+    "DATA_NOT_READY"
   );
   console.log(
     "TYPE:",
     sniperTrigger?.triggerType ??
-      "NONE"
+    "NONE"
   );
   console.log(
     "ENTRY:",
     sniperTrigger?.entryPrice ??
-      null
+    null
   );
   console.log(
     "STOP:",
     sniperTrigger?.stopLoss ??
-      null
+    null
   );
   console.log(
     "TARGET 1:",
     sniperTrigger?.target1 ??
-      null
+    null
   );
   console.log(
     "TARGET 2:",
     sniperTrigger?.target2 ??
-      null
+    null
   );
   console.log(
     "RR1:",
     sniperTrigger?.riskReward1 ??
-      0
+    0
   );
   console.log(
     "RR2:",
     sniperTrigger?.riskReward2 ??
-      0
+    0
   );
   console.log(
     "TRIGGER READY:",
     sniperTrigger?.triggerReady ??
-      false
+    false
   );
   console.log(
     "REASON:",
     sniperTrigger?.reason ??
-      "Trigger engine is waiting for a qualified setup."
+    "Trigger engine is waiting for a qualified setup."
   );
   console.log(
     "================================================"
@@ -1574,7 +1658,9 @@ export default function App() {
     calculateSniperDecision({
       agreementState:
         sniperAgreement?.state ??
-        "DATA_NOT_READY",
+        (sniperDataReady
+          ? "WATCH"
+          : "DATA_NOT_READY"),
 
       quality:
         sniperQuality,
@@ -1773,13 +1859,13 @@ export default function App() {
   //   : overall.bias === "BEARISH"
   //     ? "SHORT"
   //     : null;
-      
+
   // const sniperDataReady =
   // sniperDirection !== null &&
   // spotPrice !== null &&
   // rows.length > 0;
 
-  
+
 
   // ==========================================================
   // RENDER
@@ -2491,6 +2577,28 @@ export default function App() {
 
 
       {/* =====================================================
+          AUTHORITATIVE NIFTY MARKET SIGNAL DIAGNOSTICS
+      ===================================================== */}
+
+      <MarketSignalDiagnostic
+        marketSignal={marketSignal}
+        spotPrice={spotPrice}
+        previousSpotPrice={previousSpotPrice}
+      />
+
+      <LiveSignalMonitor
+        spotPrice={spotPrice}
+        previousSpotPrice={previousSpotPrice}
+        marketSignal={marketSignal}
+        priceHistory={priceHistory}
+        rows={rows}
+        websocketConnected={status === "open"}
+        lastMarketTimestamp={lastUpdate}
+        backendTimestamp={lastUpdate}
+      />
+
+      {/* 
+      =====================================================
           OVERALL NIFTY BIAS
       ===================================================== */}
 
@@ -2582,14 +2690,14 @@ export default function App() {
                               ? "#f0ad4e"
                               : "#868e96",
                     border: `1px solid ${signalQuality.grade === "A+"
-                        ? "#00e676"
-                        : signalQuality.grade === "A"
-                          ? "#2ecc71"
-                          : signalQuality.grade === "B"
-                            ? "#75b798"
-                            : signalQuality.grade === "C"
-                              ? "#f0ad4e"
-                              : "#495057"
+                      ? "#00e676"
+                      : signalQuality.grade === "A"
+                        ? "#2ecc71"
+                        : signalQuality.grade === "B"
+                          ? "#75b798"
+                          : signalQuality.grade === "C"
+                            ? "#f0ad4e"
+                            : "#495057"
                       }`,
                   }}
                 >
@@ -2798,11 +2906,14 @@ export default function App() {
       </div>
 
 
-      {/* =====================================================
+      {/* 
+      =====================================================
           HISTORY
       ===================================================== */}
 
-      <HistoryPanel />
+      
+
+      <HistoryPanel history={priceHistory} />
 
     </div>
   );

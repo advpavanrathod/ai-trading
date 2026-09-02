@@ -27,6 +27,8 @@ function makePriceAction(overrides?: Partial<PriceActionResult>): PriceActionRes
     timeframeAlignment: "STRONG_BULLISH",
     marketRegime: "TRENDING",
     rangeSize: 45,
+    threeMinChange: null,
+    threeMinPercent: null,
     cooldownRemainingSeconds: 0,
     recentHigh: 24040,
     recentLow: 24000,

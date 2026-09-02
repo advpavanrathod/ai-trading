@@ -325,8 +325,10 @@ function getStrengthColor(
 
 function EventBadge({
   event,
+  row,
 }: {
   event: OiEvent;
+  row?: OiRow;
 }) {
   const eventColor =
     getEventColor(event.event);
@@ -403,6 +405,39 @@ function EventBadge({
         >
           {event.confidence.toFixed(0)}%
         </span>
+
+        {/* ENRICHED ACCEL / RVOL BADGES */}
+        {row?.relativeVolume && row.relativeVolume !== "NORMAL" && (
+          <span
+            style={{
+              fontSize: 10,
+              padding: "2px 6px",
+              borderRadius: 4,
+              backgroundColor: "rgba(88, 166, 255, 0.15)",
+              color: "#58a6ff",
+              border: "1px solid rgba(88, 166, 255, 0.3)",
+              fontWeight: 700,
+            }}
+          >
+            {row.volumeRatio ? `${row.volumeRatio.toFixed(1)}x ` : ""}{row.relativeVolume} RVOL
+          </span>
+        )}
+
+        {row?.oiTrend && row.oiTrend !== "FLAT" && (
+          <span
+            style={{
+              fontSize: 10,
+              padding: "2px 6px",
+              borderRadius: 4,
+              backgroundColor: row.oiTrend === "ACCELERATING" ? "rgba(46, 160, 67, 0.2)" : "rgba(210, 153, 34, 0.2)",
+              color: row.oiTrend === "ACCELERATING" ? "#3fb950" : "#d29922",
+              border: `1px solid ${row.oiTrend === "ACCELERATING" ? "rgba(46, 160, 67, 0.4)" : "rgba(210, 153, 34, 0.4)"}`,
+              fontWeight: 700,
+            }}
+          >
+            {row.oiTrend === "ACCELERATING" ? "▲▲ ACCEL" : "▼▼ DECEL"}
+          </span>
+        )}
       </div>
 
       {/* ------------------------------------------------------
@@ -820,6 +855,7 @@ export function OiTable({
                 >
                   <EventBadge
                     event={displayEvent}
+                    row={row}
                   />
                 </td>
 

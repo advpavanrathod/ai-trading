@@ -32,10 +32,12 @@ export type PriceActionResult = {
   status: PriceActionStatus;
   bias: PriceActionBias;
   currentPrice: number | null;
-  // Existing public fields retained for dashboard and TradeReadiness.
+    // Existing public fields retained for dashboard and TradeReadiness.
   oneMinChange: number | null;
+  threeMinChange: number | null;
   fiveMinChange: number | null;
   oneMinPercent: number | null;
+  threeMinPercent: number | null;
   fiveMinPercent: number | null;
   recentHigh: number | null;
   recentLow: number | null;
@@ -56,6 +58,7 @@ export type PriceActionResult = {
 
 export const PRICE_ACTION_CONFIG = {
   ONE_MIN_MIN_MOVE: 4,
+  THREE_MIN_MIN_MOVE: 6,
   FIVE_MIN_MIN_MOVE: 9,
   FIFTEEN_MIN_MIN_MOVE: 18,
   BREAKOUT_BUFFER: 4,
@@ -147,17 +150,31 @@ export function getNextPriceActionConfirmationState(
 export function calculatePriceActionConfirmation(input: PriceActionInput): PriceActionResult {
   const { overallBias, currentPrice, history, confirmationState } = input;
   const empty = (reason: string): PriceActionResult => ({
-    status: "WAIT", bias: "NEUTRAL", currentPrice,
-    oneMinChange: null, fiveMinChange: null, oneMinPercent: null, fiveMinPercent: null,
-    recentHigh: null, recentLow: null, breakout: false, breakdown: false, reason,
-    fifteenMinChange: null, fifteenMinPercent: null,
-    oneMinDirection: "NEUTRAL", fiveMinDirection: "NEUTRAL", fifteenMinDirection: "NEUTRAL",
+    status: "WAIT",
+    bias: "NEUTRAL",
+    currentPrice,
+    oneMinChange: null,
+    threeMinChange: null,
+    fiveMinChange: null,
+    oneMinPercent: null,
+    threeMinPercent: null,
+    fiveMinPercent: null,
+    recentHigh: null,
+    recentLow: null,
+    breakout: false,
+    breakdown: false, reason,
+    fifteenMinChange: null,
+    fifteenMinPercent: null,
+    oneMinDirection: "NEUTRAL",
+    fiveMinDirection: "NEUTRAL",
+    fifteenMinDirection: "NEUTRAL",
     timeframeAlignment: "NEUTRAL",
-    marketRegime: "WARMING_UP", rangeSize: null, cooldownRemainingSeconds: 0,
+    marketRegime: "WARMING_UP",
+    rangeSize: null,
+    cooldownRemainingSeconds: 0,
   });
 
   if (currentPrice === null || !Number.isFinite(currentPrice)) return empty("WAIT — NIFTY spot price is unavailable.");
-  if (overallBias === "NEUTRAL") return empty("WAIT — No directional OI bias to confirm.");
 
   const validHistory = history
     .filter((sample) => Number.isFinite(sample.timestamp) && Number.isFinite(sample.price))
@@ -166,13 +183,19 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   if (!latest) return empty("WAIT — Collecting NIFTY price history.");
 
   const timestamp = latest.timestamp;
+
   const oneMinute = referenceAtOrBefore(validHistory, timestamp - 60);
+  const threeMinute = referenceAtOrBefore(validHistory, timestamp - 3 * 60);
   const fiveMinute = referenceAtOrBefore(validHistory, timestamp - 5 * 60);
   const fifteenMinute = referenceAtOrBefore(validHistory, timestamp - 15 * 60);
+
   const oneMinChange = oneMinute ? currentPrice - oneMinute.price : null;
+  const threeMinChange = threeMinute ? currentPrice - threeMinute.price : null;
   const fiveMinChange = fiveMinute ? currentPrice - fiveMinute.price : null;
   const fifteenMinChange = fifteenMinute ? currentPrice - fifteenMinute.price : null;
+
   const oneMinPercent = percent(oneMinChange, oneMinute);
+  const threeMinPercent = percent(threeMinChange, threeMinute);
   const fiveMinPercent = percent(fiveMinChange, fiveMinute);
   const fifteenMinPercent = percent(fifteenMinChange, fifteenMinute);
   const rangeSamples = recentSamples(validHistory, timestamp, PRICE_ACTION_CONFIG.RANGE_WINDOW_MINUTES);
@@ -220,10 +243,26 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
     ? Math.max(0, PRICE_ACTION_CONFIG.REVERSAL_COOLDOWN_SECONDS - (timestamp - confirmationState.lastConfirmedAt)) : 0;
 
   const details = {
-    currentPrice, oneMinChange, fiveMinChange, oneMinPercent, fiveMinPercent, recentHigh, recentLow,
-    breakout, breakdown, fifteenMinChange, fifteenMinPercent,
-    oneMinDirection, fiveMinDirection, fifteenMinDirection,
-    timeframeAlignment, marketRegime, rangeSize, cooldownRemainingSeconds,
+    currentPrice,
+    oneMinChange,
+    threeMinChange,
+    fiveMinChange,
+    oneMinPercent,
+    threeMinPercent,
+    fiveMinPercent,
+    recentHigh,
+    recentLow,
+    breakout,
+    breakdown,
+    fifteenMinChange,
+    fifteenMinPercent,
+    oneMinDirection,
+    fiveMinDirection,
+    fifteenMinDirection,
+    timeframeAlignment,
+    marketRegime,
+    rangeSize,
+    cooldownRemainingSeconds,
   };
 
   if (marketRegime === "SIDEWAYS") {

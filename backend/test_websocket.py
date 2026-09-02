@@ -1,43 +1,41 @@
-﻿
-import asyncio
-from app.market_feed import OiFeedEngine
+﻿import asyncio
+import json
+import websockets
+
 
 async def main():
-    e = OiFeedEngine()
+    async with websockets.connect("ws://127.0.0.1:8000/ws/oi") as ws:
+        print("CONNECTED")
 
-    await e._ensure_login()
+        for i in range(5):
+            payload = json.loads(await ws.recv())
 
-    ws = e.websocket
+            history = payload.get("spotHistory", [])
 
-    print("AUTH_TOKEN=", bool(getattr(ws, "auth_token", None)))
-    print("API_KEY=", bool(getattr(ws, "api_key", None)))
-    print("CLIENT_CODE=", bool(getattr(ws, "client_code", None)))
-    print("FEED_TOKEN=", bool(getattr(ws, "feed_token", None)))
-    print("URI=", ws.ROOT_URI)
+            print(f"\n--- TICK {i + 1} ---")
+            print("spot:", payload.get("spotPrice"))
+            print("rows:", len(payload.get("data", [])))
+            print("timestamp:", payload.get("timestamp"))
+            print("spotHistory length:", len(history))
 
-    def on_open(websocket):
-        print("DIRECT_WS_OPEN")
+            if history:
+                print("first history:", history[0])
+                print("last history:", history[-1])
 
-    def on_error(websocket, error):
-        print("DIRECT_WS_ERROR=", repr(error))
+                timestamps = [
+                    x["timestamp"]
+                    for x in history
+                    if isinstance(x, dict)
+                    and isinstance(x.get("timestamp"), (int, float))
+                ]
 
-    def on_close(websocket, *args):
-        print("DIRECT_WS_CLOSE=", args)
+                if timestamps:
+                    print("history oldest:", min(timestamps))
+                    print("history newest:", max(timestamps))
+                    print(
+                        "history span seconds:",
+                        max(timestamps) - min(timestamps),
+                    )
 
-    ws._on_open = on_open
-    ws._on_error = on_error
-    ws._on_close = on_close
-
-    print("STARTING_DIRECT_CONNECT")
-
-    try:
-        await asyncio.get_running_loop().run_in_executor(
-            None,
-            ws.connect,
-        )
-    except Exception as exc:
-        print("DIRECT_CONNECT_EXCEPTION=", repr(exc))
-
-    print("DIRECT_CONNECT_RETURNED")
 
 asyncio.run(main())

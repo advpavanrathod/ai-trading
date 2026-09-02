@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import type { SnapshotMessage, OiRow } from "../types";
+import type {
+  SnapshotMessage,
+  OiRow,
+  MarketSignal,
+} from "../types";
 
 type ConnectionStatus =
   | "connecting"
@@ -14,71 +18,134 @@ export type SpotPriceSample = {
 
 const WS_URL =
   import.meta.env.VITE_WS_URL ??
-  "ws://localhost:8000/ws/oi";
+  "ws://127.0.0.1:8000/ws/oi";
 
 const RECONNECT_DELAY_MS = 2000;
-
-// Keep enough history for:
-// 1-minute analysis
-// 5-minute analysis
-// 15-minute analysis
-//
-// 1200 samples gives a safe buffer for future
-// price-action analysis.
 const MAX_PRICE_HISTORY = 1200;
 
+/**
+ * Runtime-safe numeric validation.
+ */
+function isFiniteNumber(
+  value: unknown
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value)
+  );
+}
+
+/**
+ * Validate one backend history sample.
+ */
+function isValidSpotSample(
+  value: unknown
+): value is SpotPriceSample {
+  if (
+    value === null ||
+    typeof value !== "object"
+  ) {
+    return false;
+  }
+
+  const item =
+    value as Record<string, unknown>;
+
+  return (
+    isFiniteNumber(item.timestamp) &&
+    isFiniteNumber(item.price)
+  );
+}
+
+/**
+ * Convert backend history into a clean,
+ * chronological frontend history.
+ *
+ * The backend is authoritative.
+ * We do NOT append the current tick here.
+ */
+function normalizeSpotHistory(
+  history: unknown
+): SpotPriceSample[] {
+  if (!Array.isArray(history)) {
+    return [];
+  }
+
+  const valid = history
+    .filter(isValidSpotSample)
+    .map((item) => ({
+      timestamp: item.timestamp,
+      price: item.price,
+    }))
+    .sort(
+      (a, b) =>
+        a.timestamp - b.timestamp
+    );
+
+  /**
+   * Remove duplicate timestamps.
+   *
+   * This protects the price-action engine from
+   * duplicated backend samples while preserving
+   * the latest value for a timestamp.
+   */
+  const deduped: SpotPriceSample[] = [];
+
+  for (const item of valid) {
+    const previous =
+      deduped[deduped.length - 1];
+
+    if (
+      previous &&
+      previous.timestamp === item.timestamp
+    ) {
+      deduped[
+        deduped.length - 1
+      ] = item;
+    } else {
+      deduped.push(item);
+    }
+  }
+
+  return deduped.slice(
+    -MAX_PRICE_HISTORY
+  );
+}
+
 export function useOiSocket() {
-  // ======================================================
-  // OPTION CHAIN
-  // ======================================================
-
-  const [rows, setRows] = useState<OiRow[]>([]);
-
-  // ======================================================
-  // ATM
-  // ======================================================
+  const [rows, setRows] =
+    useState<OiRow[]>([]);
 
   const [atmStrike, setAtmStrike] =
     useState<number | null>(null);
 
-  // ======================================================
-  // NIFTY SPOT
-  // ======================================================
+  const [marketSignal, setMarketSignal] =
+    useState<MarketSignal | null>(null);
+
+  // ============================================================
+  // LIVE NIFTY PRICE
+  // ============================================================
 
   const [spotPrice, setSpotPrice] =
     useState<number | null>(null);
 
-  const [
-    previousSpotPrice,
-    setPreviousSpotPrice,
-  ] = useState<number | null>(null);
+  const [previousSpotPrice, setPreviousSpotPrice] =
+    useState<number | null>(null);
 
-  // ======================================================
-  // PRICE HISTORY
-  // ======================================================
-
-  const [
-    priceHistory,
-    setPriceHistory,
-  ] = useState<SpotPriceSample[]>([]);
-
-  // ======================================================
-  // LAST UPDATE
-  // ======================================================
+  const [priceHistory, setPriceHistory] =
+    useState<SpotPriceSample[]>([]);
 
   const [lastUpdate, setLastUpdate] =
     useState<number | null>(null);
 
-  // ======================================================
-  // CONNECTION STATUS
-  // ======================================================
-
   const [status, setStatus] =
-    useState<ConnectionStatus>("connecting");
+    useState<ConnectionStatus>(
+      "connecting"
+    );
 
-  // ======================================================
-  // WEBSOCKET REFS
-  // ======================================================
+  // ============================================================
+  // REFS
+  // ============================================================
 
   const wsRef =
     useRef<WebSocket | null>(null);
@@ -86,346 +153,565 @@ export function useOiSocket() {
   const reconnectTimerRef =
     useRef<number | null>(null);
 
-  // ======================================================
-  // WEBSOCKET EFFECT
-  // ======================================================
+  const cancelledRef =
+    useRef(false);
+
+  /**
+   * Authoritative previous broker tick.
+   */
+  const previousSpotRef =
+    useRef<number | null>(null);
+
+  /**
+   * Latest broker tick.
+   */
+  const latestSpotRef =
+    useRef<number | null>(null);
+
+  /**
+   * Number of valid snapshots processed.
+   */
+  const tickCountRef =
+    useRef(0);
+
+  /**
+   * Prevent processing the same backend
+   * history snapshot unnecessarily.
+   */
+  const lastHistorySignatureRef =
+    useRef<string>("");
+
+  /**
+   * Protect against an old websocket callback
+   * updating state after a reconnect.
+   */
+  const socketGenerationRef =
+    useRef(0);
+
+  // ============================================================
+  // CONNECT
+  // ============================================================
 
   useEffect(() => {
-    let cancelled = false;
+    cancelledRef.current = false;
 
-    // ====================================================
-    // CONNECT
-    // ====================================================
+    const generation =
+      ++socketGenerationRef.current;
 
     const connect = () => {
-      if (cancelled) {
+      if (cancelledRef.current) {
+        return;
+      }
+
+      /**
+       * Do not create a second connection if
+       * an active connection already exists.
+       */
+      const existing =
+        wsRef.current;
+
+      if (
+        existing &&
+        (
+          existing.readyState ===
+            WebSocket.OPEN ||
+          existing.readyState ===
+            WebSocket.CONNECTING
+        )
+      ) {
         return;
       }
 
       setStatus("connecting");
 
       console.log(
-        "Connecting to OI WebSocket:",
+        "[OI WS] Connecting:",
         WS_URL
       );
 
-      const ws = new WebSocket(WS_URL);
+      const ws =
+        new WebSocket(WS_URL);
 
       wsRef.current = ws;
 
-      // ==================================================
+      // ========================================================
       // OPEN
-      // ==================================================
+      // ========================================================
 
       ws.onopen = () => {
-        if (cancelled) {
+        if (
+          cancelledRef.current ||
+          generation !==
+            socketGenerationRef.current
+        ) {
           return;
         }
 
         setStatus("open");
 
         console.log(
-          "OI WebSocket connected:",
+          "[OI WS] CONNECTED:",
           WS_URL
         );
       };
 
-      // ==================================================
+      // ========================================================
       // MESSAGE
-      // ==================================================
+      // ========================================================
 
       ws.onmessage = (event) => {
+        if (
+          cancelledRef.current ||
+          generation !==
+            socketGenerationRef.current
+        ) {
+          return;
+        }
+
         try {
+          if (
+            typeof event.data !==
+            "string"
+          ) {
+            console.warn(
+              "[OI WS] Ignoring non-string message."
+            );
+
+            return;
+          }
+
           const msg =
             JSON.parse(
               event.data
             ) as SnapshotMessage;
 
-          // ------------------------------------------------
-          // Only process snapshot messages
-          // ------------------------------------------------
+          console.log(
+            "[FRONTEND WS] PARSED SNAPSHOT",
+            {
+              type: msg.type,
+              timestamp: msg.timestamp,
+              spotPrice: msg.spotPrice,
+              atmStrike: msg.atmStrike,
 
-          if (
-            msg.type !== "snapshot"
-          ) {
-            return;
-          }
+              rows: Array.isArray(msg.data)
+                ? msg.data.length
+                : "NOT_ARRAY",
 
-          // ------------------------------------------------
-          // OPTION CHAIN DATA
-          // ------------------------------------------------
-
-          setRows(
-            Array.isArray(msg.data)
-              ? msg.data
-              : []
-          );
-
-          // ------------------------------------------------
-          // ATM STRIKE
-          // ------------------------------------------------
-
-          setAtmStrike(
-            typeof msg.atmStrike ===
-              "number" &&
-              Number.isFinite(
-                msg.atmStrike
+              spotHistory: Array.isArray(
+                msg.spotHistory
               )
-              ? msg.atmStrike
-              : null
-          );
-
-          // ------------------------------------------------
-          // LAST UPDATE
-          // ------------------------------------------------
-
-          setLastUpdate(
-            typeof msg.timestamp ===
-              "number" &&
-              Number.isFinite(
-                msg.timestamp
-              )
-              ? msg.timestamp
-              : null
-          );
-
-          // =================================================
-          // NIFTY SPOT PRICE
-          // =================================================
-
-          const incomingSpot =
-            typeof msg.spotPrice ===
-              "number" &&
-              Number.isFinite(
-                msg.spotPrice
-              )
-              ? msg.spotPrice
-              : null;
-
-          // If backend does not provide a valid spot,
-          // keep option-chain processing alive.
-          if (
-            incomingSpot === null
-          ) {
-            return;
-          }
-
-          // =================================================
-          // PREVIOUS SPOT PRICE
-          // =================================================
-
-          setSpotPrice(
-            (previous) => {
-              if (
-                previous !== null &&
-                previous !==
-                incomingSpot
-              ) {
-                setPreviousSpotPrice(
-                  previous
-                );
-              }
-
-              return incomingSpot;
+                ? msg.spotHistory.length
+                : "NOT_ARRAY",
             }
           );
 
-          // =================================================
-          // CURRENT LIVE SAMPLE
-          // =================================================
+          console.log(
+            "[FRONTEND WS] FIELD CHECK",
+            {
+              hasSpotPrice:
+                typeof msg.spotPrice === "number" &&
+                Number.isFinite(msg.spotPrice),
 
-          const sample: SpotPriceSample = {
-            timestamp:
-              msg.timestamp,
-            price:
-              incomingSpot,
-          };
+              hasSpotHistory:
+                Array.isArray(msg.spotHistory),
 
-          // =================================================
-          // UPDATE PRICE HISTORY
-          // =================================================
+              hasData:
+                Array.isArray(msg.data),
+
+              historyLength:
+                Array.isArray(msg.spotHistory)
+                  ? msg.spotHistory.length
+                  : 0,
+
+              firstHistory:
+                Array.isArray(msg.spotHistory) &&
+                msg.spotHistory.length > 0
+                  ? msg.spotHistory[0]
+                  : null,
+
+              lastHistory:
+                Array.isArray(msg.spotHistory) &&
+                msg.spotHistory.length > 0
+                  ? msg.spotHistory[
+                      msg.spotHistory.length - 1
+                    ]
+                  : null,
+            }
+          );
 
           // ======================================================
-          // PRICE HISTORY
+          // SNAPSHOT VALIDATION
           // ======================================================
+
+          if (
+            !msg ||
+            msg.type !== "snapshot"
+          ) {
+            console.warn(
+              "[OI WS] Ignoring unknown message:",
+              msg
+            );
+
+            return;
+          }
+
+          // ======================================================
+          // SNAPSHOT TIMESTAMP
+          // ======================================================
+
+          const timestamp =
+            isFiniteNumber(
+              msg.timestamp
+            )
+              ? msg.timestamp
+              : Date.now() / 1000;
+
+          setLastUpdate(
+            timestamp
+          );
+
+          // ======================================================
+          // LIVE NIFTY SPOT
           //
-          // Backend is the authoritative source when spotHistory
-          // is available.
+          // Every valid backend snapshot directly updates
+          // the live spot state.
           //
-          // Flow:
-          // 1. Read backend spotHistory.
-          // 2. Validate every history item.
-          // 3. Use backend history when available.
-          // 4. Otherwise preserve frontend history.
-          // 5. Append current live sample.
-          // 6. Remove duplicate timestamps.
-          // 7. Sort oldest -> newest.
-          // 8. Keep latest MAX_PRICE_HISTORY samples.
+          // IMPORTANT:
+          // No equality filter.
+          // No debounce.
+          // No throttle.
           // ======================================================
 
-          setPriceHistory((previousHistory) => {
+          const incomingSpot =
+            isFiniteNumber(
+              msg.spotPrice
+            )
+              ? msg.spotPrice
+              : null;
+
+          if (
+            incomingSpot !== null
+          ) {
+            const previous =
+              previousSpotRef.current;
+
+            latestSpotRef.current =
+              incomingSpot;
+
+            previousSpotRef.current =
+              incomingSpot;
+
+            tickCountRef.current += 1;
+
+            setSpotPrice(
+              incomingSpot
+            );
+
+            if (
+              previous !== null
+            ) {
+              setPreviousSpotPrice(
+                previous
+              );
+            }
+
+            console.log(
+              `[OI WS] FRONTEND NIFTY TICK #${tickCountRef.current}`,
+              {
+                spot: incomingSpot,
+                previous,
+                timestamp,
+              }
+            );
+          }
+
+          // ======================================================
+          // OPTION CHAIN
+          // ======================================================
+
+          if (
+            Array.isArray(msg.data)
+          ) {
+            setRows(
+              msg.data as OiRow[]
+            );
+          } else {
+            console.warn(
+              "[OI WS] Snapshot contains no option rows."
+            );
+          }
+
+          // ======================================================
+          // ATM STRIKE
+          // ======================================================
+
+          if (
+            isFiniteNumber(
+              msg.atmStrike
+            )
+          ) {
+            setAtmStrike(
+              msg.atmStrike
+            );
+          }
+
+          // ======================================================
+          // BACKEND MARKET SIGNAL
+          // ======================================================
+
+          if (
+            msg.marketSignal &&
+            typeof msg.marketSignal ===
+              "object"
+          ) {
+            setMarketSignal(
+              msg.marketSignal
+            );
+          }
+
+          // ======================================================
+          // BACKEND PRICE HISTORY
+          //
+          // The backend is authoritative.
+          //
+          // DO NOT append incomingSpot here.
+          //
+          // This prevents:
+          //
+          // backend history
+          //       +
+          // frontend duplicate tick
+          //
+          // which previously could distort 1M/5M/15M
+          // price-action calculations.
+          // ======================================================
+
+          if (
+            Array.isArray(
+              msg.spotHistory
+            )
+          ) {
+            const backendHistory =
+              normalizeSpotHistory(
+                msg.spotHistory
+              );
+
             // ----------------------------------------------------
-            // READ + VALIDATE BACKEND HISTORY
+            // HISTORY DIAGNOSTIC
             // ----------------------------------------------------
 
-            const backendHistory: SpotPriceSample[] =
-              Array.isArray(msg.spotHistory)
-                ? msg.spotHistory
-                  .filter(
-                    (item): item is {
-                      timestamp: number;
-                      price: number;
-                    } =>
-                      item !== null &&
-                      typeof item === "object" &&
-                      typeof (item as { timestamp?: unknown })
-                        .timestamp === "number" &&
-                      Number.isFinite(
-                        (item as { timestamp: number }).timestamp
-                      ) &&
-                      typeof (item as { price?: unknown }).price ===
-                      "number" &&
-                      Number.isFinite(
-                        (item as { price: number }).price
-                      )
-                  )
-                  .map((item) => ({
-                    timestamp: (
-                      item as {
-                        timestamp: number;
-                      }
-                    ).timestamp,
-
-                    price: (
-                      item as {
-                        price: number;
-                      }
-                    ).price,
-                  }))
-                : [];
-
-            // ----------------------------------------------------
-            // BACKEND IS AUTHORITATIVE WHEN AVAILABLE
-            // ----------------------------------------------------
-
-            const sourceHistory =
+            if (
               backendHistory.length > 0
-                ? backendHistory
-                : previousHistory;
+            ) {
+              const first =
+                backendHistory[0];
+
+              const last =
+                backendHistory[
+                  backendHistory.length - 1
+                ];
+
+              const signature =
+                `${backendHistory.length}:` +
+                `${first.timestamp}:` +
+                `${last.timestamp}:` +
+                `${last.price}`;
+
+              if (
+                signature !==
+                lastHistorySignatureRef.current
+              ) {
+                lastHistorySignatureRef.current =
+                  signature;
+
+                const span =
+                  last.timestamp -
+                  first.timestamp;
+
+                console.log(
+                  "[OI WS] BACKEND HISTORY:",
+                  {
+                    samples:
+                      backendHistory.length,
+                    firstTimestamp:
+                      first.timestamp,
+                    lastTimestamp:
+                      last.timestamp,
+                    firstPrice:
+                      first.price,
+                    lastPrice:
+                      last.price,
+                    spanSeconds:
+                      span,
+                    has1M:
+                      span >= 60,
+                    has5M:
+                      span >= 300,
+                    has15M:
+                      span >= 900,
+                  }
+                );
+              }
+            }
 
             // ----------------------------------------------------
-            // APPEND CURRENT LIVE SAMPLE
+            // HISTORY → REACT STATE
             // ----------------------------------------------------
 
-            const mergedHistory: SpotPriceSample[] = [
-              ...sourceHistory,
-              sample,
-            ];
+            if (backendHistory.length > 0) {
+              console.log(
+                "========== [OI WS] HISTORY TO REACT ==========",
+                {
+                  length: backendHistory.length,
+                  first: backendHistory[0],
+                  last:
+                    backendHistory[
+                      backendHistory.length - 1
+                    ],
+                }
+              );
 
-            // ----------------------------------------------------
-            // REMOVE DUPLICATE TIMESTAMPS
-            // ----------------------------------------------------
+              setPriceHistory(backendHistory);
+            }
+            
+            /**
+             * Always publish the backend history.
+             *
+             * The backend may replace the oldest sample
+             * as its rolling buffer advances.
+             */
 
-            const uniqueHistory = Array.from(
-              new Map(
-                mergedHistory.map((item) => [
-                  item.timestamp,
-                  item,
-                ])
-              ).values()
+            
+          } else {
+            console.warn(
+              "[OI WS] Snapshot has no spotHistory."
             );
+          }
 
-            // ----------------------------------------------------
-            // SORT OLDEST -> NEWEST
-            // ----------------------------------------------------
+          // ======================================================
+          // COMPLETE SNAPSHOT DIAGNOSTIC
+          // ======================================================
 
-            uniqueHistory.sort(
-              (a, b) => a.timestamp - b.timestamp
-            );
-
-            // ----------------------------------------------------
-            // KEEP ONLY LATEST HISTORY
-            // ----------------------------------------------------
-
-            return uniqueHistory.slice(
-              -MAX_PRICE_HISTORY
-            );
-          });
-        } catch (err) {
+          console.log(
+            "[OI WS] SNAPSHOT PROCESSED:",
+            {
+              timestamp,
+              spot:
+                incomingSpot,
+              rows:
+                Array.isArray(
+                  msg.data
+                )
+                  ? msg.data.length
+                  : 0,
+              history:
+                Array.isArray(
+                  msg.spotHistory
+                )
+                  ? msg.spotHistory.length
+                  : 0,
+              atmStrike:
+                isFiniteNumber(
+                  msg.atmStrike
+                )
+                  ? msg.atmStrike
+                  : null,
+            }
+          );
+        } catch (error) {
           console.error(
-            "Failed to parse WS message",
-            err
+            "[OI WS] Failed to process message:",
+            error,
+            event.data
           );
         }
       };
 
-      // ==================================================
+      // ========================================================
       // ERROR
-      // ==================================================
+      // ========================================================
 
       ws.onerror = (error) => {
-        if (cancelled) {
+        if (
+          cancelledRef.current ||
+          generation !==
+            socketGenerationRef.current
+        ) {
           return;
         }
 
         console.error(
-          "OI WebSocket error:",
+          "[OI WS] ERROR:",
           error
         );
 
         setStatus("error");
       };
 
-      // ==================================================
+      // ========================================================
       // CLOSE
-      // ==================================================
+      // ========================================================
 
-      ws.onclose = () => {
-        if (cancelled) {
+      ws.onclose = (
+        event
+      ) => {
+        if (
+          cancelledRef.current ||
+          generation !==
+            socketGenerationRef.current
+        ) {
           return;
         }
 
         setStatus("closed");
 
         console.warn(
-          "OI WebSocket disconnected."
+          "[OI WS] DISCONNECTED:",
+          {
+            code:
+              event.code,
+            reason:
+              event.reason,
+            wasClean:
+              event.wasClean,
+          }
         );
 
-        // Prevent multiple reconnect timers.
+        wsRef.current = null;
+
         if (
-          reconnectTimerRef.current !==
+          reconnectTimerRef.current ===
           null
         ) {
-          return;
+          reconnectTimerRef.current =
+            window.setTimeout(
+              () => {
+                reconnectTimerRef.current =
+                  null;
+
+                connect();
+              },
+              RECONNECT_DELAY_MS
+            );
         }
-
-        reconnectTimerRef.current =
-          window.setTimeout(
-            () => {
-              reconnectTimerRef.current =
-                null;
-
-              connect();
-            },
-            RECONNECT_DELAY_MS
-          );
       };
     };
 
-    // ====================================================
-    // INITIAL CONNECTION
-    // ====================================================
+    // ==========================================================
+    // START
+    // ==========================================================
 
     connect();
 
-    // ====================================================
+    // ==========================================================
     // CLEANUP
-    // ====================================================
+    // ==========================================================
 
     return () => {
-      cancelled = true;
+      cancelledRef.current = true;
 
-      // Clear reconnect timer
+      socketGenerationRef.current++;
+
       if (
         reconnectTimerRef.current !==
         null
@@ -438,32 +724,41 @@ export function useOiSocket() {
           null;
       }
 
-      // Close websocket
-      if (
-        wsRef.current
-      ) {
-        wsRef.current.close();
-        wsRef.current = null;
+      const ws =
+        wsRef.current;
+
+      wsRef.current = null;
+
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+
+        if (
+          ws.readyState ===
+            WebSocket.OPEN ||
+          ws.readyState ===
+            WebSocket.CONNECTING
+        ) {
+          ws.close();
+        }
       }
     };
   }, []);
 
-  // ======================================================
+  // ============================================================
   // RETURN
-  // ======================================================
+  // ============================================================
 
   return {
     rows,
-
     atmStrike,
-
+    marketSignal,
     spotPrice,
     previousSpotPrice,
-
     priceHistory,
-
     lastUpdate,
-
     status,
   };
 }

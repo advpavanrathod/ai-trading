@@ -87,6 +87,25 @@ class Settings:
     ).split(",")
 
     # ---------------------------------------------------------
+    # Signal Engine Weights
+    # ---------------------------------------------------------
+    SIGNAL_WEIGHT_5M = float(
+        os.getenv("SIGNAL_WEIGHT_5M", "25.0")
+    )
+    SIGNAL_WEIGHT_3M = float(
+        os.getenv("SIGNAL_WEIGHT_3M", "25.0")
+    )
+    SIGNAL_WEIGHT_1M = float(
+        os.getenv("SIGNAL_WEIGHT_1M", "20.0")
+    )
+    SIGNAL_WEIGHT_OI = float(
+        os.getenv("SIGNAL_WEIGHT_OI", "15.0")
+    )
+    SIGNAL_WEIGHT_RVOL = float(
+        os.getenv("SIGNAL_WEIGHT_RVOL", "15.0")
+    )
+
+    # ---------------------------------------------------------
     # Logging
     # ---------------------------------------------------------
     LOG_LEVEL = os.getenv(
