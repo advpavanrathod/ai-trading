@@ -64,9 +64,14 @@ describe("sniperDecisionEngine", () => {
         expect(result.triggerReady).toBe(true);
 
         expect(result.entryPrice).toBe(1000);
+        expect(result.entryLow).toBe(995);
+        expect(result.entryHigh).toBe(1005);
         expect(result.stopLoss).toBe(985);
         expect(result.target1).toBe(1025);
         expect(result.target2).toBe(1040);
+        expect(result.score).toBe(92);
+        expect(result.quality).not.toBeNull();
+        expect(result.trigger).not.toBeNull();
     });
 
     it("creates a final TRADE_READY SHORT decision", () => {

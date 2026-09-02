@@ -291,4 +291,62 @@ describe("sniperQualityEngine", () => {
     expect(result.reason.length).toBeGreaterThan(0);
     expect(result.factors.length).toBeGreaterThan(0);
   });
+
+  // ==========================================================
+  // STEP 39 — QUALITY 3M IMPULSE & RVOL TESTS
+  // ==========================================================
+
+  it("qualifies when 5M momentum and 3M impulse both support the direction", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        momentum5m: "BULLISH",
+        impulse3m: {
+          direction: "BULLISH",
+          change: 8.0,
+          strength: "STRONG",
+        },
+        volumeRatio: 1.4,
+        rvolLevel: "ELEVATED",
+      })
+    );
+
+    expect(result.state).toBe("QUALIFIED");
+    const momentumFactor = result.factors.find((f) => f.key === "MOMENTUM_5M");
+    const volumeFactor = result.factors.find((f) => f.key === "VOLUME");
+
+    expect(momentumFactor?.status).toBe("PASS");
+    expect(momentumFactor?.points).toBe(10);
+    expect(momentumFactor?.reason).toContain("5M momentum and 3M impulse support LONG");
+    expect(volumeFactor?.status).toBe("PASS");
+    expect(volumeFactor?.points).toBe(10);
+    expect(volumeFactor?.reason).toContain("1.40x average");
+  });
+
+  it("drops momentum quality score to 0 when 3M counter-impulse opposes", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        momentum5m: "BULLISH",
+        impulse3m: "BEARISH",
+      })
+    );
+
+    const momentumFactor = result.factors.find((f) => f.key === "MOMENTUM_5M");
+    expect(momentumFactor?.status).toBe("NEUTRAL");
+    expect(momentumFactor?.points).toBe(0);
+    expect(momentumFactor?.reason).toContain("counter-impulse conflict");
+  });
+
+  it("gives 0 volume score when relative volume is below normal (<1.05)", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        volumeRatio: 0.65,
+        rvolLevel: "LOW",
+      })
+    );
+
+    const volumeFactor = result.factors.find((f) => f.key === "VOLUME");
+    expect(volumeFactor?.status).toBe("NEUTRAL");
+    expect(volumeFactor?.points).toBe(0);
+    expect(volumeFactor?.reason).toContain("Relative volume is below normal");
+  });
 });

@@ -264,4 +264,118 @@ describe("sniperAgreementEngine", () => {
     expect(result.confirmed).toBe(false);
     expect(result.signal).toBeNull();
   });
+
+  // ==========================================================
+  // STEP 39 — 3M IMPULSE & RVOL TESTS
+  // ==========================================================
+
+  it("strengthens momentum leg when 5M momentum and 3M impulse both agree", () => {
+    const input = {
+      ...baseInput(),
+      momentum5m: "BULLISH" as const,
+      impulse3m: {
+        direction: "BULLISH" as const,
+        change: 8.5,
+        percent: 0.035,
+        strength: "STRONG",
+        isReady: true,
+      },
+      volumeRatio: 1.45,
+      rvolLevel: "ELEVATED" as const,
+    };
+
+    const result = calculateSniperAgreement(input);
+    const momentumLeg = result.legs.find((l) => l.key === "MOMENTUM_5M");
+    const volumeLeg = result.legs.find((l) => l.key === "VOLUME");
+
+    expect(momentumLeg?.status).toBe("PASS");
+    expect(momentumLeg?.points).toBe(15);
+    expect(momentumLeg?.reason).toContain("5M momentum and 3M impulse confirm LONG");
+    expect(volumeLeg?.status).toBe("PASS");
+    expect(volumeLeg?.points).toBe(10);
+    expect(volumeLeg?.reason).toContain("1.45x RVOL");
+    expect(result.state).toBe("SNIPER_ARMED");
+  });
+
+  it("blocks momentum leg when 3M counter-impulse opposes 5M momentum", () => {
+    const input = {
+      ...baseInput(),
+      momentum5m: "BULLISH" as const,
+      impulse3m: {
+        direction: "BEARISH" as const,
+        change: -6.0,
+        percent: -0.025,
+        strength: "NORMAL",
+        isReady: true,
+      },
+    };
+
+    const result = calculateSniperAgreement(input);
+    const momentumLeg = result.legs.find((l) => l.key === "MOMENTUM_5M");
+
+    expect(momentumLeg?.status).toBe("NEUTRAL");
+    expect(momentumLeg?.points).toBe(0);
+    expect(momentumLeg?.reason).toContain("counter-impulse conflict");
+  });
+
+  it("enables early 3M impulse when 5M is neutral and 15M structure is aligned", () => {
+    const input = {
+      ...baseInput(),
+      structure15m: "BULLISH" as const,
+      momentum5m: "NEUTRAL" as const,
+      impulse3m: {
+        direction: "BULLISH" as const,
+        change: 7.0,
+        percent: 0.03,
+        strength: "STRONG",
+        isReady: true,
+      },
+    };
+
+    const result = calculateSniperAgreement(input);
+    const momentumLeg = result.legs.find((l) => l.key === "MOMENTUM_5M");
+
+    expect(momentumLeg?.status).toBe("PASS");
+    expect(momentumLeg?.points).toBe(15);
+    expect(momentumLeg?.reason).toContain("Early 3-minute impulse confirms LONG");
+  });
+
+  it("prevents 3M impulse from overriding opposing 15M context", () => {
+    const input = {
+      ...baseInput(),
+      structure15m: "BEARISH" as const,
+      momentum5m: "NEUTRAL" as const,
+      impulse3m: {
+        direction: "BULLISH" as const,
+        change: 7.0,
+        percent: 0.03,
+        strength: "STRONG",
+        isReady: true,
+      },
+    };
+
+    const result = calculateSniperAgreement(input);
+    const momentumLeg = result.legs.find((l) => l.key === "MOMENTUM_5M");
+
+    expect(momentumLeg?.status).toBe("NEUTRAL");
+    expect(momentumLeg?.points).toBe(0);
+    expect(momentumLeg?.reason).toContain("cannot override opposing 15-minute context");
+    // Also critical gate STRUCTURE_15M fails
+    expect(result.state).toBe("WATCH");
+  });
+
+  it("marks VOLUME leg as NEUTRAL when RVOL is below threshold (<1.05)", () => {
+    const input = {
+      ...baseInput(),
+      volumeRatio: 0.72,
+      rvolLevel: "LOW" as const,
+    };
+
+    const result = calculateSniperAgreement(input);
+    const volumeLeg = result.legs.find((l) => l.key === "VOLUME");
+
+    expect(volumeLeg?.status).toBe("NEUTRAL");
+    expect(volumeLeg?.points).toBe(0);
+    expect(volumeLeg?.reason).toContain("below normal");
+  });
 });

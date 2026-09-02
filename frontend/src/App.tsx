@@ -95,6 +95,21 @@ import {
   type SniperEntryState,
 } from "./components/sniperEntryEngine";
 
+import {
+  evaluateDataFreshness,
+  updateSignalPersistence,
+  INITIAL_PERSISTENCE_STATE,
+  type SignalPersistenceState,
+} from "./components/signalPersistenceEngine";
+
+import {
+  calculateExecutionPlan,
+} from "./components/sniperExecutionEngine";
+
+import {
+  calculateOptionExecutionPlan,
+} from "./components/optionExecutionEngine";
+
 // ============================================================
 // MARKET SESSION TYPE
 // ============================================================
@@ -206,6 +221,10 @@ export default function App() {
   // Diagnostic-only: records consecutive, timestamped four-leg confirmations.
   const fourLegStabilityRef =
     useRef<FourLegStabilityState | null>(null);
+
+  // STEP 43 — Signal persistence & hysteresis state.
+  const signalPersistenceRef =
+    useRef<SignalPersistenceState>(INITIAL_PERSISTENCE_STATE);
 
   // ==========================================================
   // MARKET SESSION STATE
@@ -1009,6 +1028,17 @@ export default function App() {
   console.log("==============================================");
 
   // ==========================================================
+  // STEP 43.1 — SIGNAL FRESHNESS EVALUATION
+  // ==========================================================
+
+  const currentEvalTime = lastUpdate ?? Math.floor(Date.now() / 1000);
+  const dataFreshness = evaluateDataFreshness(
+    lastUpdate,
+    currentEvalTime,
+    priceHistory.length > 0 ? priceHistory[priceHistory.length - 1].timestamp : null
+  );
+
+  // ==========================================================
   // STEP 38.1 — SNIPER DATA READINESS
   // ==========================================================
 
@@ -1017,7 +1047,8 @@ export default function App() {
     atmStrike !== null &&
     lastUpdate !== null &&
     rows.length >= 4 &&
-    priceHistory.length > 0;
+    priceHistory.length > 0 &&
+    dataFreshness.isActionable;
 
   // ==========================================================
   // STEP 38.2 — SNIPER DIRECTION
@@ -1092,13 +1123,28 @@ export default function App() {
             : "UNKNOWN" as const;
 
   // ==========================================================
-  // STEP 38.5 — VOLUME / LIQUIDITY PARTICIPATION PROXY
+  // STEP 38.5 — LIVE RELATIVE VOLUME & 3M IMPULSE DATA
   //
-  // The current frontend has live option volume but no bid/ask
-  // spread or dedicated liquidity feed. Therefore we do NOT
-  // invent a volume ratio. We only confirm participation when
-  // all four core option rows have positive live volume.
+  // Extract authoritative RVOL from backend marketSignal and
+  // live 3M impulse from backend or price action engine.
   // ==========================================================
+
+  const liveRvolRatio =
+    typeof marketSignal?.relativeVolume?.ratio === "number" &&
+    Number.isFinite(marketSignal.relativeVolume.ratio)
+      ? marketSignal.relativeVolume.ratio
+      : null;
+
+  const liveRvolLevel =
+    marketSignal?.relativeVolume?.level ?? null;
+
+  const liveImpulse3m = {
+    direction: (marketSignal?.impulse3m?.direction ?? priceAction.threeMinDirection ?? "NEUTRAL") as "BULLISH" | "BEARISH" | "NEUTRAL",
+    change: marketSignal?.impulse3m?.change ?? priceAction.threeMinChange ?? null,
+    percent: marketSignal?.impulse3m?.percent ?? priceAction.threeMinPercent ?? null,
+    strength: marketSignal?.impulse3m?.strength ?? (priceAction.threeMinDirection !== "NEUTRAL" ? "NORMAL" : "NONE"),
+    isReady: marketSignal?.impulse3m?.isReady ?? (priceHistory.length >= 4),
+  };
 
   const sniperCoreRows =
     atmStrike !== null
@@ -1112,13 +1158,14 @@ export default function App() {
       : [];
 
   const sniperVolumeConfirmed =
-    sniperCoreRows.length === 4 &&
-    sniperCoreRows.every(
-      (row) =>
-        typeof row.volume === "number" &&
-        Number.isFinite(row.volume) &&
-        row.volume > 0
-    );
+    (liveRvolRatio !== null && liveRvolRatio >= 1.05) ||
+    (sniperCoreRows.length === 4 &&
+      sniperCoreRows.every(
+        (row) =>
+          typeof row.volume === "number" &&
+          Number.isFinite(row.volume) &&
+          row.volume > 0
+      ));
 
   const sniperLiquidity =
     sniperCoreRows.length === 0
@@ -1133,14 +1180,16 @@ export default function App() {
           state: "HIGH" as const,
           score: 100,
           reason:
-            "All four core option contracts have live volume; participation proxy is HIGH.",
+            liveRvolRatio !== null
+              ? `Relative volume participation is verified (${liveRvolRatio.toFixed(2)}x RVOL${liveRvolLevel ? ` — ${liveRvolLevel}` : ""}).`
+              : "All four core option contracts have live volume; participation proxy is HIGH.",
         }
         : sniperCoreRows.length >= 2
           ? {
             state: "MEDIUM" as const,
             score: 60,
             reason:
-              "Core option data is available but full four-leg volume participation is not confirmed.",
+              "Core option data is available but full volume participation is not confirmed.",
           }
           : {
             state: "LOW" as const,
@@ -1174,6 +1223,9 @@ export default function App() {
         momentum5m:
           priceAction.fiveMinDirection,
 
+        impulse3m:
+          liveImpulse3m,
+
         oiSignal:
           atmOiAgreement.signal,
 
@@ -1184,7 +1236,10 @@ export default function App() {
           atmOiAgreement.reason,
 
         volumeRatio:
-          null,
+          liveRvolRatio,
+
+        rvolLevel:
+          liveRvolLevel,
 
         volumeConfirmed:
           sniperVolumeConfirmed,
@@ -1213,17 +1268,20 @@ export default function App() {
           ),
 
         breakoutRetest:
-          priceAction.breakout
+          priceAction.breakoutRetest?.direction === "BULLISH"
             ? "BULLISH"
-            : priceAction.breakdown
+            : priceAction.breakoutRetest?.direction === "BEARISH"
               ? "BEARISH"
-              : "NONE",
+              : priceAction.breakout
+                ? "BULLISH"
+                : priceAction.breakdown
+                  ? "BEARISH"
+                  : "NONE",
 
-        // PriceAction currently confirms breakout/breakdown,
-        // but it does not provide a separate retest confirmation.
-        // Leave this undefined rather than inventing a retest.
         breakoutRetestConfirmed:
-          undefined,
+          priceAction.breakoutRetest
+            ? priceAction.breakoutRetest.retestConfirmed || priceAction.breakoutRetest.resumptionConfirmed
+            : undefined,
 
         liquidity:
           sniperLiquidity,
@@ -1290,6 +1348,27 @@ export default function App() {
   );
 
   // ==========================================================
+  // STEP 43.2 — SIGNAL PERSISTENCE & HYSTERESIS EVALUATION
+  // ==========================================================
+
+  const rawDirection = sniperAgreement?.direction ?? null;
+  const hasHardInvalidation =
+    !dataFreshness.isActionable ||
+    !sniperDataReady ||
+    (marketSession !== null && marketSession.session === "CLOSED") ||
+    priceAction.cooldownRemainingSeconds > 0 ||
+    (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
+
+  const updatedPersistence = updateSignalPersistence({
+    incomingDirection: rawDirection,
+    timestamp: currentEvalTime,
+    currentState: signalPersistenceRef.current,
+    hasHardInvalidation,
+    invalidationReason: hasHardInvalidation ? "Safety-critical invalidation active" : undefined,
+  });
+  signalPersistenceRef.current = updatedPersistence;
+
+  // ==========================================================
   // STEP 38.6 — SNIPER QUALITY ENGINE
   //
   // Quality receives the SAME upstream confirmations used by
@@ -1327,6 +1406,9 @@ export default function App() {
       momentum5m:
         priceAction.fiveMinDirection,
 
+      impulse3m:
+        liveImpulse3m,
+
       oiSignal:
         atmOiAgreement.signal,
 
@@ -1337,7 +1419,10 @@ export default function App() {
         atmOiAgreement.reason,
 
       volumeRatio:
-        null,
+        liveRvolRatio,
+
+      rvolLevel:
+        liveRvolLevel,
 
       volumeConfirmed:
         sniperVolumeConfirmed,
@@ -1366,14 +1451,20 @@ export default function App() {
         ),
 
       breakoutRetest:
-        priceAction.breakout
+        priceAction.breakoutRetest?.direction === "BULLISH"
           ? "BULLISH"
-          : priceAction.breakdown
+          : priceAction.breakoutRetest?.direction === "BEARISH"
             ? "BEARISH"
-            : "NONE",
+            : priceAction.breakout
+              ? "BULLISH"
+              : priceAction.breakdown
+                ? "BEARISH"
+                : "NONE",
 
       breakoutRetestConfirmed:
-        undefined,
+        priceAction.breakoutRetest
+          ? priceAction.breakoutRetest.retestConfirmed || priceAction.breakoutRetest.resumptionConfirmed
+          : undefined,
 
       liquidity:
         sniperLiquidity,
@@ -1399,13 +1490,13 @@ export default function App() {
     //
     // Trigger uses the same quality input and only treats an
     // actual PriceAction breakout/breakdown as trigger-confirmed.
-    // No artificial retest confirmation is created.
+    // Retest and resumption states are derived deterministically.
     // ========================================================
 
     const triggerPrice =
       sniperDirection === "LONG"
-        ? priceAction.recentHigh
-        : priceAction.recentLow;
+        ? (priceAction.breakoutRetest?.breakoutLevel ?? priceAction.recentHigh)
+        : (priceAction.breakoutRetest?.breakoutLevel ?? priceAction.recentLow);
 
     const triggerConfirmed =
       sniperDirection === "LONG"
@@ -1438,16 +1529,22 @@ export default function App() {
         triggerPrice,
 
         retestLow:
-          null,
+          priceAction.breakoutRetest?.retestLow ?? null,
 
         retestHigh:
-          null,
+          priceAction.breakoutRetest?.retestHigh ?? null,
 
         extensionATR:
-          null,
+          typeof priceAction.atr === "number" &&
+          Number.isFinite(priceAction.atr) &&
+          priceAction.atr > 0 &&
+          typeof spotPrice === "number" &&
+          typeof triggerPrice === "number"
+            ? Math.abs(spotPrice - triggerPrice) / priceAction.atr
+            : null,
 
         atr:
-          null,
+          priceAction.atr ?? null,
 
         invalidationPrice:
           null,
@@ -1455,7 +1552,9 @@ export default function App() {
         triggerConfirmed,
 
         retestConfirmed:
-          false,
+          priceAction.breakoutRetest
+            ? priceAction.breakoutRetest.retestConfirmed || priceAction.breakoutRetest.resumptionConfirmed
+            : false,
 
         chaseRisk,
       });
@@ -1651,6 +1750,41 @@ export default function App() {
   console.log("==============================================");
 
   // ==========================================================
+  // STEP 44 — SNIPER EXECUTION & STRUCTURAL INVALIDATION PLAN
+  // ==========================================================
+
+  const sniperExecutionPlan =
+    sniperDirection !== null
+      ? calculateExecutionPlan({
+          direction: sniperDirection,
+          currentPrice: spotPrice,
+          atr: priceAction.atr ?? null,
+          breakoutRetest: priceAction.breakoutRetest,
+          trigger: sniperTrigger,
+          freshness: dataFreshness,
+          hasHardInvalidation,
+        })
+      : null;
+
+  // ==========================================================
+  // STEP 47C — OPTION-BUYER EXECUTION PLAN (BUY CE / BUY PE)
+  // ==========================================================
+
+  const sniperOptionExecutionPlan =
+    sniperDirection !== null
+      ? calculateOptionExecutionPlan({
+          direction: sniperDirection,
+          spotPrice,
+          atmStrike,
+          rows,
+          spotExecutionPlan: sniperExecutionPlan,
+          freshness: dataFreshness,
+          isTriggerReady: sniperTrigger?.triggerReady,
+          hasHardInvalidation,
+        })
+      : null;
+
+  // ==========================================================
   // STEP 39 — FINAL SNIPER DECISION
   // ==========================================================
 
@@ -1662,11 +1796,20 @@ export default function App() {
           ? "WATCH"
           : "DATA_NOT_READY"),
 
+      agreement:
+        sniperAgreement,
+
       quality:
         sniperQuality,
 
       trigger:
         sniperTrigger,
+
+      executionPlan:
+        sniperExecutionPlan,
+
+      optionExecutionPlan:
+        sniperOptionExecutionPlan,
 
       dataReady:
         sniperDataReady,
@@ -1885,8 +2028,6 @@ export default function App() {
           "border-box",
       }}
     >
-      <SniperDecisionPanel decision={sniperDecision} />
-
       {/* =====================================================
           HEADER
       ===================================================== */}
@@ -2154,6 +2295,18 @@ export default function App() {
 
       )}
 
+      {/* =====================================================
+          STEP 39 & 40 — SNIPER DECISION & VOLATILITY PANEL
+      ===================================================== */}
+
+      <SniperDecisionPanel
+        decision={sniperDecision}
+        priceAction={priceAction}
+        dataFreshness={dataFreshness}
+        signalPersistence={updatedPersistence}
+        executionPlan={sniperExecutionPlan}
+        optionPlan={sniperOptionExecutionPlan}
+      />
 
       {/* =====================================================
           PRICE ACTION CONFIRMATION
@@ -2446,6 +2599,41 @@ export default function App() {
                 )} min`
                 : "READY"}
             </strong>
+          </span>
+
+          {/* Spot ATR & Volatility */}
+          <span style={{ color: "#adb5bd" }}>
+            Spot ATR (14M):{" "}
+            <strong style={{ color: priceAction.atr ? "#74c0fc" : "#868e96" }}>
+              {priceAction.atr ? `${priceAction.atr.toFixed(2)} pts` : "UNAVAILABLE"}
+            </strong>
+            {" "}
+            <span
+              style={{
+                fontSize: 11,
+                padding: "2px 6px",
+                borderRadius: 4,
+                backgroundColor:
+                  priceAction.volatilityState === "HIGH"
+                    ? "#3b1212"
+                    : priceAction.volatilityState === "NORMAL"
+                      ? "#123b20"
+                      : priceAction.volatilityState === "LOW"
+                        ? "#102a45"
+                        : "#2b2f33",
+                color:
+                  priceAction.volatilityState === "HIGH"
+                    ? "#ff8787"
+                    : priceAction.volatilityState === "NORMAL"
+                      ? "#69db7c"
+                      : priceAction.volatilityState === "LOW"
+                        ? "#74c0fc"
+                        : "#868e96",
+                fontWeight: 700,
+              }}
+            >
+              {priceAction.volatilityState ?? "UNAVAILABLE"}
+            </span>
           </span>
           {/* Recent High */}
 

@@ -138,4 +138,80 @@ const cooldown = calculatePriceActionConfirmation({
 assert(cooldown.status === "WAIT", "expected reversal cooldown to block the immediate flip");
 assert(cooldown.cooldownRemainingSeconds > 0, "expected active cooldown");
 
-console.log("✅ PRICE ACTION STEP 36 MULTI-TIMEFRAME TESTS PASSED");
+// ============================================================
+// STEP 40: DYNAMIC VOLATILITY & ATR UNIT TESTS
+// ============================================================
+
+// ------------------------------------------------------------
+// TEST 7: Insufficient completed 1M bars (<14) uses fixed fallback thresholds
+// ------------------------------------------------------------
+const shortHistory = samples(Array.from({ length: 8 }, (_, index) => 24_000 + index * 4));
+const shortResult = calculatePriceActionConfirmation({
+  overallBias: "BULLISH",
+  currentPrice: 24_032,
+  history: shortHistory,
+});
+assert(shortResult.atr === null, "expected ATR to be null when fewer than 14 completed bars exist");
+assert(shortResult.volatilityState === "UNAVAILABLE", "expected volatilityState UNAVAILABLE on short history");
+assert(shortResult.thresholds?.oneMin === 4, "expected 1M threshold fallback to 4.0 pts");
+assert(shortResult.thresholds?.threeMin === 6, "expected 3M threshold fallback to 6.0 pts");
+assert(shortResult.thresholds?.fiveMin === 9, "expected 5M threshold fallback to 9.0 pts");
+assert(shortResult.thresholds?.fifteenMin === 18, "expected 15M threshold fallback to 18.0 pts");
+
+// ------------------------------------------------------------
+// TEST 8: Low Volatility History (ATR ~3.0-5.0 pts)
+// 16 bars with 3 pts move per bar -> ATR = 3.0 pts -> VolatilityState = LOW
+// ------------------------------------------------------------
+const lowVolResult = calculatePriceActionConfirmation({
+  overallBias: "BULLISH",
+  currentPrice: 24_048,
+  history: strongBullishHistory, // 16 bars with 3 pts per bar
+});
+assert(typeof lowVolResult.atr === "number" && lowVolResult.atr > 0, "expected valid numerical ATR");
+assert(lowVolResult.volatilityState === "LOW", `expected LOW volatilityState, got ${lowVolResult.volatilityState}`);
+// clamp(3.0 * 0.4 = 1.2, 2.5, 10.0) = 2.5
+assert(lowVolResult.thresholds?.oneMin === 2.5, `expected bounded 1M threshold 2.5, got ${lowVolResult.thresholds?.oneMin}`);
+// clamp(3.0 * 0.6 = 1.8, 4.0, 15.0) = 4.0
+assert(lowVolResult.thresholds?.threeMin === 4.0, `expected bounded 3M threshold 4.0, got ${lowVolResult.thresholds?.threeMin}`);
+// clamp(3.0 * 0.9 = 2.7, 6.0, 22.5) = 6.0
+assert(lowVolResult.thresholds?.fiveMin === 6.0, `expected bounded 5M threshold 6.0, got ${lowVolResult.thresholds?.fiveMin}`);
+// clamp(3.0 * 1.8 = 5.4, 12.0, 45.0) = 12.0
+assert(lowVolResult.thresholds?.fifteenMin === 12.0, `expected bounded 15M threshold 12.0, got ${lowVolResult.thresholds?.fifteenMin}`);
+
+// ------------------------------------------------------------
+// TEST 9: High Volatility History (ATR ~20.0 pts)
+// 16 bars with 20 pts move per bar -> ATR = 20.0 pts -> VolatilityState = HIGH
+// ------------------------------------------------------------
+const highVolHistory = samples(Array.from({ length: 16 }, (_, index) => 24_000 + index * 20));
+const highVolResult = calculatePriceActionConfirmation({
+  overallBias: "BULLISH",
+  currentPrice: 24_300,
+  history: highVolHistory,
+});
+assert(highVolResult.volatilityState === "HIGH", `expected HIGH volatilityState, got ${highVolResult.volatilityState}`);
+assert(typeof highVolResult.atr === "number" && highVolResult.atr >= 18.0, "expected ATR >= 18.0 pts");
+// clamp(20.0 * 0.4 = 8.0, 2.5, 10.0) = 8.0
+assert(highVolResult.thresholds?.oneMin === 8.0, `expected 1M threshold 8.0, got ${highVolResult.thresholds?.oneMin}`);
+// clamp(20.0 * 0.6 = 12.0, 4.0, 15.0) = 12.0
+assert(highVolResult.thresholds?.threeMin === 12.0, `expected 3M threshold 12.0, got ${highVolResult.thresholds?.threeMin}`);
+// clamp(20.0 * 0.9 = 18.0, 6.0, 22.5) = 18.0
+assert(highVolResult.thresholds?.fiveMin === 18.0, `expected 5M threshold 18.0, got ${highVolResult.thresholds?.fiveMin}`);
+// clamp(20.0 * 1.8 = 36.0, 12.0, 45.0) = 36.0
+assert(highVolResult.thresholds?.fifteenMin === 36.0, `expected 15M threshold 36.0, got ${highVolResult.thresholds?.fifteenMin}`);
+
+// ------------------------------------------------------------
+// TEST 10: High Volatility Noise Filtering
+// Under high volatility (ATR=20, 1M threshold=8.0), a +5 pt noise move does NOT trigger 1M bullish.
+// ------------------------------------------------------------
+const noisePrices = Array.from({ length: 15 }, (_, index) => 24_000 + (index % 2 === 0 ? 20 : -20));
+noisePrices.push(24_025); // +5 pt noise move from prior sample (24020 -> 24025)
+const noiseResult = calculatePriceActionConfirmation({
+  overallBias: "BULLISH",
+  currentPrice: 24_025,
+  history: samples(noisePrices),
+});
+assert(noiseResult.volatilityState === "HIGH", "expected HIGH volatility state");
+assert(noiseResult.thresholds?.oneMin && noiseResult.thresholds.oneMin >= 8.0, "expected 1M threshold >= 8.0");
+assert(noiseResult.oneMinDirection === "NEUTRAL", "expected +5 pt move under high volatility to be treated as NEUTRAL noise");
+
+console.log("✅ PRICE ACTION STEP 40 DYNAMIC VOLATILITY & ATR TESTS PASSED");

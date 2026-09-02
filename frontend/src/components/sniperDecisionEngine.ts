@@ -1,8 +1,9 @@
-import type { AgreementState } from "./sniperAgreementEngine";
+import type { AgreementState, SniperAgreementResult, LiquidityAssessment } from "./sniperAgreementEngine";
 import type {
   SniperQualityResult,
 } from "./sniperQualityEngine";
-
+import type { SniperExecutionResult } from "./sniperExecutionEngine";
+import type { OptionExecutionResult } from "./optionExecutionEngine";
 
 import {
   SniperTriggerResult,
@@ -27,11 +28,17 @@ export interface SniperDecisionInput {
 
   trigger: SniperTriggerResult | null;
 
+  executionPlan?: SniperExecutionResult | null;
+
+  optionExecutionPlan?: OptionExecutionResult | null;
+
   dataReady: boolean;
 
   dangerousMarket?: boolean;
 
   reversalCooldown?: boolean;
+
+  agreement?: SniperAgreementResult | null;
 }
 
 export interface SniperDecisionFactor {
@@ -52,6 +59,10 @@ export interface SniperDecisionResult {
 
   entryPrice: number | null;
 
+  entryLow: number | null;
+
+  entryHigh: number | null;
+
   stopLoss: number | null;
 
   target1: number | null;
@@ -68,51 +79,81 @@ export interface SniperDecisionResult {
 
   riskReward2: number;
 
-  triggerType:TriggerType;
+  triggerType: TriggerType;
 
   reason: string;
 
   factors: SniperDecisionFactor[];
+
+  agreement?: SniperAgreementResult | null;
+
+  quality?: SniperQualityResult | null;
+
+  trigger?: SniperTriggerResult | null;
+
+  liquidity?: LiquidityAssessment | null;
+
+  executionPlan?: SniperExecutionResult | null;
+
+  optionExecutionPlan?: OptionExecutionResult | null;
 }
 
 function waitResult(
   direction: SniperDecisionDirection,
   reason: string,
-  factors: SniperDecisionFactor[] = []
+  factors: SniperDecisionFactor[] = [],
+  input?: SniperDecisionInput
 ): SniperDecisionResult {
+  const trigger = input?.trigger;
+  const quality = input?.quality;
+  const agreement = input?.agreement;
+  const liquidity = agreement?.liquidity ?? null;
+  const executionPlan = input?.executionPlan ?? null;
+  const optionExecutionPlan = input?.optionExecutionPlan ?? null;
+
   return {
     state: "WAIT",
     direction,
-    score: 0,
+    score: quality?.score ?? 0,
 
     triggerReady: false,
 
-    entryPrice: null,
-    stopLoss: null,
-    target1: null,
-    target2: null,
+    entryPrice: executionPlan?.entryPrice ?? null,
+    entryLow: executionPlan?.entryLow ?? null,
+    entryHigh: executionPlan?.entryHigh ?? null,
+    stopLoss: executionPlan?.stopLoss ?? null,
+    target1: executionPlan?.target1 ?? null,
+    target2: executionPlan?.target2 ?? null,
 
-    risk: 0,
-    reward1: 0,
-    reward2: 0,
+    risk: executionPlan?.risk ?? 0,
+    reward1: executionPlan?.reward1 ?? 0,
+    reward2: executionPlan?.reward2 ?? 0,
 
-    riskReward1: 0,
-    riskReward2: 0,
+    riskReward1: executionPlan?.riskReward1 ?? 0,
+    riskReward2: executionPlan?.riskReward2 ?? 0,
 
-    triggerType: "NONE",
+    triggerType: trigger?.triggerType ?? "NONE",
 
     reason,
     factors,
+
+    agreement: agreement ?? null,
+    quality: quality ?? null,
+    trigger: trigger ?? null,
+    liquidity: liquidity,
+    executionPlan,
+    optionExecutionPlan,
   };
 }
 
 function avoidResult(
   direction: SniperDecisionDirection,
   reason: string,
-  factors: SniperDecisionFactor[] = []
+  factors: SniperDecisionFactor[] = [],
+  input?: SniperDecisionInput
 ): SniperDecisionResult {
   return {
-    ...waitResult(direction, reason, factors),
+    ...waitResult(direction, reason, factors, input),
     state: "AVOID",
   };
 }
@@ -120,10 +161,11 @@ function avoidResult(
 function dataNotReadyResult(
   direction: SniperDecisionDirection,
   reason: string,
-  factors: SniperDecisionFactor[] = []
+  factors: SniperDecisionFactor[] = [],
+  input?: SniperDecisionInput
 ): SniperDecisionResult {
   return {
-    ...waitResult(direction, reason, factors),
+    ...waitResult(direction, reason, factors, input),
     state: "DATA_NOT_READY",
   };
 }
@@ -167,7 +209,8 @@ export function calculateSniperDecision(
     return dataNotReadyResult(
       direction,
       "WAIT — live data is not ready.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -195,7 +238,8 @@ export function calculateSniperDecision(
     return avoidResult(
       direction,
       "AVOID — dangerous market conditions.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -223,7 +267,8 @@ export function calculateSniperDecision(
     return avoidResult(
       direction,
       "AVOID — reversal cooldown is active.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -251,7 +296,8 @@ export function calculateSniperDecision(
     return avoidResult(
       direction,
       "AVOID — sniper agreement veto.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -266,7 +312,8 @@ export function calculateSniperDecision(
     return dataNotReadyResult(
       direction,
       "DATA_NOT_READY — sniper agreement unavailable.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -281,7 +328,8 @@ export function calculateSniperDecision(
     return waitResult(
       direction,
       "WAIT — sniper agreement is not armed.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -309,7 +357,8 @@ export function calculateSniperDecision(
     return waitResult(
       direction,
       "WAIT — quality result is unavailable.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -324,7 +373,8 @@ export function calculateSniperDecision(
     return avoidResult(
       direction,
       "AVOID — quality engine veto.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -339,7 +389,8 @@ export function calculateSniperDecision(
     return dataNotReadyResult(
       direction,
       "DATA_NOT_READY — quality engine unavailable.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -354,7 +405,8 @@ export function calculateSniperDecision(
     return waitResult(
       direction,
       "WAIT — setup quality is not qualified.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -382,7 +434,8 @@ export function calculateSniperDecision(
     return waitResult(
       direction,
       "WAIT — trigger result is unavailable.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -397,7 +450,8 @@ export function calculateSniperDecision(
     return avoidResult(
       direction,
       "AVOID — trigger engine veto.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -412,7 +466,8 @@ export function calculateSniperDecision(
     return dataNotReadyResult(
       direction,
       "DATA_NOT_READY — trigger engine unavailable.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -430,7 +485,8 @@ export function calculateSniperDecision(
     return waitResult(
       direction,
       "WAIT — entry trigger is not ready.",
-      factors
+      factors,
+      input
     );
   }
 
@@ -452,6 +508,8 @@ export function calculateSniperDecision(
     input.quality.direction ??
     null;
 
+  const executionPlan = input.executionPlan ?? null;
+
   return {
     state: "TRADE_READY",
 
@@ -461,17 +519,19 @@ export function calculateSniperDecision(
 
     triggerReady: true,
 
-    entryPrice: input.trigger.entryPrice,
-    stopLoss: input.trigger.stopLoss,
-    target1: input.trigger.target1,
-    target2: input.trigger.target2,
+    entryPrice: executionPlan?.entryPrice ?? input.trigger.entryPrice,
+    entryLow: executionPlan?.entryLow ?? input.trigger.entryLow ?? null,
+    entryHigh: executionPlan?.entryHigh ?? input.trigger.entryHigh ?? null,
+    stopLoss: executionPlan?.stopLoss ?? input.trigger.stopLoss,
+    target1: executionPlan?.target1 ?? input.trigger.target1,
+    target2: executionPlan?.target2 ?? input.trigger.target2,
 
-    risk: input.trigger.risk,
-    reward1: input.trigger.reward1,
-    reward2: input.trigger.reward2,
+    risk: executionPlan?.risk ?? input.trigger.risk,
+    reward1: executionPlan?.reward1 ?? input.trigger.reward1,
+    reward2: executionPlan?.reward2 ?? input.trigger.reward2,
 
-    riskReward1: input.trigger.riskReward1,
-    riskReward2: input.trigger.riskReward2,
+    riskReward1: executionPlan?.riskReward1 ?? input.trigger.riskReward1,
+    riskReward2: executionPlan?.riskReward2 ?? input.trigger.riskReward2,
 
     triggerType: input.trigger.triggerType,
 
@@ -483,5 +543,12 @@ export function calculateSniperDecision(
           : "TRADE READY — confirmed setup.",
 
     factors,
+
+    agreement: input.agreement ?? null,
+    quality: input.quality ?? null,
+    trigger: input.trigger ?? null,
+    liquidity: input.agreement?.liquidity ?? null,
+    executionPlan,
+    optionExecutionPlan: input.optionExecutionPlan ?? null,
   };
-}
+}

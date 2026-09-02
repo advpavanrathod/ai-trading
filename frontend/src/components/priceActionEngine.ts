@@ -1,6 +1,11 @@
-// PAVAN AI — MULTI-TIMEFRAME PRICE ACTION DECISION ENGINE (STEP 36)
+// PAVAN AI — MULTI-TIMEFRAME PRICE ACTION DECISION ENGINE (STEP 36 & 41)
 // Analysis only: confirms an existing OI bias; never trades or overrides it.
 // Hierarchy: 15M (directional context) > 5M (momentum trigger) > 1M (noise filter).
+
+import {
+  calculateBreakoutRetest,
+  type BreakoutRetestResult,
+} from "./breakoutRetestEngine";
 
 export type PriceActionBias = "BULLISH" | "BEARISH" | "NEUTRAL";
 export type PriceActionStatus = "CONFIRMED" | "WAIT";
@@ -14,6 +19,23 @@ export type TimeframeAlignment =
   | "TIMEFRAME_CONFLICT";
 
 export type PriceSample = { timestamp: number; price: number };
+
+export type SpotBar = {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+};
+
+export type VolatilityState = "LOW" | "NORMAL" | "HIGH" | "UNAVAILABLE";
+
+export type DynamicThresholds = {
+  oneMin: number;
+  threeMin: number;
+  fiveMin: number;
+  fifteenMin: number;
+};
 
 /** Caller-owned state: makes reversal cooldown explicit and deterministic. */
 export type PriceActionConfirmationState = {
@@ -48,12 +70,19 @@ export type PriceActionResult = {
   fifteenMinChange: number | null;
   fifteenMinPercent: number | null;
   oneMinDirection: PriceActionBias;
+  threeMinDirection?: PriceActionBias;
   fiveMinDirection: PriceActionBias;
   fifteenMinDirection: PriceActionBias;
   timeframeAlignment: TimeframeAlignment;
   marketRegime: PriceActionMarketRegime;
   rangeSize: number | null;
   cooldownRemainingSeconds: number;
+  // STEP 40 Dynamic Volatility Normalization
+  atr?: number | null;
+  volatilityState?: VolatilityState;
+  thresholds?: DynamicThresholds;
+  // STEP 41 Breakout Retest State Machine
+  breakoutRetest?: BreakoutRetestResult;
 };
 
 export const PRICE_ACTION_CONFIG = {
@@ -70,7 +99,103 @@ export const PRICE_ACTION_CONFIG = {
   CHOP_RANGE_POINTS: 40,
   DIRECTION_REVERSAL_BUFFER: 2,
   REVERSAL_COOLDOWN_SECONDS: 5 * 60,
+  ATR_PERIOD: 14,
 };
+
+export function buildOneMinuteBars(history: PriceSample[]): SpotBar[] {
+  if (!history || history.length === 0) return [];
+
+  const valid = history
+    .filter((s) => Number.isFinite(s.timestamp) && Number.isFinite(s.price))
+    .sort((a, b) => a.timestamp - b.timestamp);
+
+  if (valid.length === 0) return [];
+
+  const buckets = new Map<number, PriceSample[]>();
+  for (const sample of valid) {
+    const bucket = Math.floor(sample.timestamp / 60) * 60;
+    const existing = buckets.get(bucket);
+    if (existing) {
+      existing.push(sample);
+    } else {
+      buckets.set(bucket, [sample]);
+    }
+  }
+
+  const sortedBuckets = Array.from(buckets.keys()).sort((a, b) => a - b);
+  const bars: SpotBar[] = [];
+
+  for (const bucket of sortedBuckets) {
+    const samples = buckets.get(bucket)!;
+    const open = samples[0].price;
+    const close = samples[samples.length - 1].price;
+    let high = samples[0].price;
+    let low = samples[0].price;
+    for (const s of samples) {
+      if (s.price > high) high = s.price;
+      if (s.price < low) low = s.price;
+    }
+    bars.push({ timestamp: bucket, open, high, low, close });
+  }
+
+  return bars;
+}
+
+export function calculateTrueRange(bars: SpotBar[]): number[] {
+  if (!bars || bars.length === 0) return [];
+  const tr: number[] = [];
+  for (let i = 0; i < bars.length; i++) {
+    const current = bars[i];
+    if (i === 0) {
+      tr.push(current.high - current.low);
+    } else {
+      const prevClose = bars[i - 1].close;
+      const r1 = current.high - current.low;
+      const r2 = Math.abs(current.high - prevClose);
+      const r3 = Math.abs(current.low - prevClose);
+      tr.push(Math.max(r1, r2, r3));
+    }
+  }
+  return tr;
+}
+
+export function calculateATR14(bars: SpotBar[], period = PRICE_ACTION_CONFIG.ATR_PERIOD): number | null {
+  if (!bars || bars.length < period) return null;
+  const tr = calculateTrueRange(bars);
+  if (tr.length < period) return null;
+
+  const slice = tr.slice(tr.length - period);
+  const sum = slice.reduce((acc, val) => acc + val, 0);
+  const atr = sum / period;
+  return Number.isFinite(atr) && atr > 0 ? Number(atr.toFixed(2)) : null;
+}
+
+export function getVolatilityState(atr: number | null): VolatilityState {
+  if (atr === null || !Number.isFinite(atr) || atr <= 0) return "UNAVAILABLE";
+  if (atr < 7.0) return "LOW";
+  if (atr > 15.0) return "HIGH";
+  return "NORMAL";
+}
+
+export function calculateDynamicThresholds(atr: number | null): DynamicThresholds {
+  if (atr === null || !Number.isFinite(atr) || atr <= 0) {
+    return {
+      oneMin: PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE,
+      threeMin: PRICE_ACTION_CONFIG.THREE_MIN_MIN_MOVE,
+      fiveMin: PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE,
+      fifteenMin: PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE,
+    };
+  }
+
+  const clamp = (val: number, min: number, max: number) => Math.min(Math.max(val, min), max);
+
+  return {
+    oneMin: Number(clamp(atr * 0.4, 2.5, 10.0).toFixed(1)),
+    threeMin: Number(clamp(atr * 0.6, 4.0, 15.0).toFixed(1)),
+    fiveMin: Number(clamp(atr * 0.9, 6.0, 22.5).toFixed(1)),
+    fifteenMin: Number(clamp(atr * 1.8, 12.0, 45.0).toFixed(1)),
+  };
+}
 
 function referenceAtOrBefore(history: PriceSample[], timestamp: number): PriceSample | null {
   let selected: PriceSample | null = null;
@@ -166,12 +291,27 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
     fifteenMinChange: null,
     fifteenMinPercent: null,
     oneMinDirection: "NEUTRAL",
+    threeMinDirection: "NEUTRAL",
     fiveMinDirection: "NEUTRAL",
     fifteenMinDirection: "NEUTRAL",
     timeframeAlignment: "NEUTRAL",
     marketRegime: "WARMING_UP",
     rangeSize: null,
     cooldownRemainingSeconds: 0,
+    atr: null,
+    volatilityState: "UNAVAILABLE",
+    thresholds: calculateDynamicThresholds(null),
+    breakoutRetest: {
+      state: "NO_BREAKOUT",
+      direction: "NONE",
+      breakoutLevel: null,
+      retestLow: null,
+      retestHigh: null,
+      retestConfirmed: false,
+      resumptionConfirmed: false,
+      breakoutAgeSeconds: 0,
+      reason,
+    },
   });
 
   if (currentPrice === null || !Number.isFinite(currentPrice)) return empty("WAIT — NIFTY spot price is unavailable.");
@@ -183,6 +323,15 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   if (!latest) return empty("WAIT — Collecting NIFTY price history.");
 
   const timestamp = latest.timestamp;
+
+  // STEP 40: Deterministic 1-minute OHLC bar aggregation & ATR calculation.
+  // Completed bars exclude the forming minute to keep ATR baseline unpolluted.
+  const allBars = buildOneMinuteBars(validHistory);
+  const currentMinuteBucket = Math.floor(timestamp / 60) * 60;
+  const completedBars = allBars.filter((b) => b.timestamp < currentMinuteBucket);
+  const atr = calculateATR14(completedBars);
+  const volatilityState = getVolatilityState(atr);
+  const thresholds = calculateDynamicThresholds(atr);
 
   const oneMinute = referenceAtOrBefore(validHistory, timestamp - 60);
   const threeMinute = referenceAtOrBefore(validHistory, timestamp - 3 * 60);
@@ -203,24 +352,37 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   const rangeSize = recentHigh !== null && recentLow !== null ? recentHigh - recentLow : null;
 
   const oneMinDirection: PriceActionBias =
-    oneMinChange !== null && oneMinChange >= PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE
+    oneMinChange !== null && oneMinChange >= thresholds.oneMin
       ? "BULLISH"
-      : oneMinChange !== null && oneMinChange <= -PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE
+      : oneMinChange !== null && oneMinChange <= -thresholds.oneMin
+        ? "BEARISH"
+        : "NEUTRAL";
+
+  const threeMinDirection: PriceActionBias =
+    threeMinChange !== null && threeMinChange >= thresholds.threeMin
+      ? "BULLISH"
+      : threeMinChange !== null && threeMinChange <= -thresholds.threeMin
         ? "BEARISH"
         : "NEUTRAL";
 
   if (fiveMinChange === null || fifteenMinChange === null || rangeSize === null) {
     return {
       ...empty("WAIT — Building 5-minute and 15-minute price history."),
-      oneMinChange, fiveMinChange, oneMinPercent, fiveMinPercent, recentHigh, recentLow,
+      oneMinChange, threeMinChange, fiveMinChange, oneMinPercent, threeMinPercent, fiveMinPercent, recentHigh, recentLow,
       fifteenMinChange, fifteenMinPercent, rangeSize,
-      oneMinDirection,
+      oneMinDirection, threeMinDirection,
+      atr, volatilityState, thresholds,
     };
   }
 
-  const priorRange = highLow(rangeSamples.filter((sample) => sample.timestamp < timestamp));
-  const breakout = priorRange.high !== null && currentPrice >= priorRange.high + PRICE_ACTION_CONFIG.BREAKOUT_BUFFER;
-  const breakdown = priorRange.low !== null && currentPrice <= priorRange.low - PRICE_ACTION_CONFIG.BREAKDOWN_BUFFER;
+  const breakoutRetest = calculateBreakoutRetest({
+    history: validHistory,
+    currentPrice,
+    atr,
+  });
+
+  const breakout = breakoutRetest.direction === "BULLISH" && breakoutRetest.state !== "NO_BREAKOUT";
+  const breakdown = breakoutRetest.direction === "BEARISH" && breakoutRetest.state !== "NO_BREAKOUT";
   const efficiency = rangeSize === 0 ? 0 : Math.abs(fifteenMinChange) / rangeSize;
   const marketRegime: PriceActionMarketRegime =
     rangeSize < PRICE_ACTION_CONFIG.MIN_MEANINGFUL_RANGE ||
@@ -229,13 +391,13 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
       ? "SIDEWAYS" : "TRENDING";
 
   const fifteenMinDirection: PriceActionBias =
-    fifteenMinChange >= PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BULLISH" :
-      fifteenMinChange <= -PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE ? "BEARISH" : "NEUTRAL";
+    fifteenMinChange >= thresholds.fifteenMin ? "BULLISH" :
+      fifteenMinChange <= -thresholds.fifteenMin ? "BEARISH" : "NEUTRAL";
 
   // Extra buffer prevents a marginal 5M reversal from immediately switching direction.
   const fiveMinDirection: PriceActionBias =
-    fiveMinChange >= PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER ? "BULLISH" :
-      fiveMinChange <= -(PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER) ? "BEARISH" : "NEUTRAL";
+    fiveMinChange >= thresholds.fiveMin + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER ? "BULLISH" :
+      fiveMinChange <= -(thresholds.fiveMin + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER) ? "BEARISH" : "NEUTRAL";
 
   const timeframeAlignment = calculateTimeframeAlignment(fifteenMinDirection, fiveMinDirection, oneMinDirection);
 
@@ -257,12 +419,17 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
     fifteenMinChange,
     fifteenMinPercent,
     oneMinDirection,
+    threeMinDirection,
     fiveMinDirection,
     fifteenMinDirection,
     timeframeAlignment,
     marketRegime,
     rangeSize,
     cooldownRemainingSeconds,
+    atr,
+    volatilityState,
+    thresholds,
+    breakoutRetest,
   };
 
   if (marketRegime === "SIDEWAYS") {

@@ -1,4 +1,4 @@
-import type { OiRow, OiSignal } from "../types";
+import type { OiSignal } from "../types";
 
 export type AgreementDirection = "LONG" | "SHORT";
 
@@ -67,6 +67,23 @@ export interface SniperAgreementInput {
     | "NEUTRAL"
     | "UNKNOWN";
 
+  /**
+   * Optional 3M impulse direction / metric from the live stream.
+   */
+  impulse3m?:
+    | "BULLISH"
+    | "BEARISH"
+    | "NEUTRAL"
+    | "UNKNOWN"
+    | {
+        direction?: "BULLISH" | "BEARISH" | "NEUTRAL" | "UNKNOWN";
+        change?: number | null;
+        percent?: number | null;
+        strength?: string | null;
+        isReady?: boolean;
+      }
+    | null;
+
   oiSignal: OiSignal | null;
 
   /**
@@ -78,6 +95,13 @@ export interface SniperAgreementInput {
   oiPriceReason?: string;
 
   volumeRatio?: number | null;
+  rvolLevel?:
+    | "LOW"
+    | "NORMAL"
+    | "ELEVATED"
+    | "STRONG"
+    | "EXCEPTIONAL"
+    | null;
   volumeConfirmed?: boolean;
 
   atmVwapBias:
@@ -381,13 +405,115 @@ function buildLegs(
 
   /**
    * --------------------------------------------------------
-   * 5M MOMENTUM
+   * 5M MOMENTUM & 3M IMPULSE
    * --------------------------------------------------------
+   *
+   * Hierarchy: 15M (Context) > 5M (Structure) > 3M (Impulse).
+   * 3M impulse confirms momentum acceleration without overriding
+   * higher-timeframe context.
    */
-  const momentum = directionalStatus(
+  const momentum5m = directionalStatus(
     input.momentum5m,
     input.direction
   );
+
+  const impulse3mDir =
+    typeof input.impulse3m === "string"
+      ? input.impulse3m
+      : input.impulse3m?.direction ?? "UNKNOWN";
+
+  const impulse3mChange =
+    typeof input.impulse3m === "object" && input.impulse3m !== null
+      ? input.impulse3m.change ?? null
+      : null;
+
+  const impulse3mStrength =
+    typeof input.impulse3m === "object" && input.impulse3m !== null
+      ? input.impulse3m.strength ?? null
+      : null;
+
+  const impulse3m = directionalStatus(
+    impulse3mDir,
+    input.direction
+  );
+
+  let momentumStatus: LegStatus = "NOT_READY";
+  let momentumDirection: AgreementDirection | null = null;
+  let momentumPoints = 0;
+  let momentumReason = "5-minute momentum data is not ready.";
+
+  if (momentum5m.status === "PASS") {
+    // 5M momentum aligns with the proposed direction
+    if (impulse3m.status === "FAIL") {
+      // 3M counter-impulse opposes 5M momentum -> conflict blocks momentum confirmation
+      momentumStatus = "NEUTRAL";
+      momentumDirection = null;
+      momentumPoints = 0;
+      momentumReason = `5M momentum agrees, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`;
+    } else if (impulse3m.status === "PASS") {
+      // Both 5M momentum and 3M impulse agree -> strong aligned momentum
+      momentumStatus = "PASS";
+      momentumDirection = input.direction;
+      momentumPoints = 15;
+      momentumReason = `5M momentum and 3M impulse confirm ${input.direction}${
+        impulse3mChange !== null
+          ? ` (${impulse3mChange > 0 ? "+" : ""}${impulse3mChange.toFixed(1)} pts${impulse3mStrength ? `, ${impulse3mStrength}` : ""})`
+          : ""
+      }.`;
+    } else {
+      // 5M agrees, 3M is neutral/warming up
+      momentumStatus = "PASS";
+      momentumDirection = input.direction;
+      momentumPoints = 15;
+      momentumReason = "5-minute momentum agrees.";
+    }
+  } else if (momentum5m.status === "NEUTRAL") {
+    // 5M is neutral
+    if (impulse3m.status === "PASS" && structure.status !== "FAIL") {
+      // 3M early impulse active while 15M structure is not opposing
+      momentumStatus = "PASS";
+      momentumDirection = input.direction;
+      momentumPoints = 15;
+      momentumReason = `Early 3-minute impulse confirms ${input.direction}${
+        impulse3mChange !== null
+          ? ` (${impulse3mChange > 0 ? "+" : ""}${impulse3mChange.toFixed(1)} pts${impulse3mStrength ? `, ${impulse3mStrength}` : ""})`
+          : ""
+      }.`;
+    } else if (impulse3m.status === "PASS" && structure.status === "FAIL") {
+      momentumStatus = "NEUTRAL";
+      momentumDirection = null;
+      momentumPoints = 0;
+      momentumReason = "3-minute impulse cannot override opposing 15-minute context.";
+    } else if (impulse3m.status === "FAIL") {
+      momentumStatus = "FAIL";
+      momentumDirection = impulse3m.direction;
+      momentumPoints = 0;
+      momentumReason = "3-minute impulse opposes the proposed direction.";
+    } else {
+      momentumStatus = "NEUTRAL";
+      momentumDirection = null;
+      momentumPoints = 0;
+      momentumReason = "5-minute momentum and 3-minute impulse are neutral.";
+    }
+  } else if (momentum5m.status === "FAIL") {
+    momentumStatus = "FAIL";
+    momentumDirection = momentum5m.direction;
+    momentumPoints = 0;
+    momentumReason = "5-minute momentum opposes the proposed direction.";
+  } else {
+    // NOT_READY
+    if (impulse3m.status === "PASS" && structure.status !== "FAIL") {
+      momentumStatus = "PASS";
+      momentumDirection = input.direction;
+      momentumPoints = 15;
+      momentumReason = `Early 3-minute impulse confirms ${input.direction}.`;
+    } else {
+      momentumStatus = "NOT_READY";
+      momentumDirection = null;
+      momentumPoints = 0;
+      momentumReason = "5-minute momentum data is not ready.";
+    }
+  }
 
   /**
    * --------------------------------------------------------
@@ -421,30 +547,49 @@ function buildLegs(
 
   /**
    * --------------------------------------------------------
-   * VOLUME
+   * VOLUME / RELATIVE PARTICIPATION (RVOL)
    * --------------------------------------------------------
    */
   const volumeRatio =
     input.volumeRatio ?? null;
+  const rvolLevel =
+    input.rvolLevel ?? null;
 
-  const volumePass =
-    input.volumeConfirmed === true ||
-    (
-      volumeRatio !== null &&
+  let volumeStatus: LegStatus = "NOT_READY";
+  let volumePoints = 0;
+  let volumeReason = "Volume data is not ready.";
+
+  if (
+    volumeRatio !== null &&
+    Number.isFinite(volumeRatio)
+  ) {
+    if (
       volumeRatio >=
-        SNIPER_AGREEMENT_CONFIG.MIN_VOLUME_RATIO
-    );
-
-  const volumeReady =
-    input.volumeConfirmed !== undefined ||
-    volumeRatio !== null;
-
-  const volumeStatus: LegStatus =
-    !volumeReady
-      ? "NOT_READY"
-      : volumePass
-        ? "PASS"
-        : "NEUTRAL";
+      SNIPER_AGREEMENT_CONFIG.MIN_VOLUME_RATIO
+    ) {
+      volumeStatus = "PASS";
+      volumePoints = 10;
+      volumeReason = `Participation confirmed (${volumeRatio.toFixed(2)}x RVOL${
+        rvolLevel ? ` — ${rvolLevel}` : ""
+      }).`;
+    } else {
+      volumeStatus = "NEUTRAL";
+      volumePoints = 0;
+      volumeReason = `Relative volume is below normal (${volumeRatio.toFixed(2)}x RVOL — minimum ${SNIPER_AGREEMENT_CONFIG.MIN_VOLUME_RATIO}x required).`;
+    }
+  } else if (input.volumeConfirmed === true) {
+    volumeStatus = "PASS";
+    volumePoints = 10;
+    volumeReason = "Participation is confirmed.";
+  } else if (input.volumeConfirmed === false) {
+    volumeStatus = "NEUTRAL";
+    volumePoints = 0;
+    volumeReason = "Volume participation is insufficient.";
+  } else {
+    volumeStatus = "NOT_READY";
+    volumePoints = 0;
+    volumeReason = "Volume data is not ready.";
+  }
 
   /**
    * --------------------------------------------------------
@@ -578,16 +723,10 @@ function buildLegs(
       "MOMENTUM_5M",
       "5M Momentum",
       15,
-      momentum.status,
-      momentum.direction,
-      momentum.status === "PASS" ? 15 : 0,
-      momentum.status === "PASS"
-        ? "5-minute momentum agrees."
-        : momentum.status === "NEUTRAL"
-          ? "5-minute momentum is neutral."
-          : momentum.status === "NOT_READY"
-            ? "5-minute momentum data is not ready."
-            : "5-minute momentum opposes the proposed direction."
+      momentumStatus,
+      momentumDirection,
+      momentumPoints,
+      momentumReason
     ),
 
     /**
@@ -621,16 +760,8 @@ function buildLegs(
       volumeStatus === "PASS"
         ? input.direction
         : null,
-      volumeStatus === "PASS" ? 10 : 0,
-      volumeStatus === "PASS"
-        ? `Participation is confirmed${
-            volumeRatio !== null
-              ? ` (${volumeRatio.toFixed(2)}x recent average)`
-              : ""
-          }.`
-        : volumeStatus === "NOT_READY"
-          ? "Volume data is not ready."
-          : "Volume participation is not strong enough."
+      volumePoints,
+      volumeReason
     ),
 
     /**
@@ -954,94 +1085,8 @@ export function calculateSniperAgreement(
   };
 }
 
-/**
- * ==========================================================
- * ATM OI AGREEMENT HELPER
- * ==========================================================
- *
- * Deliberately does NOT invent a market-direction signal
- * from incomplete or neutral OI.
- *
- * Both ATM CE and ATM PE must independently support the
- * requested direction.
- */
-export function inferAtmOiAgreement(
-  rows: OiRow[],
-  atmStrike: number,
-  direction: AgreementDirection
-): {
-  confirmed: boolean;
-  signal: OiSignal | null;
-  reason: string;
-} {
-  const ce = rows.find(
-    (row) =>
-      row.strike === atmStrike &&
-      row.optionType === "CE"
-  );
-
-  const pe = rows.find(
-    (row) =>
-      row.strike === atmStrike &&
-      row.optionType === "PE"
-  );
-
-  /**
-   * Both ATM legs are required.
-   */
-  if (!ce || !pe) {
-    return {
-      confirmed: false,
-      signal: null,
-      reason:
-        "ATM CE/PE rows are not both available.",
-    };
-  }
-
-  const ceSignal = ce.oneMin.signal;
-  const peSignal = pe.oneMin.signal;
-
-  /**
-   * OI signals supporting LONG.
-   */
-  const longSignals: OiSignal[] = [
-    "LONG_BUILDUP",
-    "SHORT_COVERING",
-  ];
-
-  /**
-   * OI signals supporting SHORT.
-   */
-  const shortSignals: OiSignal[] = [
-    "SHORT_BUILDUP",
-    "LONG_UNWINDING",
-  ];
-
-  const wantedSignals =
-    direction === "LONG"
-      ? longSignals
-      : shortSignals;
-
-  /**
-   * Both CE and PE must support the direction.
-   *
-   * A neutral leg does NOT count.
-   */
-  const confirmed =
-    wantedSignals.includes(ceSignal) &&
-    wantedSignals.includes(peSignal);
-
-  return {
-    confirmed,
-
-    signal: confirmed
-      ? direction === "LONG"
-        ? "LONG_BUILDUP"
-        : "SHORT_BUILDUP"
-      : null,
-
-    reason: confirmed
-      ? `ATM CE/PE one-minute OI signals support ${direction}.`
-      : `ATM CE/PE one-minute OI signals do not jointly support ${direction}.`,
-  };
-}
+export {
+  inferAtmOiAgreement,
+  calculateAtmOiAgreement,
+  type AtmOiAgreementResult,
+} from "./oiMagnitudeEngine";

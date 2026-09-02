@@ -45,6 +45,23 @@ export interface SniperQualityInput {
     | "NEUTRAL"
     | "UNKNOWN";
 
+  /**
+   * Optional 3M impulse direction / metric from the live stream.
+   */
+  impulse3m?:
+    | "BULLISH"
+    | "BEARISH"
+    | "NEUTRAL"
+    | "UNKNOWN"
+    | {
+        direction?: "BULLISH" | "BEARISH" | "NEUTRAL" | "UNKNOWN";
+        change?: number | null;
+        percent?: number | null;
+        strength?: string | null;
+        isReady?: boolean;
+      }
+    | null;
+
   oiSignal: OiSignal | null;
 
   oiPriceConfirmed: boolean;
@@ -52,6 +69,14 @@ export interface SniperQualityInput {
   oiPriceReason?: string;
 
   volumeRatio?: number | null;
+
+  rvolLevel?:
+    | "LOW"
+    | "NORMAL"
+    | "ELEVATED"
+    | "STRONG"
+    | "EXCEPTIONAL"
+    | null;
 
   volumeConfirmed?: boolean;
 
@@ -182,9 +207,11 @@ export function calculateSniperQuality(
     marketRegime,
     structure15m,
     momentum5m,
+    impulse3m,
     oiSignal,
     oiPriceConfirmed,
     volumeRatio,
+    rvolLevel,
     volumeConfirmed,
     atmVwapBias,
     atmVwapConfirmed,
@@ -434,7 +461,7 @@ export function calculateSniperQuality(
 
   /*
    * ------------------------------------------------------------
-   * 5M MOMENTUM
+   * 5M MOMENTUM & 3M IMPULSE
    * ------------------------------------------------------------
    */
 
@@ -443,39 +470,106 @@ export function calculateSniperQuality(
     momentum5m as "BULLISH" | "BEARISH"
   );
 
+  const impulse3mDir =
+    typeof impulse3m === "string"
+      ? impulse3m
+      : impulse3m?.direction ?? "UNKNOWN";
+
+  const impulse3mMatches =
+    impulse3mDir !== "UNKNOWN" &&
+    impulse3mDir !== "NEUTRAL" &&
+    directionalBiasMatches(direction, impulse3mDir as "BULLISH" | "BEARISH");
+
+  const impulse3mOpposes =
+    impulse3mDir !== "UNKNOWN" &&
+    impulse3mDir !== "NEUTRAL" &&
+    !impulse3mMatches;
+
   if (
     momentum5m !== "UNKNOWN" &&
     momentum5m !== "NEUTRAL" &&
     momentumMatches
   ) {
-    factors.push(
-      makeFactor(
-        "MOMENTUM_5M",
-        "5M momentum",
-        10,
-        10,
-        "PASS",
-        `5M momentum supports ${direction}.`
-      )
-    );
+    if (impulse3mOpposes) {
+      factors.push(
+        makeFactor(
+          "MOMENTUM_5M",
+          "5M momentum & 3M impulse",
+          0,
+          10,
+          "NEUTRAL",
+          `5M momentum supports ${direction}, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`
+        )
+      );
+    } else {
+      factors.push(
+        makeFactor(
+          "MOMENTUM_5M",
+          "5M momentum & 3M impulse",
+          10,
+          10,
+          "PASS",
+          impulse3mMatches
+            ? `5M momentum and 3M impulse support ${direction}.`
+            : `5M momentum supports ${direction}.`
+        )
+      );
 
-    score += 10;
+      score += 10;
+    }
   } else if (momentum5m === "NEUTRAL") {
-    factors.push(
-      makeFactor(
-        "MOMENTUM_5M",
-        "5M momentum",
-        0,
-        10,
-        "NEUTRAL",
-        "5M momentum is neutral."
-      )
-    );
+    if (impulse3mMatches && structureMatches) {
+      factors.push(
+        makeFactor(
+          "MOMENTUM_5M",
+          "5M momentum & 3M impulse",
+          10,
+          10,
+          "PASS",
+          `Early 3M impulse supports ${direction}.`
+        )
+      );
+
+      score += 10;
+    } else if (impulse3mMatches && !structureMatches) {
+      factors.push(
+        makeFactor(
+          "MOMENTUM_5M",
+          "5M momentum & 3M impulse",
+          0,
+          10,
+          "NEUTRAL",
+          "3M impulse cannot override opposing 15M structure."
+        )
+      );
+    } else if (impulse3mOpposes) {
+      factors.push(
+        makeFactor(
+          "MOMENTUM_5M",
+          "5M momentum & 3M impulse",
+          0,
+          10,
+          "FAIL",
+          `3M impulse opposes ${direction}.`
+        )
+      );
+    } else {
+      factors.push(
+        makeFactor(
+          "MOMENTUM_5M",
+          "5M momentum & 3M impulse",
+          0,
+          10,
+          "NEUTRAL",
+          "5M momentum and 3M impulse are neutral."
+        )
+      );
+    }
   } else {
     factors.push(
       makeFactor(
         "MOMENTUM_5M",
-        "5M momentum",
+        "5M momentum & 3M impulse",
         0,
         10,
         "FAIL",
@@ -528,21 +622,23 @@ export function calculateSniperQuality(
    * ------------------------------------------------------------
    */
 
+  const volRatio = volumeRatio ?? null;
+
   const volumeIsGood =
-    volumeConfirmed === true ||
-    (typeof volumeRatio === "number" && volumeRatio >= 1.2);
+    (typeof volRatio === "number" && Number.isFinite(volRatio) && volRatio >= 1.05) ||
+    (volRatio === null && volumeConfirmed === true);
 
   if (volumeIsGood) {
     factors.push(
       makeFactor(
         "VOLUME",
-        "Volume",
+        "Volume / Participation",
         10,
         10,
         "PASS",
-        `Volume confirmation is present${
-          typeof volumeRatio === "number"
-            ? ` (${volumeRatio.toFixed(2)}x average)`
+        `Volume participation is confirmed${
+          typeof volRatio === "number"
+            ? ` (${volRatio.toFixed(2)}x average${rvolLevel ? ` — ${rvolLevel}` : ""})`
             : ""
         }.`
       )
@@ -553,11 +649,13 @@ export function calculateSniperQuality(
     factors.push(
       makeFactor(
         "VOLUME",
-        "Volume",
+        "Volume / Participation",
         0,
         10,
         "NEUTRAL",
-        "Volume confirmation is insufficient."
+        typeof volRatio === "number" && Number.isFinite(volRatio)
+          ? `Relative volume is below normal (${volRatio.toFixed(2)}x average).`
+          : "Volume participation is insufficient."
       )
     );
   }

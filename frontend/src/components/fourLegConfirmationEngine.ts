@@ -1,4 +1,5 @@
 import type { OiRow, OiSignal } from "../types";
+import { calculateFourLegPremiumDelta } from "./fourLegPremiumEngine";
 
 export type FourLegDirection =
   | "BULLISH"
@@ -36,55 +37,21 @@ export type FourLegConfirmationResult = {
 
   fiveMin: FourLegTimeframeResult;
 
+  netPremiumDelta: number;
+
+  pressureSymmetry: number;
+
+  directionalPressure: number;
+
+  fourLegStrength: number;
+
   reason: string;
 };
 
 /*
 ============================================================
 PAVAN AI — FOUR-LEG CORE CONFIRMATION
-STEP 34.6
-
-Purpose:
-
-Evaluate the four core NIFTY option contracts:
-
-    ATM-100 CE
-    ATM-100 PE
-    ATM CE
-    ATM PE
-
-This module is ANALYSIS ONLY.
-
-It does NOT:
-
-- modify Overall NIFTY Bias
-- modify TradeReadiness
-- modify Price Action
-- modify Sniper Decision
-- call broker APIs
-- place orders
-
-The existing CE/PE → NIFTY directional interpretation
-is intentionally preserved.
-============================================================
-*/
-
-
-/*
-============================================================
-SIGNAL → NIFTY DIRECTION
-
-CE:
-    LONG_BUILDUP     = BULLISH
-    SHORT_COVERING   = BULLISH
-    SHORT_BUILDUP    = BEARISH
-    LONG_UNWINDING   = BEARISH
-
-PE:
-    SHORT_BUILDUP    = BULLISH
-    LONG_UNWINDING   = BULLISH
-    LONG_BUILDUP     = BEARISH
-    SHORT_COVERING   = BEARISH
+STEP 34.6 & STEP 46
 ============================================================
 */
 
@@ -138,13 +105,6 @@ function signalDirection(
   return 0;
 }
 
-
-/*
-============================================================
-FIND CORE FOUR LEGS
-============================================================
-*/
-
 function getCoreRows(
   rows: OiRow[],
   atmStrike: number | null
@@ -170,13 +130,6 @@ function getCoreRows(
     )
   );
 }
-
-
-/*
-============================================================
-CLASSIFY ONE TIMEFRAME
-============================================================
-*/
 
 function classifyTimeframe(
   rows: OiRow[],
@@ -218,13 +171,6 @@ function classifyTimeframe(
     };
   }
 
-  /*
-   * Require all available core legs to point
-   * in the same NIFTY direction.
-   *
-   * Missing/neutral legs do not count as confirmation.
-   */
-
   if (
     bullish === totalLegs &&
     totalLegs === 4
@@ -247,51 +193,28 @@ function classifyTimeframe(
     };
   }
 
-  /*
- * ---------------------------------------------------------
- * PURE NEUTRAL STRUCTURE
- * ---------------------------------------------------------
- *
- * All four core legs are neutral.
- *
- * NEUTRAL is different from MIXED.
- *
- * NEUTRAL:
- *   No directional information.
- *
- * MIXED:
- *   Actual bullish/bearish information exists,
- *   but the legs disagree.
- */
+  if (
+    bullish === 0 &&
+    bearish === 0 &&
+    totalLegs === 4
+  ) {
+    return {
+      direction: "NEUTRAL",
+      confirmedLegs: 0,
+      totalLegs,
+    };
+  }
 
-if (
-  bullish === 0 &&
-  bearish === 0 &&
-  totalLegs === 4
-) {
   return {
-    direction: "NEUTRAL",
-    confirmedLegs: 0,
+    direction: "MIXED",
+    confirmedLegs:
+      Math.max(
+        bullish,
+        bearish
+      ),
     totalLegs,
   };
 }
-
-return {
-  direction: "MIXED",
-  confirmedLegs:
-    Math.max(
-      bullish,
-      bearish
-    ),
-  totalLegs,
-};
-}
-
-/*
-============================================================
-MAIN FOUR-LEG ENGINE
-============================================================
-*/
 
 export function calculateFourLegConfirmation(
   rows: OiRow[],
@@ -309,15 +232,12 @@ export function calculateFourLegConfirmation(
       ? atmStrike - 100
       : null;
 
-    let bullishLegs = 0;
-    let bearishLegs = 0;
-    let neutralLegs = 0;
-    let mixedLegs = 0;
+  const premiumMetrics = calculateFourLegPremiumDelta(rows, atmStrike);
 
-  /*
-   * Count current 5M directional structure
-   * for the four core contracts.
-   */
+  let bullishLegs = 0;
+  let bearishLegs = 0;
+  let neutralLegs = 0;
+  let mixedLegs = 0;
 
   for (const row of coreRows) {
 
@@ -328,11 +248,11 @@ export function calculateFourLegConfirmation(
       );
 
     if (direction > 0) {
-        bullishLegs++;
+      bullishLegs++;
     } else if (direction < 0) {
-        bearishLegs++;
+      bearishLegs++;
     } else {
-        neutralLegs++;
+      neutralLegs++;
     }
   }
 
@@ -348,171 +268,67 @@ export function calculateFourLegConfirmation(
       "fiveMin"
     );
 
-  /*
-   * ---------------------------------------------------------
-   * INSUFFICIENT DATA
-   * ---------------------------------------------------------
-   */
+  const baseResult = {
+    atmStrike,
+    lowerStrike,
+    requiredLegs: 4,
+    availableLegs: coreRows.length,
+    bullishLegs,
+    bearishLegs,
+    neutralLegs,
+    mixedLegs,
+    oneMin,
+    fiveMin,
+    netPremiumDelta: premiumMetrics.netPremiumDelta,
+    pressureSymmetry: premiumMetrics.pressureSymmetry,
+    directionalPressure: premiumMetrics.directionalPressure,
+    fourLegStrength: premiumMetrics.fourLegStrength,
+  };
 
-  if (
-    coreRows.length < 4
-  ) {
+  if (coreRows.length < 4) {
     return {
+      ...baseResult,
       direction: "INSUFFICIENT",
-
-      atmStrike,
-
-      lowerStrike,
-
-      requiredLegs: 4,
-
-      availableLegs:
-        coreRows.length,
-
-      bullishLegs,
-
-      bearishLegs,
-      neutralLegs,
-      mixedLegs,
-
-      oneMin,
-
-      fiveMin,
-
       reason:
         `INSUFFICIENT — ${coreRows.length}/4 core option legs available.`,
     };
   }
-
-    /*
-   * ---------------------------------------------------------
-   * PURE NEUTRAL FOUR-LEG STRUCTURE
-   * ---------------------------------------------------------
-   *
-   * Both 1M and 5M contain no directional information.
-   *
-   * NEUTRAL is different from MIXED.
-   *
-   * NEUTRAL:
-   *   No bullish or bearish directional confirmation.
-   *
-   * MIXED:
-   *   Directional information exists, but the
-   *   four-leg structure does not agree.
-   */
 
   if (
     oneMin.direction === "NEUTRAL" &&
     fiveMin.direction === "NEUTRAL"
   ) {
     return {
+      ...baseResult,
       direction: "NEUTRAL",
-
-      atmStrike,
-
-      lowerStrike,
-
-      requiredLegs: 4,
-
-      availableLegs: 4,
-
-      bullishLegs,
-
-      bearishLegs,
-
-      neutralLegs,
-
-      mixedLegs,
-
-      oneMin,
-
-      fiveMin,
-
       reason:
         "NEUTRAL — all four core legs provide no directional confirmation on both 1M and 5M.",
     };
   }
-
-  /*
-   * ---------------------------------------------------------
-   * STRONG BULLISH
-   * ---------------------------------------------------------
-   *
-   * Both 1M and 5M must confirm.
-   */
 
   if (
     oneMin.direction === "BULLISH" &&
     fiveMin.direction === "BULLISH"
   ) {
     return {
+      ...baseResult,
       direction: "BULLISH",
-
-      atmStrike,
-
-      lowerStrike,
-
-      requiredLegs: 4,
-
-      availableLegs: 4,
-
-      bullishLegs,
-
-      bearishLegs,
-
-      neutralLegs,
-
-      mixedLegs,
-
-      oneMin,
-
-      fiveMin,
-
       reason:
         "BULLISH — all four core legs confirm NIFTY upside on both 1M and 5M.",
     };
   }
-
-  /*
-   * ---------------------------------------------------------
-   * STRONG BEARISH
-   * ---------------------------------------------------------
-   */
 
   if (
     oneMin.direction === "BEARISH" &&
     fiveMin.direction === "BEARISH"
   ) {
     return {
+      ...baseResult,
       direction: "BEARISH",
-
-      atmStrike,
-
-      lowerStrike,
-
-      requiredLegs: 4,
-
-      availableLegs: 4,
-
-      bullishLegs,
-bearishLegs,
-neutralLegs,
-mixedLegs,
-
-      oneMin,
-
-      fiveMin,
-
       reason:
         "BEARISH — all four core legs confirm NIFTY downside on both 1M and 5M.",
     };
   }
-
-  /*
-   * ---------------------------------------------------------
-   * TIMEFRAME CONFLICT
-   * ---------------------------------------------------------
-   */
 
   if (
     (
@@ -525,107 +341,17 @@ mixedLegs,
     )
   ) {
     return {
+      ...baseResult,
       direction: "MIXED",
-
-      atmStrike,
-
-      lowerStrike,
-
-      requiredLegs: 4,
-
-      availableLegs: 4,
-
-      bullishLegs,
-
-      bearishLegs,
-
-      neutralLegs,
-
-      mixedLegs,
-
-      oneMin,
-
-      fiveMin,
-
       reason:
         "MIXED — 1M and 5M four-leg structures disagree.",
     };
   }
 
-/*
- * ---------------------------------------------------------
- * PURE NEUTRAL STRUCTURE
- * ---------------------------------------------------------
- *
- * Both 1M and 5M are completely neutral.
- *
- * This is NOT a conflict.
- * It simply means that the four-leg structure
- * currently provides no directional confirmation.
- */
-
-if (
-  oneMin.direction === "NEUTRAL" &&
-  fiveMin.direction === "NEUTRAL"
-) {
   return {
-    direction: "NEUTRAL",
-
-    atmStrike,
-
-    lowerStrike,
-
-    requiredLegs: 4,
-
-    availableLegs: 4,
-
-    bullishLegs,
-
-    bearishLegs,
-
-    neutralLegs,
-
-    mixedLegs,
-
-    oneMin,
-
-    fiveMin,
-
+    ...baseResult,
+    direction: "MIXED",
     reason:
-      "NEUTRAL — all four core legs are neutral on both 1M and 5M.",
+      "MIXED — four-leg structure is not fully aligned.",
   };
-}
-
-/*
- * ---------------------------------------------------------
- * NON-ALIGNED / MIXED STRUCTURE
- * ---------------------------------------------------------
- */
-
-return {
-  direction: "MIXED",
-
-  atmStrike,
-
-  lowerStrike,
-
-  requiredLegs: 4,
-
-  availableLegs: 4,
-
-  bullishLegs,
-
-  bearishLegs,
-
-  neutralLegs,
-
-  mixedLegs,
-
-  oneMin,
-
-  fiveMin,
-
-  reason:
-    "MIXED — four-leg structure is not fully aligned.",
-};
 }

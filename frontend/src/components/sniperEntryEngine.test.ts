@@ -74,6 +74,10 @@ function makeFourLeg(direction: "BULLISH" | "BEARISH" = "BULLISH"): FourLegConfi
     mixedLegs: 0,
     oneMin: { direction, confirmedLegs: 4, totalLegs: 4 },
     fiveMin: { direction, confirmedLegs: 4, totalLegs: 4 },
+    netPremiumDelta: direction === "BULLISH" ? 10 : -10,
+    pressureSymmetry: 0.95,
+    directionalPressure: direction === "BULLISH" ? 0.95 : -0.95,
+    fourLegStrength: 0.95,
     reason: `${direction} — four legs confirmed.`,
   };
 }
