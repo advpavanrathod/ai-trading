@@ -428,6 +428,24 @@ export function SniperDecisionPanel({
           />
 
           <Metric
+            label="5M STRUCTURE"
+            value={
+              executionPlan?.structureValidity === "VALID"
+                ? "VALID"
+                : executionPlan?.structureStatus === "INSUFFICIENT_HISTORY"
+                  ? "INSUFFICIENT_HISTORY"
+                  : (executionPlan?.structureValidity ?? "WAITING FOR 5M STRUCTURE")
+            }
+            valueColor={
+              executionPlan?.structureValidity === "VALID"
+                ? "#20c997"
+                : executionPlan?.structureValidity === "INVALIDATED"
+                  ? "#ff8787"
+                  : "#adb5bd"
+            }
+          />
+
+          <Metric
             label="SPOT ENTRY"
             value={formatNumber(decision.entryPrice)}
           />
@@ -443,14 +461,28 @@ export function SniperDecisionPanel({
           />
 
           <Metric
+            label="SL REFERENCE"
+            value={
+              executionPlan?.stopReferencePrice !== null && executionPlan?.stopReferencePrice !== undefined
+                ? `${formatNumber(executionPlan.stopReferencePrice)} (${decision.direction === "LONG" ? "5M Swing Low" : "5M Swing High"})`
+                : "—"
+            }
+            valueColor="#74c0fc"
+          />
+
+          <Metric
             label="SPOT INVALIDATION (SL)"
             value={formatNumber(decision.stopLoss)}
             valueColor="#ff8787"
           />
 
           <Metric
-            label="SPOT TARGET 1 (1.5R)"
-            value={formatNumber(decision.target1)}
+            label="STRUCTURAL TARGET"
+            value={
+              executionPlan?.structuralTarget !== null && executionPlan?.structuralTarget !== undefined
+                ? `${formatNumber(executionPlan.structuralTarget)} (${decision.direction === "LONG" ? "5M Swing High" : "5M Swing Low"})`
+                : (decision.target1 !== null ? formatNumber(decision.target1) : "—")
+            }
             valueColor="#69db7c"
           />
 
@@ -462,18 +494,18 @@ export function SniperDecisionPanel({
 
           <Metric
             label="SPOT RISK"
-            value={formatNumber(decision.risk)}
+            value={decision.risk ? `${formatNumber(decision.risk)} pts` : "—"}
           />
 
           <Metric
-            label="SPOT R:R 1 (1.5R)"
-            value={formatNumber(decision.riskReward1)}
+            label="SPOT R:R 1"
+            value={decision.riskReward1 ? `${formatNumber(decision.riskReward1)}R` : "1.5R"}
             valueColor="#74c0fc"
           />
 
           <Metric
             label="SPOT R:R 2 (2.5R)"
-            value={formatNumber(decision.riskReward2)}
+            value={decision.riskReward2 ? `${formatNumber(decision.riskReward2)}R` : "2.5R"}
             valueColor="#74c0fc"
           />
         </div>

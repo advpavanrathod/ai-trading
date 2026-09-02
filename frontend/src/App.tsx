@@ -110,6 +110,10 @@ import {
   calculateOptionExecutionPlan,
 } from "./components/optionExecutionEngine";
 
+import {
+  calculateSwingStructure,
+} from "./components/swingStructureEngine";
+
 // ============================================================
 // MARKET SESSION TYPE
 // ============================================================
@@ -1750,7 +1754,26 @@ export default function App() {
   console.log("==============================================");
 
   // ==========================================================
-  // STEP 44 — SNIPER EXECUTION & STRUCTURAL INVALIDATION PLAN
+  // STEP 47D — 5M SWING STRUCTURE ENGINE
+  // ==========================================================
+
+  const sniperSwingStructure =
+    sniperDirection !== null
+      ? calculateSwingStructure({
+          history: priceHistory,
+          currentPrice: spotPrice,
+          direction: sniperDirection,
+          entryPrice: sniperTrigger?.entryPrice ?? spotPrice,
+          atr: priceAction.atr ?? null,
+          marketRegime: priceAction.marketRegime,
+          breakoutRetest: priceAction.breakoutRetest,
+          evaluationTime: latestSpotSample?.timestamp ?? lastUpdate,
+          timeframeAlignment: priceAction.timeframeAlignment,
+        })
+      : null;
+
+  // ==========================================================
+  // STEP 44 & 47D-B — SNIPER EXECUTION & STRUCTURAL PLAN
   // ==========================================================
 
   const sniperExecutionPlan =
@@ -1763,6 +1786,7 @@ export default function App() {
           trigger: sniperTrigger,
           freshness: dataFreshness,
           hasHardInvalidation,
+          swingStructure: sniperSwingStructure,
         })
       : null;
 

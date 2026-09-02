@@ -1,17 +1,19 @@
-// PAVAN AI — SNIPER EXECUTION & STRUCTURAL INVALIDATION ENGINE (STEP 44)
-// Pure execution planner: derives structural entry zones, dynamic volatility-aware
-// invalidation (stop loss), R-multiple targets (1.5R & 2.5R), and execution state
-// from a single deterministic input snapshot.
+// PAVAN AI — SNIPER EXECUTION & STRUCTURAL INVALIDATION ENGINE (STEP 44 & 47D-B)
+// Pure execution planner: integrates 5M Swing Structure Engine with retest triggers,
+// dynamic volatility-aware invalidation, and structural target references.
+// NO-FALLBACK RULE: Valid 5M Swing Structure is mandatory for trade execution.
 
 import type { AgreementDirection } from "./sniperAgreementEngine";
 import type { BreakoutRetestResult } from "./breakoutRetestEngine";
 import type { SniperTriggerResult } from "./sniperTriggerEngine";
 import type { FreshnessEvaluation } from "./signalPersistenceEngine";
+import type { SwingStructureResult } from "./swingStructureEngine";
 
 export type ExecutionState =
   | "WAITING_FOR_RETEST"
   | "RETEST_CONFIRMED"
   | "READY_FOR_RESUMPTION"
+  | "WAITING_FOR_STRUCTURE"
   | "EXECUTION_READY"
   | "INVALIDATED"
   | "WAIT";
@@ -25,6 +27,7 @@ export interface SniperExecutionInput {
   freshness?: FreshnessEvaluation | null;
   explicitInvalidation?: number | null;
   hasHardInvalidation?: boolean;
+  swingStructure?: SwingStructureResult | null;
 }
 
 export interface SniperExecutionResult {
@@ -32,18 +35,22 @@ export interface SniperExecutionResult {
   isExecutable: boolean;
   direction: AgreementDirection;
   structuralLevel: number | null;
+  stopReferencePrice?: number | null;
+  invalidationPrice: number | null;
   entryPrice: number | null;
   entryLow: number | null;
   entryHigh: number | null;
-  invalidationPrice: number | null;
   stopLoss: number | null;
   risk: number;
-  target1: number | null; // 1.5R
-  target2: number | null; // 2.5R
+  target1: number | null;
+  target2: number | null;
+  structuralTarget?: number | null;
   reward1: number;
   reward2: number;
   riskReward1: number;
   riskReward2: number;
+  structureStatus?: string;
+  structureValidity?: string;
   reason: string;
 }
 
@@ -70,18 +77,22 @@ export function calculateExecutionPlan(
     isExecutable: false,
     direction: input.direction,
     structuralLevel: null,
+    stopReferencePrice: null,
+    invalidationPrice: null,
     entryPrice: null,
     entryLow: null,
     entryHigh: null,
-    invalidationPrice: null,
     stopLoss: null,
     risk: 0,
     target1: null,
     target2: null,
+    structuralTarget: null,
     reward1: 0,
     reward2: 0,
     riskReward1: 0,
     riskReward2: 0,
+    structureStatus: "NONE",
+    structureValidity: "NONE",
     reason: "Awaiting valid execution setup.",
   };
 
@@ -106,7 +117,7 @@ export function calculateExecutionPlan(
   }
 
   const currentPrice = input.currentPrice;
-  const atr = isFinitePositive(input.atr) ? input.atr : 10.0; // conservative default if missing
+  const atr = isFinitePositive(input.atr) ? input.atr : 10.0;
 
   // 3. Structural Level & Zone Derivation
   const br = input.breakoutRetest;
@@ -124,82 +135,76 @@ export function calculateExecutionPlan(
   // Ideal Entry: current price bounded to the retest entry zone
   const entryPrice = roundPrice(clamp(currentPrice, entryLow, entryHigh));
 
-  // 4. Volatility-Aware Invalidation Formulation
-  // Invalidation buffer: clamp(0.60 * ATR, 4.0, 15.0)
-  const invBuffer = clamp(atr * 0.60, 4.0, 15.0);
+  // 4. 5M Swing Structure Evaluation & Validation
+  const ss = input.swingStructure;
+  const structureStatus = ss?.status ?? "NONE";
+  const structureValidity = ss?.stopValidity ?? "NONE";
 
-  let invalidationPrice: number;
-  if (isFinitePositive(input.explicitInvalidation)) {
-    invalidationPrice = input.explicitInvalidation;
-  } else if (input.direction === "LONG") {
-    invalidationPrice = roundPrice(structuralLevel - invBuffer);
-  } else {
-    invalidationPrice = roundPrice(structuralLevel + invBuffer);
-  }
+  const hasValidStructure =
+    Boolean(ss) &&
+    ss!.direction === input.direction &&
+    ss!.stopValidity === "VALID" &&
+    (ss!.targetValidity === "VALID" || ss!.targetValidity === "NONE") &&
+    ss!.isStructurallyExecutable === true &&
+    isFinitePositive(ss!.invalidationLevel) &&
+    isFinitePositive(ss!.structuralRisk);
 
-  // 5. Direction-Specific Invalidation Placement & Risk Verification
+  let stopReferencePrice: number | null = ss?.stopReferencePrice ?? null;
+  let invalidationPrice: number | null = null;
+  let structuralTarget: number | null = ss?.targetReferencePrice ?? null;
   let risk = 0;
-  if (input.direction === "LONG") {
-    if (invalidationPrice >= entryPrice) {
-      return {
-        ...baseResult,
-        structuralLevel,
-        entryPrice,
-        entryLow,
-        entryHigh,
-        invalidationPrice,
-        stopLoss: invalidationPrice,
-        state: "WAIT",
-        reason: "Invalidation price must remain strictly below LONG entry.",
-      };
-    }
-    risk = roundPrice(entryPrice - invalidationPrice);
+  let target1: number | null = null;
+  let target2: number | null = null;
+  let reward1 = 0;
+  let reward2 = 0;
+  let riskReward1 = 0;
+  let riskReward2 = 0;
+
+  if (hasValidStructure) {
+    // Exact structural values from Swing Structure Engine (NEVER CLAMPED)
+    stopReferencePrice = ss!.stopReferencePrice;
+    invalidationPrice = ss!.invalidationLevel;
+    structuralTarget = ss!.targetReferencePrice;
+    risk = ss!.structuralRisk!;
+
+    target1 = structuralTarget; // Primary structural target
+    target2 = roundPrice(
+      input.direction === "LONG" ? entryPrice + risk * 2.5 : entryPrice - risk * 2.5
+    );
+
+    reward1 = roundPrice(Math.abs(target1! - entryPrice));
+    reward2 = roundPrice(Math.abs(target2! - entryPrice));
+
+    riskReward1 = Number((reward1 / risk).toFixed(2));
+    riskReward2 = Number((reward2 / risk).toFixed(2));
   } else {
-    if (invalidationPrice <= entryPrice) {
-      return {
-        ...baseResult,
-        structuralLevel,
-        entryPrice,
-        entryLow,
-        entryHigh,
-        invalidationPrice,
-        stopLoss: invalidationPrice,
-        state: "WAIT",
-        reason: "Invalidation price must remain strictly above SHORT entry.",
-      };
+    // Diagnostic-only fallback levels (NEVER used to create executable trade without valid structure)
+    const invBuffer = clamp(atr * 0.60, 4.0, 15.0);
+    if (isFinitePositive(input.explicitInvalidation)) {
+      invalidationPrice = input.explicitInvalidation;
+    } else if (input.direction === "LONG") {
+      invalidationPrice = roundPrice(structuralLevel - invBuffer);
+    } else {
+      invalidationPrice = roundPrice(structuralLevel + invBuffer);
     }
-    risk = roundPrice(invalidationPrice - entryPrice);
+
+    if (input.direction === "LONG" && invalidationPrice < entryPrice) {
+      risk = roundPrice(entryPrice - invalidationPrice);
+    } else if (input.direction === "SHORT" && invalidationPrice > entryPrice) {
+      risk = roundPrice(invalidationPrice - entryPrice);
+    }
+
+    if (risk > 0) {
+      target1 = roundPrice(input.direction === "LONG" ? entryPrice + risk * 1.5 : entryPrice - risk * 1.5);
+      target2 = roundPrice(input.direction === "LONG" ? entryPrice + risk * 2.5 : entryPrice - risk * 2.5);
+      reward1 = roundPrice(Math.abs(target1 - entryPrice));
+      reward2 = roundPrice(Math.abs(target2 - entryPrice));
+      riskReward1 = 1.5;
+      riskReward2 = 2.5;
+    }
   }
 
-  if (risk <= 0) {
-    return {
-      ...baseResult,
-      structuralLevel,
-      entryPrice,
-      entryLow,
-      entryHigh,
-      invalidationPrice,
-      stopLoss: invalidationPrice,
-      state: "WAIT",
-      reason: "Calculated execution risk is non-positive.",
-    };
-  }
-
-  // 6. R-Multiple Target Derivation (1.5R and 2.5R)
-  const target1 = roundPrice(
-    input.direction === "LONG" ? entryPrice + risk * 1.5 : entryPrice - risk * 1.5
-  );
-  const target2 = roundPrice(
-    input.direction === "LONG" ? entryPrice + risk * 2.5 : entryPrice - risk * 2.5
-  );
-
-  const reward1 = roundPrice(Math.abs(target1 - entryPrice));
-  const reward2 = roundPrice(Math.abs(target2 - entryPrice));
-
-  const riskReward1 = Number((reward1 / risk).toFixed(2));
-  const riskReward2 = Number((reward2 / risk).toFixed(2));
-
-  // 7. Execution State Mapping
+  // 5. Execution State Mapping & Strict No-Fallback Rule
   let state: ExecutionState = "WAIT";
   let reason = "";
 
@@ -215,34 +220,46 @@ export function calculateExecutionPlan(
   } else if (brState === "RESUMPTION_CONFIRMED" && !triggerReady) {
     state = "READY_FOR_RESUMPTION";
     reason = "Resumption underway: awaiting final trigger readiness.";
-  } else if (triggerReady && (brState === "RETEST_CONFIRMED" || brState === "RESUMPTION_CONFIRMED" || input.trigger?.triggerType === "BREAKOUT_RETEST")) {
-    state = "EXECUTION_READY";
-    reason = `Execution ready: confirmed ${input.direction} setup with ${riskReward1} R:R (1.5R target).`;
   } else if (triggerReady) {
-    state = "EXECUTION_READY";
-    reason = `Execution ready: confirmed ${input.direction} trigger with ${riskReward1} R:R.`;
+    // Trigger is READY: Validate 5M structural requirement
+    if (hasValidStructure) {
+      state = "EXECUTION_READY";
+      reason = `Execution ready: confirmed ${input.direction} setup with structural SL at ${stopReferencePrice?.toFixed(2)} (Inval: ${invalidationPrice?.toFixed(2)}) and Target at ${target1?.toFixed(2)}.`;
+    } else {
+      // NON-NEGOTIABLE NO-FALLBACK RULE: Must remain WAITING_FOR_STRUCTURE / WAIT
+      state = "WAITING_FOR_STRUCTURE";
+      reason = ss
+        ? `WAITING FOR 5M STRUCTURE — ${ss.reason}`
+        : "WAITING FOR 5M STRUCTURE — No valid 5M swing structure available.";
+    }
   } else {
     state = "WAIT";
     reason = "Awaiting structural breakout/retest confirmation.";
   }
 
+  const isExecutable = state === "EXECUTION_READY" && hasValidStructure;
+
   return {
     state,
-    isExecutable: state === "EXECUTION_READY",
+    isExecutable,
     direction: input.direction,
     structuralLevel,
+    stopReferencePrice,
+    invalidationPrice,
     entryPrice,
     entryLow,
     entryHigh,
-    invalidationPrice,
     stopLoss: invalidationPrice,
     risk,
     target1,
     target2,
+    structuralTarget,
     reward1,
     reward2,
     riskReward1,
     riskReward2,
+    structureStatus,
+    structureValidity,
     reason,
   };
 }
