@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import json
 import logging
+import math
+import os
+import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
+from datetime import datetime, time as dt_time, timedelta
+from pathlib import Path
 from typing import Any
 
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
 from .auth import login
 from .config import settings
+from .market_session import IST, LIVE_START, is_market_closed
 from .oi_event_engine import detect_oi_event
 from .instruments import (
     get_atm_strike,
@@ -27,10 +36,91 @@ from .signal_engine import (
     SignalEngineConfig,
     calculate_contract_oi_metrics,
     calculate_relative_volume,
+    compute_strike_key_takeaway,
     evaluate_market_signal,
 )
 
 logger = logging.getLogger("oi_app.feed")
+
+SESSION_CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "oi_session_cache.json"
+TRADE_JOURNAL_PATH = Path(__file__).resolve().parent.parent / "data" / "trade_journal.csv"
+TRADE_JOURNAL_COLUMNS = [
+    "timestamp_ist",
+    "date_ist",
+    "spot_price",
+    "direction",
+    "symbol",
+    "moneyness",
+    "entry_price",
+    "stop_loss",
+    "target_1",
+    "target_2",
+    "adx",
+    "rvol",
+    "straddle_state",
+    "key_takeaway",
+]
+CACHE_SAVE_INTERVAL_SECONDS = 30.0
+TRADE_JOURNAL_DEDUP_SECONDS = 300.0
+CONTRACT_CACHE_WINDOW_SECONDS = 1500.0  # 25 minutes
+BACKFILL_CALL_TIMEOUT_SECONDS = 2.5
+BACKFILL_MAX_WORKERS = 4
+BACKFILL_MAX_CONSECUTIVE_TIMEOUTS = 2
+
+
+def _parse_optional_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def read_today_trade_journal(
+    journal_path: Path | str = TRADE_JOURNAL_PATH,
+    target_date: str | None = None,
+) -> dict[str, Any]:
+    """
+    Read today's (IST) logged SNIPER READY signals from trade_journal.csv.
+    """
+    today_ist = target_date or datetime.now(tz=IST).date().isoformat()
+    target = Path(journal_path)
+    if not target.exists():
+        return {"date": today_ist, "count": 0, "entries": []}
+
+    entries: list[dict[str, Any]] = []
+    try:
+        with target.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                row_date = (row.get("date_ist") or "").strip()
+                ts_ist = (row.get("timestamp_ist") or "").strip()
+                if row_date != today_ist and not ts_ist.startswith(today_ist):
+                    continue
+                entries.append(
+                    {
+                        "timestamp_ist": ts_ist,
+                        "date_ist": row_date or today_ist,
+                        "spot_price": _parse_optional_float(row.get("spot_price")),
+                        "direction": (row.get("direction") or "").strip(),
+                        "symbol": (row.get("symbol") or "").strip(),
+                        "moneyness": (row.get("moneyness") or "").strip(),
+                        "entry_price": _parse_optional_float(row.get("entry_price")),
+                        "stop_loss": _parse_optional_float(row.get("stop_loss")),
+                        "target_1": _parse_optional_float(row.get("target_1")),
+                        "target_2": _parse_optional_float(row.get("target_2")),
+                        "adx": _parse_optional_float(row.get("adx")),
+                        "rvol": _parse_optional_float(row.get("rvol")),
+                        "straddle_state": (row.get("straddle_state") or "").strip(),
+                        "key_takeaway": (row.get("key_takeaway") or "").strip(),
+                    }
+                )
+    except Exception as exc:
+        logger.warning("Failed to read trade journal CSV: %s", exc)
+
+    return {"date": today_ist, "count": len(entries), "entries": entries}
 
 
 # ============================================================
@@ -108,6 +198,19 @@ class SpotSnapshot:
 
 
 # ============================================================
+# ATM STRADDLE SNAPSHOT
+# ============================================================
+
+@dataclass
+class StraddleSnapshot:
+    ts: float
+    atm_strike: float
+    combined_premium: float
+    ce_ltp: float
+    pe_ltp: float
+
+
+# ============================================================
 # TOKEN STATE
 # ============================================================
 
@@ -121,12 +224,46 @@ class TokenState:
         default_factory=deque
     )
 
+    day_open_oi: float | None = None
+    day_open_date: str | None = None
+    peak_day_oi: float | None = None
+    last_ws_tick_ts: float = 0.0
+
+    def record_day_open_oi(
+        self,
+        snap: Snapshot,
+        contract_history_map: dict[tuple[float, str], deque] | None = None,
+    ) -> None:
+        if snap.oi is None or snap.oi < 0:
+            return
+        ist_dt = datetime.fromtimestamp(snap.ts, tz=IST)
+        ist_date = ist_dt.date().isoformat()
+        if ist_dt.time() < LIVE_START:
+            return
+        locked_open = False
+        if self.day_open_date != ist_date:
+            self.day_open_date = ist_date
+            self.day_open_oi = snap.oi
+            self.peak_day_oi = snap.oi
+            locked_open = True
+        else:
+            if self.day_open_oi is None:
+                self.day_open_oi = snap.oi
+                locked_open = True
+            if self.peak_day_oi is None or snap.oi > self.peak_day_oi:
+                self.peak_day_oi = snap.oi
+        if locked_open and contract_history_map is not None:
+            key = (self.strike, self.option_type)
+            if not contract_history_map.get(key):
+                contract_history_map[key] = deque([snap])
+
     def add(
         self,
         snap: Snapshot,
         retention_seconds: int,
     ):
         self.history.append(snap)
+        self.record_day_open_oi(snap)
 
         cutoff = (
             snap.ts
@@ -138,6 +275,26 @@ class TokenState:
             and self.history[0].ts < cutoff
         ):
             self.history.popleft()
+
+    def get_day_delta_oi(self) -> float | None:
+        if not self.history or self.day_open_oi is None:
+            return None
+        return round(self.history[-1].oi - self.day_open_oi, 2)
+
+    def get_delta_oi_15m(self, window_seconds: float = 900.0) -> float | None:
+        if len(self.history) < 2:
+            return None
+        latest = self.history[-1]
+        effective_window = max(60.0, window_seconds - 60.0)
+        prior = self.snapshot_before(effective_window)
+        if prior is None or prior is latest:
+            return None
+        latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
+        if latest_dt.time() >= LIVE_START:
+            prior_dt = datetime.fromtimestamp(prior.ts, tz=IST)
+            if prior_dt.date() != latest_dt.date() or prior_dt.time() < LIVE_START:
+                return None
+        return round(latest.oi - prior.oi, 2)
 
     def snapshot_before(
         self,
@@ -294,6 +451,31 @@ def _window_signal(
         - prior.oi
     )
 
+    # Avoid false 5M ΔOI = 0 between exchange OI broadcast intervals:
+    # keep price_change strictly anchored to the 300s snapshot, and if oi_change == 0
+    # scan backward up to 480s (8 minutes) for the most recent snapshot with oi != latest.oi.
+    if (
+        seconds_ago >= 300.0
+        and oi_change == 0.0
+        and len(state.history) >= 2
+    ):
+        latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
+        fallback_cutoff = latest.ts - 480.0
+        for candidate in reversed(state.history):
+            if candidate is latest:
+                continue
+            if candidate.ts < fallback_cutoff:
+                break
+            if candidate.ts > prior.ts:
+                continue
+            if latest_dt.time() >= LIVE_START:
+                cand_dt = datetime.fromtimestamp(candidate.ts, tz=IST)
+                if cand_dt.date() != latest_dt.date() or cand_dt.time() < LIVE_START:
+                    break
+            if candidate.oi != latest.oi:
+                oi_change = latest.oi - candidate.oi
+                break
+
     return {
         "oiChange": oi_change,
         "priceChange": price_change,
@@ -332,8 +514,31 @@ class OiFeedEngine:
         # ----------------------------------------------------
 
         self.current_spot = None
+        self.last_spot_tick_ts = 0.0
 
         self.spot_history: deque = deque()
+
+        # ----------------------------------------------------
+        # INTRADAY OI & STRADDLE CACHES
+        # ----------------------------------------------------
+
+        self.day_open_oi_map: dict[tuple[float, str], tuple[str, float]] = {}
+
+        self.peak_day_oi_map: dict[tuple[float, str], tuple[str, float]] = {}
+
+        self.contract_history_map: dict[tuple[float, str], deque] = {}
+
+        self.straddle_history: deque = deque()
+
+        self.orb_date: str | None = None
+        self.orb_high: float | None = None
+        self.orb_low: float | None = None
+
+        self.last_cache_save_ts = 0.0
+
+        self._prev_sniper_ready: bool = False
+        self._last_logged_signal_key: tuple[str, str] | None = None
+        self._last_logged_signal_ts: float = 0.0
 
         # ----------------------------------------------------
         # LOGIN
@@ -353,6 +558,8 @@ class OiFeedEngine:
 
         self._stop = asyncio.Event()
 
+        self._state_lock = threading.RLock()
+
         # ----------------------------------------------------
         # SMART WEBSOCKET
         # ----------------------------------------------------
@@ -364,6 +571,8 @@ class OiFeedEngine:
         self.websocket_subscribed_tokens = set()
 
         self.websocket_loop = None
+        self._ws_reconnect_backoff = 2.0
+        self._next_ws_reconnect_ts = 0.0
 
         # ----------------------------------------------------
         # DIAGNOSTICS
@@ -374,6 +583,24 @@ class OiFeedEngine:
         self.nifty_tick_count = 0
 
         self.option_tick_count = 0
+        self.last_ws_option_tick_ts = 0.0
+        self._last_stale_token_warn_ts: dict[str, float] = {}
+
+        # ----------------------------------------------------
+        # BROADCAST COALESCING
+        # - Full snapshot: 1.0s minimum interval (slim spotHistory)
+        # - Fast tick delta: 40ms minimum interval (instant on Spot change)
+        # ----------------------------------------------------
+
+        self._BROADCAST_MIN_INTERVAL_SECONDS = 1.0
+        self._last_broadcast_ts = 0.0
+        self._broadcast_timer: threading.Timer | None = None
+        self._broadcast_lock = threading.Lock()
+
+        self._FAST_TICK_INTERVAL_SECONDS = 0.04
+        self._last_fast_tick_ts = 0.0
+        self._fast_tick_timer: threading.Timer | None = None
+        self._fast_tick_lock = threading.Lock()
 
 
     # ========================================================
@@ -392,22 +619,49 @@ class OiFeedEngine:
 
 
     # ========================================================
-    # NIFTY SPOT HISTORY
+    # NIFTY SPOT HISTORY & ORB (09:15-09:30 IST)
     # ========================================================
+
+    def _record_orb_spot(
+        self,
+        timestamp: float,
+        price: float,
+    ) -> None:
+        if not math.isfinite(timestamp) or not math.isfinite(price) or price <= 0.0:
+            return
+        ist_dt = datetime.fromtimestamp(timestamp, tz=IST)
+        ist_time = ist_dt.time()
+        orb_end = LIVE_START.replace(minute=30)
+        if not (LIVE_START <= ist_time <= orb_end):
+            return
+        today_str = ist_dt.date().isoformat()
+        if self.orb_date != today_str:
+            self.orb_date = today_str
+            self.orb_high = round(float(price), 2)
+            self.orb_low = round(float(price), 2)
+        else:
+            p = round(float(price), 2)
+            self.orb_high = p if self.orb_high is None else round(max(self.orb_high, p), 2)
+            self.orb_low = p if self.orb_low is None else round(min(self.orb_low, p), 2)
 
     def _add_spot_history(
         self,
         timestamp: float,
         price: float,
     ):
+        if not math.isfinite(timestamp) or not math.isfinite(price) or price <= 0.0:
+            return
 
-        print(
-            "[OI WS] SPOT HISTORY APPEND:",
-            {
-                "timestamp": timestamp,
-                "price": price,
-                "history_before": len(self.spot_history),
-            }
+        if self.spot_history and timestamp < self.spot_history[-1].ts:
+            timestamp = self.spot_history[-1].ts
+
+        self._record_orb_spot(timestamp, price)
+
+        logger.debug(
+            "SPOT HISTORY APPEND | timestamp=%s | price=%s | history_before=%d",
+            timestamp,
+            price,
+            len(self.spot_history),
         )
 
         self.spot_history.append(
@@ -429,13 +683,923 @@ class OiFeedEngine:
             self.spot_history.popleft()
 
 
+    def _record_option_snapshot(
+        self,
+        state: TokenState,
+        snap: Snapshot,
+    ) -> bool:
+        if state.history:
+            latest = state.history[-1]
+            if snap.ts < latest.ts:
+                logger.debug(
+                    "Dropping out-of-order snapshot for %s %s: ts=%.2f < latest_ts=%.2f",
+                    state.strike,
+                    state.option_type,
+                    snap.ts,
+                    latest.ts,
+                )
+                return False
+            snap_dt = datetime.fromtimestamp(snap.ts, tz=IST)
+            latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
+            if (
+                latest_dt.date() == snap_dt.date()
+                and latest_dt.time() < LIVE_START
+                and snap_dt.time() >= LIVE_START
+            ):
+                logger.info(
+                    "Resetting pre-09:15 cached history for %s %s on first live tick (ts=%.2f, vol=%.0f).",
+                    state.strike,
+                    state.option_type,
+                    snap.ts,
+                    snap.volume,
+                )
+                state.history.clear()
+            elif (
+                snap_dt.date() == latest_dt.date()
+                and latest.volume > 0.0
+                and snap.volume < latest.volume * 0.99
+            ):
+                logger.warning(
+                    "Dropping backward-volume snapshot for %s %s: "
+                    "vol=%.0f < 0.99 * latest=%.0f (ts=%.2f, latest_ts=%.2f)",
+                    state.strike,
+                    state.option_type,
+                    snap.volume,
+                    latest.volume,
+                    snap.ts,
+                    latest.ts,
+                )
+                return False
+        state.add(
+            snap,
+            settings.HISTORY_RETENTION_SECONDS,
+        )
+        key = (state.strike, state.option_type)
+        self.contract_history_map[key] = state.history
+        if state.day_open_oi is not None and state.day_open_date is not None:
+            self.day_open_oi_map[key] = (
+                state.day_open_date,
+                state.day_open_oi,
+            )
+        if state.peak_day_oi is not None and state.day_open_date is not None:
+            self.peak_day_oi_map[key] = (
+                state.day_open_date,
+                state.peak_day_oi,
+            )
+        return True
+
+    def _record_straddle_snapshot(
+        self,
+        timestamp: float,
+        atm_strike: float | None,
+        ce_ltp: float | None,
+        pe_ltp: float | None,
+    ):
+        if (
+            atm_strike is None
+            or ce_ltp is None
+            or pe_ltp is None
+            or ce_ltp <= 0.0
+            or pe_ltp <= 0.0
+        ):
+            return
+
+        combined = round(ce_ltp + pe_ltp, 2)
+        if self.straddle_history:
+            last = self.straddle_history[-1]
+            if timestamp < last.ts:
+                logger.debug(
+                    "Dropping out-of-order straddle snapshot: ts=%.2f < last_ts=%.2f",
+                    timestamp,
+                    last.ts,
+                )
+                return
+            if (
+                last.atm_strike == atm_strike
+                and abs(timestamp - last.ts) < 1.0
+                and last.combined_premium == combined
+            ):
+                return
+
+        self.straddle_history.append(
+            StraddleSnapshot(
+                ts=timestamp,
+                atm_strike=atm_strike,
+                combined_premium=combined,
+                ce_ltp=ce_ltp,
+                pe_ltp=pe_ltp,
+            )
+        )
+
+        cutoff = timestamp - settings.HISTORY_RETENTION_SECONDS
+        while self.straddle_history and self.straddle_history[0].ts < cutoff:
+            self.straddle_history.popleft()
+
+    def _save_session_cache(self, cache_path: Path | str = SESSION_CACHE_PATH) -> None:
+        """
+        Persist day_open_oi_map, trailing 25m contract_history_map, and straddle_history
+        to a lightweight JSON file keyed by today's IST date.
+        """
+        try:
+            target = Path(cache_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            now_ts = time.time()
+            today_ist = datetime.fromtimestamp(now_ts, tz=IST).date().isoformat()
+            cutoff_25m = now_ts - CONTRACT_CACHE_WINDOW_SECONDS
+
+            # Snapshot token histories safely from both contract_history_map and active token_states
+            with self._state_lock:
+                merged_histories: dict[tuple[float, str], list[Snapshot]] = {}
+                for key, hist in list(self.contract_history_map.items()):
+                    merged_histories[key] = list(hist)
+                for state in list(self.token_states.values()):
+                    if state.history:
+                        merged_histories[(state.strike, state.option_type)] = list(state.history)
+                    if state.day_open_oi is not None and state.day_open_date == today_ist:
+                        self.day_open_oi_map[(state.strike, state.option_type)] = (
+                            state.day_open_date,
+                            state.day_open_oi,
+                        )
+                    if state.peak_day_oi is not None and state.day_open_date == today_ist:
+                        self.peak_day_oi_map[(state.strike, state.option_type)] = (
+                            state.day_open_date,
+                            state.peak_day_oi,
+                        )
+                day_open_items = list(self.day_open_oi_map.items())
+                peak_day_items = list(self.peak_day_oi_map.items())
+                straddle_snapshot_list = list(self.straddle_history)
+                spot_snapshot_list = list(self.spot_history)
+                orb_date_snap = self.orb_date
+                orb_high_snap = self.orb_high
+                orb_low_snap = self.orb_low
+
+            now_ist_dt = datetime.fromtimestamp(now_ts, tz=IST)
+            is_after_live_open = now_ist_dt.time() >= LIVE_START
+
+            day_open_serialized: dict[str, dict[str, Any]] = {}
+            if is_after_live_open:
+                for (strike, opt_type), (d_str, oi_val) in day_open_items:
+                    if d_str == today_ist and math.isfinite(oi_val):
+                        day_open_serialized[f"{strike}|{opt_type}"] = {
+                            "date": d_str,
+                            "oi": float(oi_val),
+                        }
+
+            peak_day_serialized: dict[str, dict[str, Any]] = {}
+            if is_after_live_open:
+                for (strike, opt_type), (d_str, peak_val) in peak_day_items:
+                    if d_str == today_ist and math.isfinite(peak_val):
+                        peak_day_serialized[f"{strike}|{opt_type}"] = {
+                            "date": d_str,
+                            "oi": float(peak_val),
+                        }
+
+            contract_hist_serialized: dict[str, list[dict[str, float]]] = {}
+            for (strike, opt_type), snaps in merged_histories.items():
+                recent = [
+                    {
+                        "ts": float(s.ts),
+                        "ltp": float(s.ltp),
+                        "oi": float(s.oi),
+                        "volume": float(s.volume),
+                    }
+                    for s in snaps
+                    if s.ts >= cutoff_25m
+                    and math.isfinite(s.ts)
+                    and math.isfinite(s.ltp)
+                    and math.isfinite(s.oi)
+                    and math.isfinite(s.volume)
+                    and datetime.fromtimestamp(s.ts, tz=IST).time() >= LIVE_START
+                ]
+                if recent:
+                    contract_hist_serialized[f"{strike}|{opt_type}"] = recent
+
+            straddle_serialized = [
+                {
+                    "ts": float(s.ts),
+                    "atm_strike": float(s.atm_strike),
+                    "combined_premium": float(s.combined_premium),
+                    "ce_ltp": float(s.ce_ltp),
+                    "pe_ltp": float(s.pe_ltp),
+                }
+                for s in straddle_snapshot_list
+                if s.ts >= cutoff_25m
+                and math.isfinite(s.ts)
+                and math.isfinite(s.combined_premium)
+                and datetime.fromtimestamp(s.ts, tz=IST).time() >= LIVE_START
+            ]
+
+            cutoff_spot_120m = now_ts - 7200.0
+            spot_serialized = [
+                {
+                    "ts": float(s.ts),
+                    "price": float(s.price),
+                }
+                for s in spot_snapshot_list
+                if s.ts >= cutoff_spot_120m
+                and math.isfinite(s.ts)
+                and math.isfinite(s.price)
+                and s.price > 0.0
+                and datetime.fromtimestamp(s.ts, tz=IST).date().isoformat() == today_ist
+                and datetime.fromtimestamp(s.ts, tz=IST).time() >= LIVE_START
+            ]
+
+            payload = {
+                "date": today_ist,
+                "saved_at": now_ts,
+                "day_open_oi_map": day_open_serialized,
+                "peak_day_oi_map": peak_day_serialized,
+                "contract_history_map": contract_hist_serialized,
+                "straddle_history": straddle_serialized,
+                "spot_history": spot_serialized,
+                "orb": {
+                    "date": orb_date_snap,
+                    "high": orb_high_snap,
+                    "low": orb_low_snap,
+                },
+            }
+
+            tmp_path = target.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, target)
+            logger.debug(
+                "Saved OI session cache: date=%s open_keys=%d hist_keys=%d straddle=%d",
+                today_ist,
+                len(day_open_serialized),
+                len(contract_hist_serialized),
+                len(straddle_serialized),
+            )
+        except Exception as exc:
+            logger.warning("Failed to save OI session cache: %s", exc)
+
+    def _load_session_cache(self, cache_path: Path | str = SESSION_CACHE_PATH) -> bool:
+        """
+        Restore today's day_open_oi_map, contract_history_map, and straddle_history
+        from JSON cache if the saved date matches today's IST date.
+        """
+        try:
+            target = Path(cache_path)
+            if not target.exists():
+                return False
+
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+
+            now_ts = time.time()
+            today_ist = datetime.fromtimestamp(now_ts, tz=IST).date().isoformat()
+            if raw.get("date") != today_ist:
+                logger.info(
+                    "Ignoring stale OI session cache for date=%s (today=%s).",
+                    raw.get("date"),
+                    today_ist,
+                )
+                return False
+
+            cutoff = now_ts - settings.HISTORY_RETENTION_SECONDS
+
+            saved_at = _parse_optional_float(raw.get("saved_at"))
+            saved_before_open = (
+                saved_at is not None
+                and datetime.fromtimestamp(saved_at, tz=IST).time() < LIVE_START
+            )
+
+            loaded_open = 0
+            if not saved_before_open:
+                for key_str, entry in (raw.get("day_open_oi_map") or {}).items():
+                    if not isinstance(entry, dict) or "|" not in key_str:
+                        continue
+                    strike_s, opt_type = key_str.split("|", 1)
+                    d_str = entry.get("date")
+                    oi_val = entry.get("oi")
+                    if d_str != today_ist or oi_val is None:
+                        continue
+                    self.day_open_oi_map[(float(strike_s), opt_type)] = (d_str, float(oi_val))
+                    loaded_open += 1
+
+                for key_str, entry in (raw.get("peak_day_oi_map") or {}).items():
+                    if not isinstance(entry, dict) or "|" not in key_str:
+                        continue
+                    strike_s, opt_type = key_str.split("|", 1)
+                    d_str = entry.get("date")
+                    peak_val = entry.get("oi")
+                    if d_str != today_ist or peak_val is None:
+                        continue
+                    self.peak_day_oi_map[(float(strike_s), opt_type)] = (d_str, float(peak_val))
+
+            loaded_hist = 0
+            for key_str, items in (raw.get("contract_history_map") or {}).items():
+                if not isinstance(items, list) or "|" not in key_str:
+                    continue
+                strike_s, opt_type = key_str.split("|", 1)
+                dq: deque = deque()
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    ts_v = float(item["ts"])
+                    if ts_v < cutoff or datetime.fromtimestamp(ts_v, tz=IST).time() < LIVE_START:
+                        continue
+                    dq.append(
+                        Snapshot(
+                            ts=ts_v,
+                            ltp=float(item["ltp"]),
+                            oi=float(item["oi"]),
+                            volume=float(item["volume"]),
+                        )
+                    )
+                if dq:
+                    self.contract_history_map[(float(strike_s), opt_type)] = dq
+                    loaded_hist += 1
+
+            loaded_straddle = 0
+            for item in raw.get("straddle_history") or []:
+                if not isinstance(item, dict):
+                    continue
+                ts_v = float(item["ts"])
+                if ts_v < cutoff or datetime.fromtimestamp(ts_v, tz=IST).time() < LIVE_START:
+                    continue
+                self.straddle_history.append(
+                    StraddleSnapshot(
+                        ts=ts_v,
+                        atm_strike=float(item["atm_strike"]),
+                        combined_premium=float(item["combined_premium"]),
+                        ce_ltp=float(item["ce_ltp"]),
+                        pe_ltp=float(item["pe_ltp"]),
+                    )
+                )
+                loaded_straddle += 1
+
+            cutoff_spot_120m = now_ts - 7200.0
+            loaded_spot = 0
+            restored_spot: list[SpotSnapshot] = []
+            for item in raw.get("spot_history") or []:
+                if not isinstance(item, dict):
+                    continue
+                ts_v = _parse_optional_float(item.get("ts", item.get("timestamp")))
+                price_v = _parse_optional_float(item.get("price"))
+                if ts_v is None or price_v is None or price_v <= 0.0:
+                    continue
+                if ts_v < cutoff_spot_120m:
+                    continue
+                dt_v = datetime.fromtimestamp(ts_v, tz=IST)
+                if dt_v.date().isoformat() != today_ist or dt_v.time() < LIVE_START:
+                    continue
+                restored_spot.append(SpotSnapshot(ts=ts_v, price=price_v))
+
+            if restored_spot:
+                restored_spot.sort(key=lambda s: s.ts)
+                self.spot_history = deque(restored_spot)
+                loaded_spot = len(restored_spot)
+                if self.current_spot is None:
+                    self.current_spot = restored_spot[-1].price
+
+            orb_raw = raw.get("orb")
+            if isinstance(orb_raw, dict) and orb_raw.get("date") == today_ist:
+                orb_hi = _parse_optional_float(orb_raw.get("high"))
+                orb_lo = _parse_optional_float(orb_raw.get("low"))
+                if orb_hi is not None and orb_lo is not None:
+                    self.orb_date = today_ist
+                    self.orb_high = orb_hi
+                    self.orb_low = orb_lo
+
+            logger.info(
+                "Loaded OI session cache for %s: day_open=%d histories=%d straddle=%d spot=%d",
+                today_ist,
+                loaded_open,
+                loaded_hist,
+                loaded_straddle,
+                loaded_spot,
+            )
+            return bool(loaded_open or loaded_hist or loaded_straddle or loaded_spot)
+        except Exception as exc:
+            logger.warning("Failed to load OI session cache: %s", exc)
+            return False
+
+    def _log_trade_journal_row(
+        self,
+        timestamp: float,
+        spot_price: float | None,
+        market_signal: Any,
+        option_rows: list[dict[str, Any]] | None = None,
+        journal_path: Path | str = TRADE_JOURNAL_PATH,
+    ) -> bool:
+        """
+        Append an entry to trade_journal.csv whenever SNIPER READY flips to YES
+        during live market hours.
+        """
+        try:
+            rec = getattr(market_signal, "recommendedContract", None)
+            if not isinstance(rec, dict):
+                return False
+
+            dv = getattr(market_signal, "dualVwapConfirmation", None) or {}
+            raw_bias = str(getattr(market_signal, "bias", "") or "").strip().upper()
+            direction = (
+                raw_bias
+                if raw_bias in ("BULLISH", "BEARISH")
+                else str(dv.get("effectiveBias") or "NEUTRAL").strip().upper()
+            )
+            symbol = str(rec.get("symbol", "") or "").strip()
+            signal_key = (symbol, direction)
+            if (
+                self._last_logged_signal_key == signal_key
+                and 0.0 <= (timestamp - self._last_logged_signal_ts) < TRADE_JOURNAL_DEDUP_SECONDS
+            ):
+                logger.debug(
+                    "Skipping duplicate trade journal entry for %s (%s) within %.0fs window.",
+                    symbol,
+                    direction,
+                    TRADE_JOURNAL_DEDUP_SECONDS,
+                )
+                return False
+
+            target = Path(journal_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_header = (not target.exists()) or target.stat().st_size == 0
+
+            ist_dt = datetime.fromtimestamp(timestamp, tz=IST)
+            sm = getattr(market_signal, "straddleMonitor", None) or {}
+            rv = getattr(market_signal, "relativeVolume", None) or {}
+
+            kt = rec.get("key_takeaway")
+            if not isinstance(kt, dict) and option_rows:
+                match = next(
+                    (
+                        r for r in option_rows
+                        if r.get("strike") == rec.get("strike")
+                        and r.get("optionType") == rec.get("option_type")
+                    ),
+                    None,
+                )
+                kt = match.get("key_takeaway") if isinstance(match, dict) else None
+
+            takeaway_label = (
+                str(kt.get("label") or "")
+                if isinstance(kt, dict)
+                else ""
+            )
+
+            row_data = {
+                "timestamp_ist": ist_dt.isoformat(timespec="seconds"),
+                "date_ist": ist_dt.date().isoformat(),
+                "spot_price": round(float(spot_price), 2) if spot_price is not None else "",
+                "direction": direction,
+                "symbol": symbol,
+                "moneyness": rec.get("moneyness", ""),
+                "entry_price": rec.get("entry_price", ""),
+                "stop_loss": rec.get("stop_loss", ""),
+                "target_1": rec.get("target_1", ""),
+                "target_2": rec.get("target_2", ""),
+                "adx": dv.get("adx") if dv.get("adx") is not None else "",
+                "rvol": rec.get("rvol") if rec.get("rvol") is not None else rv.get("ratio", ""),
+                "straddle_state": sm.get("straddleState", ""),
+                "key_takeaway": takeaway_label,
+            }
+
+            with target.open("a", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=TRADE_JOURNAL_COLUMNS)
+                if write_header:
+                    writer.writeheader()
+                writer.writerow(row_data)
+
+            self._last_logged_signal_key = signal_key
+            self._last_logged_signal_ts = float(timestamp)
+
+            logger.info(
+                "Logged SNIPER READY signal to %s: %s (%s) entry=%s",
+                target,
+                row_data["symbol"],
+                row_data["direction"],
+                row_data["entry_price"],
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to append trade journal entry: %s", exc)
+            return False
+
+    def record_verified_journal_entry(
+        self,
+        *,
+        timestamp: float | None = None,
+        symbol: str,
+        direction: str,
+        strike_type: str = "",
+        entry: float | None = None,
+        sl: float | None = None,
+        t1: float | None = None,
+        t2: float | None = None,
+        adx: float | None = None,
+        rvol: float | None = None,
+        quality_score: float | None = None,
+        agreement_count: int | None = None,
+        spot_price: float | None = None,
+        straddle_state: str = "",
+        key_takeaway: str = "",
+        journal_path: Path | str = TRADE_JOURNAL_PATH,
+    ) -> bool:
+        """
+        Log a frontend-verified TRADE_READY signal using the existing
+        _log_trade_journal_row deduplication (300s per (symbol, direction)).
+        """
+        from types import SimpleNamespace
+
+        ts = float(timestamp) if timestamp is not None and math.isfinite(timestamp) else time.time()
+        norm_dir = str(direction or "").strip().upper()
+        if norm_dir == "LONG":
+            norm_dir = "BULLISH"
+        elif norm_dir == "SHORT":
+            norm_dir = "BEARISH"
+
+        with self._state_lock:
+            resolved_spot = spot_price if spot_price is not None else self.current_spot
+            fake_signal = SimpleNamespace(
+                bias=norm_dir,
+                score=quality_score if quality_score is not None else 0.0,
+                agreementCount=agreement_count,
+                recommendedContract={
+                    "symbol": str(symbol or "").strip(),
+                    "moneyness": str(strike_type or "").strip(),
+                    "entry_price": entry if entry is not None else "",
+                    "stop_loss": sl if sl is not None else "",
+                    "target_1": t1 if t1 is not None else "",
+                    "target_2": t2 if t2 is not None else "",
+                    "rvol": rvol if rvol is not None else "",
+                    "key_takeaway": {"label": str(key_takeaway or "").strip()},
+                },
+                dualVwapConfirmation={
+                    "effectiveBias": norm_dir,
+                    "adx": adx,
+                },
+                straddleMonitor={
+                    "straddleState": str(straddle_state or "").strip(),
+                },
+                relativeVolume={
+                    "ratio": rvol if rvol is not None else "",
+                },
+            )
+            return self._log_trade_journal_row(
+                timestamp=ts,
+                spot_price=resolved_spot,
+                market_signal=fake_signal,
+                journal_path=journal_path,
+            )
+
+    def _seed_straddle_from_token_history(
+        self,
+        atm_strike: float | None,
+        ce_state: TokenState | None,
+        pe_state: TokenState | None,
+    ) -> None:
+        """
+        Seed missing straddle_history 1M bars from in-memory CE & PE token histories
+        if straddle_history has fewer than 6 bars for the active ATM strike.
+        """
+        if atm_strike is None or ce_state is None or pe_state is None:
+            return
+        existing_for_atm = [
+            s for s in self.straddle_history if float(s.atm_strike) == float(atm_strike)
+        ]
+        if len(existing_for_atm) >= 6:
+            return
+
+        ce_by_min: dict[int, tuple[float, float]] = {}
+        for snap in ce_state.history:
+            if math.isfinite(snap.ltp) and snap.ltp > 0.0:
+                ce_by_min[int(snap.ts // 60) * 60] = (snap.ts, snap.ltp)
+
+        pe_by_min: dict[int, tuple[float, float]] = {}
+        for snap in pe_state.history:
+            if math.isfinite(snap.ltp) and snap.ltp > 0.0:
+                pe_by_min[int(snap.ts // 60) * 60] = (snap.ts, snap.ltp)
+
+        existing_mins = {int(s.ts // 60) * 60 for s in existing_for_atm}
+        added = 0
+        for minute_bucket in sorted(set(ce_by_min.keys()) & set(pe_by_min.keys())):
+            if minute_bucket in existing_mins:
+                continue
+            ce_ts, ce_ltp = ce_by_min[minute_bucket]
+            pe_ts, pe_ltp = pe_by_min[minute_bucket]
+            self.straddle_history.append(
+                StraddleSnapshot(
+                    ts=max(ce_ts, pe_ts),
+                    atm_strike=atm_strike,
+                    combined_premium=round(ce_ltp + pe_ltp, 2),
+                    ce_ltp=ce_ltp,
+                    pe_ltp=pe_ltp,
+                )
+            )
+            added += 1
+
+        if added:
+            sorted_hist = sorted(self.straddle_history, key=lambda s: s.ts)
+            self.straddle_history = deque(sorted_hist)
+
+    def _backfill_intraday_history_sync(self) -> None:
+        """
+        Backfill today's 1-minute NIFTY spot and all tracked option tokens from 09:15 IST
+        on startup so 20 EMA, 14 ADX, Day ΔOI, 15M ΔOI, 10M VWAP, and ATM Straddle
+        evaluate immediately without a post-restart warming delay.
+        """
+        if self.smart_api is None or not hasattr(self.smart_api, "getCandleData"):
+            return
+
+        now_ist = datetime.now(tz=IST)
+        if now_ist.weekday() >= 5 or now_ist.time() < dt_time(9, 16):
+            logger.info("Skipping intraday backfill: market not yet open today.")
+            return
+
+        session_open_ist = now_ist.replace(
+            hour=LIVE_START.hour,
+            minute=LIVE_START.minute,
+            second=0,
+            microsecond=0,
+        )
+        lookback_minutes = max(40, int(settings.HISTORY_RETENTION_SECONDS // 60))
+        from_spot_ist = max(session_open_ist, now_ist - timedelta(minutes=lookback_minutes))
+        if from_spot_ist >= now_ist:
+            return
+
+        fmt = "%Y-%m-%d %H:%M"
+        from_spot_str = from_spot_ist.strftime(fmt)
+        from_open_str = session_open_ist.strftime(fmt)
+        to_str = now_ist.strftime(fmt)
+
+        executor = ThreadPoolExecutor(max_workers=BACKFILL_MAX_WORKERS)
+        consecutive_timeouts = 0
+
+        def _call_with_timeout(fn, *args, timeout_seconds: float | None = None):
+            future = executor.submit(fn, *args)
+            return future.result(
+                timeout=BACKFILL_CALL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+            )
+
+        try:
+            # 1. Backfill NIFTY spot 1M candles (dedicated 6.0s timeout with 1 automatic retry)
+            try:
+                spot_params = {
+                    "exchange": "NSE",
+                    "symboltoken": str(getattr(settings, "NIFTY_INDEX_TOKEN", "99926000")),
+                    "interval": "ONE_MINUTE",
+                    "fromdate": from_open_str,
+                    "todate": to_str,
+                }
+                spot_resp = None
+                for attempt in range(2):
+                    try:
+                        spot_resp = _call_with_timeout(
+                            self.smart_api.getCandleData,
+                            spot_params,
+                            timeout_seconds=6.0,
+                        )
+                        break
+                    except FuturesTimeoutError:
+                        if attempt == 0:
+                            logger.warning(
+                                "Spot historical backfill timed out after 6.0s (attempt 1/2); retrying once..."
+                            )
+                            continue
+                        raise
+                consecutive_timeouts = 0
+                spot_candles = spot_resp.get("data") or [] if isinstance(spot_resp, dict) else []
+                with self._state_lock:
+                    existing_spot_mins = {int(s.ts // 60) * 60 for s in self.spot_history}
+                    for candle in spot_candles:
+                        if not isinstance(candle, (list, tuple)) or len(candle) < 5:
+                            continue
+                        ts_base = datetime.fromisoformat(str(candle[0])).timestamp()
+                        bucket_min = int(ts_base // 60) * 60
+                        o_px, h_px, l_px, c_px = (float(candle[1]), float(candle[2]), float(candle[3]), float(candle[4]))
+                        if not all(math.isfinite(x) and x > 0.0 for x in (o_px, h_px, l_px, c_px)):
+                            continue
+                        self._record_orb_spot(float(bucket_min) + 20.0, h_px)
+                        self._record_orb_spot(float(bucket_min) + 35.0, l_px)
+                        if bucket_min in existing_spot_mins:
+                            continue
+                        for offset, px in ((5.0, o_px), (20.0, h_px), (35.0, l_px), (50.0, c_px)):
+                            self.spot_history.append(SpotSnapshot(ts=float(bucket_min) + offset, price=px))
+                        existing_spot_mins.add(bucket_min)
+                        self.current_spot = c_px
+
+                    if self.spot_history:
+                        cutoff = now_ist.timestamp() - settings.HISTORY_RETENTION_SECONDS
+                        sorted_spot = [s for s in sorted(self.spot_history, key=lambda x: x.ts) if s.ts >= cutoff]
+                        self.spot_history = deque(sorted_spot)
+                        spot_count = len(self.spot_history)
+                    else:
+                        spot_count = 0
+                if spot_count:
+                    logger.info("Backfilled spot_history snapshots: count=%d", spot_count)
+            except FuturesTimeoutError:
+                consecutive_timeouts += 1
+                logger.warning(
+                    "Spot historical backfill timed out after %.1fs.",
+                    BACKFILL_CALL_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                logger.warning("Spot historical backfill skipped: %s", exc)
+
+            # 2. Backfill all tracked option tokens from 09:15 IST (Day OI, 15M ΔOI, VWAP, Straddle)
+            has_oi_api = hasattr(self.smart_api, "getOIData")
+            now_epoch = now_ist.timestamp()
+            retention_cutoff = now_epoch - settings.HISTORY_RETENTION_SECONDS
+            with self._state_lock:
+                atm = self.current_atm
+                token_items = list(self.token_states.items())
+            atm_closes: dict[str, dict[int, float]] = {"CE": {}, "PE": {}}
+            backfilled_tokens = 0
+
+            for token, state in token_items:
+                if consecutive_timeouts >= BACKFILL_MAX_CONSECUTIVE_TIMEOUTS:
+                    logger.warning(
+                        "Aborting option historical backfill early after %d consecutive timeouts.",
+                        consecutive_timeouts,
+                    )
+                    break
+
+                try:
+                    c_resp = _call_with_timeout(
+                        self.smart_api.getCandleData,
+                        {
+                            "exchange": "NFO",
+                            "symboltoken": str(token),
+                            "interval": "ONE_MINUTE",
+                            "fromdate": from_open_str,
+                            "todate": to_str,
+                        },
+                    )
+                    consecutive_timeouts = 0
+                    candles = c_resp.get("data") or [] if isinstance(c_resp, dict) else []
+
+                    oi_by_min: dict[int, float] = {}
+                    if has_oi_api:
+                        time.sleep(0.2)
+                        oi_resp = _call_with_timeout(
+                            self.smart_api.getOIData,
+                            {
+                                "exchange": "NFO",
+                                "symboltoken": str(token),
+                                "interval": "ONE_MINUTE",
+                                "fromdate": from_open_str,
+                                "todate": to_str,
+                            },
+                        )
+                        consecutive_timeouts = 0
+                        oi_rows = oi_resp.get("data") or [] if isinstance(oi_resp, dict) else []
+                        for item in oi_rows:
+                            if not isinstance(item, dict):
+                                continue
+                            t_raw = item.get("time") or item.get("timestamp")
+                            oi_val = item.get("oi")
+                            if t_raw is None or oi_val is None:
+                                continue
+                            try:
+                                oi_num = float(oi_val)
+                                if math.isfinite(oi_num) and oi_num >= 0.0:
+                                    b_min = int(datetime.fromisoformat(str(t_raw)).timestamp() // 60) * 60
+                                    oi_by_min[b_min] = oi_num
+                            except (TypeError, ValueError):
+                                continue
+
+                    parsed_bars: list[tuple[int, float, float, float | None]] = []
+                    for c in candles:
+                        if not isinstance(c, (list, tuple)) or len(c) < 6:
+                            continue
+                        try:
+                            b_min = int(datetime.fromisoformat(str(c[0])).timestamp() // 60) * 60
+                            c_px = float(c[4])
+                            bar_vol = float(c[5]) if c[5] is not None else 0.0
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(c_px) or c_px <= 0.0:
+                            continue
+                        if not math.isfinite(bar_vol) or bar_vol < 0.0:
+                            bar_vol = 0.0
+                        oi_num = oi_by_min.get(b_min)
+                        if oi_num is None and len(c) >= 7 and c[6] is not None:
+                            try:
+                                cand_oi = float(c[6])
+                                if math.isfinite(cand_oi) and cand_oi >= 0.0:
+                                    oi_num = cand_oi
+                            except (TypeError, ValueError):
+                                oi_num = None
+                        parsed_bars.append((b_min, c_px, bar_vol, oi_num))
+
+                    parsed_bars.sort(key=lambda x: x[0])
+                    # Angel One getCandleData reports NFO option volume in LOTS,
+                    # whereas SmartWebSocketV2 reports vol_traded_for_day in QUANTITY
+                    # (lots * NIFTY_LOT_SIZE). Convert backfilled volume to quantity so
+                    # both streams share identical units for VWAP and RVOL.
+                    lot_size_mult = float(getattr(settings, "NIFTY_LOT_SIZE", 65))
+                    with self._state_lock:
+                        existing_mins = {int(s.ts // 60) * 60 for s in state.history}
+                        last_known_oi: float | None = None
+                        cum_vol = 0.0
+
+                        for b_min, c_px, bar_vol, oi_num in parsed_bars:
+                            cum_vol += bar_vol * lot_size_mult
+                            if oi_num is not None:
+                                last_known_oi = oi_num
+                            eff_oi = oi_num if oi_num is not None else last_known_oi
+
+                            if atm is not None and float(state.strike) == float(atm) and state.option_type in atm_closes:
+                                atm_closes[state.option_type][b_min] = c_px
+
+                            if eff_oi is None:
+                                continue
+
+                            snap = Snapshot(
+                                ts=float(b_min) + 50.0,
+                                ltp=c_px,
+                                oi=eff_oi,
+                                volume=cum_vol,
+                            )
+                            # Lock day_open_oi from the earliest >= 09:15 IST snapshot even if older than retention window
+                            state.record_day_open_oi(snap, contract_history_map=self.contract_history_map)
+                            key = (state.strike, state.option_type)
+                            if state.day_open_oi is not None and state.day_open_date is not None:
+                                self.day_open_oi_map[key] = (state.day_open_date, state.day_open_oi)
+                            if state.peak_day_oi is not None and state.day_open_date is not None:
+                                self.peak_day_oi_map[key] = (state.day_open_date, state.peak_day_oi)
+
+                            if snap.ts >= retention_cutoff and b_min not in existing_mins:
+                                state.history.append(snap)
+                                existing_mins.add(b_min)
+
+                        if state.history:
+                            trimmed = [
+                                s for s in sorted(state.history, key=lambda x: x.ts)
+                                if s.ts >= retention_cutoff
+                            ]
+                            state.history = deque(trimmed)
+                            self.contract_history_map[(state.strike, state.option_type)] = state.history
+                            backfilled_tokens += 1
+
+                    time.sleep(0.2)
+                except FuturesTimeoutError:
+                    consecutive_timeouts += 1
+                    logger.warning(
+                        "Option historical backfill timed out after %.1fs for token=%s.",
+                        BACKFILL_CALL_TIMEOUT_SECONDS,
+                        token,
+                    )
+                except Exception as exc:
+                    logger.warning("Option historical backfill failed for token=%s: %s", token, exc)
+
+            if backfilled_tokens:
+                logger.info("Backfilled option histories for %d/%d tracked tokens", backfilled_tokens, len(self.token_states))
+
+            # 3. Seed ATM Straddle 1M bars directly from fetched ATM CE & PE closes
+            if atm is not None and atm_closes["CE"] and atm_closes["PE"]:
+                with self._state_lock:
+                    existing_straddle_mins = {
+                        int(s.ts // 60) * 60
+                        for s in self.straddle_history
+                        if float(s.atm_strike) == float(atm)
+                    }
+                    for b_min in sorted(set(atm_closes["CE"].keys()) & set(atm_closes["PE"].keys())):
+                        if b_min in existing_straddle_mins:
+                            continue
+                        snap_ts = float(b_min) + 50.0
+                        if snap_ts < retention_cutoff:
+                            continue
+                        ce_px = atm_closes["CE"][b_min]
+                        pe_px = atm_closes["PE"][b_min]
+                        self.straddle_history.append(
+                            StraddleSnapshot(
+                                ts=snap_ts,
+                                atm_strike=atm,
+                                combined_premium=round(ce_px + pe_px, 2),
+                                ce_ltp=ce_px,
+                                pe_ltp=pe_px,
+                            )
+                        )
+
+                    if self.straddle_history:
+                        sorted_straddle = [
+                            s for s in sorted(self.straddle_history, key=lambda x: x.ts)
+                            if s.ts >= retention_cutoff
+                        ]
+                        self.straddle_history = deque(sorted_straddle)
+                        straddle_count = len(self.straddle_history)
+                    else:
+                        straddle_count = 0
+                if straddle_count:
+                    logger.info(
+                        "Backfilled straddle_history snapshots: atm=%s count=%d",
+                        atm,
+                        straddle_count,
+                    )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
     # ========================================================
     # BUILD SNAPSHOT
     # ========================================================
 
-    def _build_snapshot_payload(self):
+    def _build_snapshot_payload(self, *, full_history: bool = False):
 
         now = time.time()
+        market_closed = is_market_closed()
 
         engine_config = SignalEngineConfig(
             WEIGHT_5M_STRUCTURE=getattr(settings, "SIGNAL_WEIGHT_5M", 25.0),
@@ -443,140 +1607,263 @@ class OiFeedEngine:
             WEIGHT_1M_EXECUTION=getattr(settings, "SIGNAL_WEIGHT_1M", 20.0),
             WEIGHT_OI_FLOW=getattr(settings, "SIGNAL_WEIGHT_OI", 15.0),
             WEIGHT_RELATIVE_VOLUME=getattr(settings, "SIGNAL_WEIGHT_RVOL", 15.0),
+            SPOT_EMA_PERIOD=getattr(settings, "SPOT_EMA_PERIOD", 20),
+            SPOT_ADX_PERIOD=getattr(settings, "SPOT_ADX_PERIOD", 14),
+            SPOT_ADX_MIN=getattr(settings, "SPOT_ADX_MIN", 18.0),
+            OPTION_MIN_RVOL_RATIO=getattr(settings, "OPTION_MIN_RVOL_RATIO", 1.2),
+            STRIKE_STEP=getattr(settings, "STRIKE_STEP", 50),
+            STRADDLE_DECAY_BLOCK_ENABLED=getattr(settings, "STRADDLE_DECAY_BLOCK_ENABLED", True),
+            NIFTY_LOT_SIZE=getattr(settings, "NIFTY_LOT_SIZE", 65),
+            DEFAULT_LOTS=getattr(settings, "DEFAULT_LOTS", 1),
+            MAX_OPTION_SL_PCT=getattr(settings, "MAX_OPTION_SL_PCT", 0.15),
         )
 
-        market_signal = evaluate_market_signal(
-            self.spot_history,
-            self.token_states,
-            self.current_atm,
-            config=engine_config,
-            current_time=now,
-        )
+        delta_15m_seconds = getattr(settings, "DELTA_OI_15M_SECONDS", 900)
 
         payload_rows = []
+        should_log_journal = False
+        log_spot_price = None
+        market_signal = None
 
-        for token, state in self.token_states.items():
+        with self._state_lock:
+            for token, state in self.token_states.items():
 
-            if not state.history:
-                continue
+                if not state.history:
+                    continue
 
-            latest = state.history[-1]
+                latest = state.history[-1]
+                opt_age = now - latest.ts
+                if opt_age > 15.0 and not market_closed:
+                    last_warn_ts = self._last_stale_token_warn_ts.get(token, 0.0)
+                    if (now - last_warn_ts) >= 60.0:
+                        self._last_stale_token_warn_ts[token] = now
+                        logger.warning(
+                            "Stale option token %s %s (token=%s): "
+                            "last_snap_ts=%.2f (age=%.1fs) last_ws_tick_ts=%.2f",
+                            state.strike,
+                            state.option_type,
+                            token,
+                            latest.ts,
+                            opt_age,
+                            state.last_ws_tick_ts,
+                        )
 
-            ltp = latest.ltp
-            oi = latest.oi
-            volume = latest.volume
+                ltp = latest.ltp
+                oi = latest.oi
+                volume = latest.volume
 
-            vwap_10m = _rolling_option_vwap(
-                state.history,
-                settings.OPTION_VWAP_WINDOW_SECONDS,
+                vwap_10m = _rolling_option_vwap(
+                    state.history,
+                    settings.OPTION_VWAP_WINDOW_SECONDS,
+                )
+
+                day_delta_oi = state.get_day_delta_oi()
+                delta_oi_15m = state.get_delta_oi_15m(delta_15m_seconds)
+
+                instant = _window_signal(
+                    state,
+                    seconds_ago=(
+                        settings.POLL_INTERVAL_SECONDS
+                        * 1.5
+                    ),
+                )
+
+                one_min = _window_signal(
+                    state,
+                    seconds_ago=60,
+                )
+
+                five_min = _window_signal(
+                    state,
+                    seconds_ago=300,
+                )
+
+                oi_event = detect_oi_event(
+                    state.history
+                )
+
+                oi_metrics = calculate_contract_oi_metrics(
+                    state.history,
+                    config=engine_config,
+                )
+
+                rvol_metric = calculate_relative_volume(
+                    state.history,
+                    window_seconds=60.0,
+                    lookback_seconds=engine_config.RVOL_LOOKBACK_SECONDS,
+                    config=engine_config,
+                )
+
+                payload_rows.append(
+                    {
+                        "strike": state.strike,
+                        "optionType": state.option_type,
+                        "token": token,
+                        "ltp": ltp,
+                        "lastUpdateTs": latest.ts,
+                        "oi": oi,
+                        "day_open_oi": state.day_open_oi,
+                        "peak_day_oi": state.peak_day_oi,
+                        "day_delta_oi": day_delta_oi,
+                        "delta_oi_15m": delta_oi_15m,
+                        "volume": volume,
+                        "vwap10m": vwap_10m,
+                        "instant": instant,
+                        "oneMin": one_min,
+                        "fiveMin": five_min,
+                        "oiChange": oi_metrics["oiChange"],
+                        "oiChangePct": oi_metrics["oiChangePct"],
+                        "oiAcceleration": oi_metrics["oiAcceleration"],
+                        "oiTrend": oi_metrics["oiTrend"],
+                        "oiStrength": oi_metrics["oiStrength"],
+                        "oiPersistence": oi_metrics["oiPersistence"],
+                        "oiPersistenceScore": oi_metrics["oiPersistenceScore"],
+                        "relativeVolume": rvol_metric.level,
+                        "volumeRatio": rvol_metric.ratio,
+
+                        "oiEvent": {
+                            "event":
+                                oi_event.event,
+
+                            "strength":
+                                oi_event.strength,
+
+                            "confidence":
+                                oi_event.confidence,
+
+                            "priceChange":
+                                oi_event.price_change,
+
+                            "priceChangePct":
+                                oi_event.price_change_pct,
+
+                            "oiChange":
+                                oi_event.oi_change,
+
+                            "oiChangePct":
+                                oi_event.oi_change_pct,
+
+                            "volumeChange":
+                                oi_event.volume_change,
+
+                            "volumeRatio":
+                                oi_event.volume_ratio,
+
+                            "reason":
+                                oi_event.reason,
+                        },
+                    }
+                )
+
+            # Pair CE & PE rows per strike for Upgrade 2 Key Takeaway
+            by_strike: dict[float, dict[str, dict]] = {}
+            for row in payload_rows:
+                by_strike.setdefault(row["strike"], {})[row["optionType"]] = row
+
+            for strike_val, pair in by_strike.items():
+                takeaway = compute_strike_key_takeaway(
+                    pair.get("CE"),
+                    pair.get("PE"),
+                    market_closed=market_closed,
+                )
+                for opt_row in pair.values():
+                    opt_row["key_takeaway"] = takeaway
+
+            # Record ATM straddle premium for Upgrade 4
+            straddle_atm = (
+                get_atm_strike(self.current_spot, settings.STRIKE_STEP)
+                if self.current_spot is not None
+                else self.current_atm
+            )
+            candidate_pair = by_strike.get(straddle_atm, {}) if straddle_atm is not None else {}
+            if "CE" in candidate_pair and "PE" in candidate_pair:
+                resolved_straddle_atm = straddle_atm
+                atm_pair = candidate_pair
+            else:
+                resolved_straddle_atm = self.current_atm
+                atm_pair = by_strike.get(self.current_atm, {}) if self.current_atm is not None else {}
+
+            atm_ce_ltp = atm_pair["CE"]["ltp"] if "CE" in atm_pair else None
+            atm_pe_ltp = atm_pair["PE"]["ltp"] if "PE" in atm_pair else None
+
+            if resolved_straddle_atm is not None and "CE" in atm_pair and "PE" in atm_pair:
+                ce_state = self.token_states.get(str(atm_pair["CE"]["token"]))
+                pe_state = self.token_states.get(str(atm_pair["PE"]["token"]))
+                self._seed_straddle_from_token_history(resolved_straddle_atm, ce_state, pe_state)
+
+            self._record_straddle_snapshot(
+                timestamp=now,
+                atm_strike=resolved_straddle_atm,
+                ce_ltp=atm_ce_ltp,
+                pe_ltp=atm_pe_ltp,
             )
 
-            instant = _window_signal(
-                state,
-                seconds_ago=(
-                    settings.POLL_INTERVAL_SECONDS
-                    * 1.5
-                ),
-            )
-
-            one_min = _window_signal(
-                state,
-                seconds_ago=60,
-            )
-
-            five_min = _window_signal(
-                state,
-                seconds_ago=300,
-            )
-
-            oi_event = detect_oi_event(
-                state.history
-            )
-
-            oi_metrics = calculate_contract_oi_metrics(
-                state.history,
+            market_signal = evaluate_market_signal(
+                self.spot_history,
+                self.token_states,
+                self.current_atm,
                 config=engine_config,
+                current_time=now,
+                option_rows=payload_rows,
+                straddle_history=self.straddle_history,
+                ce_ltp=atm_ce_ltp,
+                pe_ltp=atm_pe_ltp,
+                market_closed=market_closed,
+                spot_price=self.current_spot,
+                straddle_atm=resolved_straddle_atm,
+                orb_high=self.orb_high,
+                orb_low=self.orb_low,
             )
 
-            rvol_metric = calculate_relative_volume(
-                state.history,
-                window_seconds=60.0,
-                lookback_seconds=300.0,
-                config=engine_config,
-            )
+            # Automatic backend-side journal logging is disabled because the backend
+            # lacks the frontend's 8-leg Agreement, Four-Leg Stability, Trigger, and
+            # Signal Persistence engines. Verified TRADE_READY signals are logged via
+            # POST /api/journal instead.
+            current_sniper_ready = False
+            self._prev_sniper_ready = current_sniper_ready
 
-            payload_rows.append(
+            atm_strike_snap = self.current_atm
+            spot_price_snap = self.current_spot
+            spot_timestamp_snap = self.last_spot_tick_ts
+            spot_history_items = (
+                list(self.spot_history)
+                if full_history
+                else list(self.spot_history)[-120:]
+            )
+            spot_history_payload = [
                 {
-                    "strike": state.strike,
-                    "optionType": state.option_type,
-                    "token": token,
-                    "ltp": ltp,
-                    "oi": oi,
-                    "volume": volume,
-                    "vwap10m": vwap_10m,
-                    "instant": instant,
-                    "oneMin": one_min,
-                    "fiveMin": five_min,
-                    "oiChange": oi_metrics["oiChange"],
-                    "oiChangePct": oi_metrics["oiChangePct"],
-                    "oiAcceleration": oi_metrics["oiAcceleration"],
-                    "oiTrend": oi_metrics["oiTrend"],
-                    "oiStrength": oi_metrics["oiStrength"],
-                    "oiPersistence": oi_metrics["oiPersistence"],
-                    "oiPersistenceScore": oi_metrics["oiPersistenceScore"],
-                    "relativeVolume": rvol_metric.level,
-                    "volumeRatio": rvol_metric.ratio,
-
-                    "oiEvent": {
-                        "event":
-                            oi_event.event,
-
-                        "strength":
-                            oi_event.strength,
-
-                        "confidence":
-                            oi_event.confidence,
-
-                        "priceChange":
-                            oi_event.price_change,
-
-                        "priceChangePct":
-                            oi_event.price_change_pct,
-
-                        "oiChange":
-                            oi_event.oi_change,
-
-                        "oiChangePct":
-                            oi_event.oi_change_pct,
-
-                        "volumeChange":
-                            oi_event.volume_change,
-
-                        "volumeRatio":
-                            oi_event.volume_ratio,
-
-                        "reason":
-                            oi_event.reason,
-                    },
+                    "timestamp": item.ts,
+                    "price": item.price,
                 }
-            )
+                for item in spot_history_items
+            ]
 
         return {
             "type": "snapshot",
 
             "timestamp": now,
 
-            "atmStrike": self.current_atm,
+            "atmStrike": atm_strike_snap,
 
-            "spotPrice": self.current_spot,
+            "spotPrice": spot_price_snap,
 
-            "spotHistory": [
-                {
-                    "timestamp": item.ts,
-                    "price": item.price,
-                }
-                for item in self.spot_history
-            ],
+            "spotTimestamp": spot_timestamp_snap,
+
+            "spotHistory": spot_history_payload,
+
+            "dualVwapConfirmation": market_signal.dualVwapConfirmation,
+
+            "straddleMonitor": market_signal.straddleMonitor,
+
+            "recommendedContract": market_signal.recommendedContract,
+
+            "orbHigh": market_signal.orbHigh,
+
+            "orbLow": market_signal.orbLow,
+
+            "orbStatus": market_signal.orbStatus,
+
+            "preBreakoutCoil": market_signal.preBreakoutCoil,
 
             "marketSignal": {
                 "direction": market_signal.direction,
@@ -591,6 +1878,13 @@ class OiFeedEngine:
                 "relativeVolume": market_signal.relativeVolume,
                 "reason": market_signal.reason,
                 "breakdown": market_signal.breakdown,
+                "dualVwapConfirmation": market_signal.dualVwapConfirmation,
+                "straddleMonitor": market_signal.straddleMonitor,
+                "recommendedContract": market_signal.recommendedContract,
+                "orbHigh": market_signal.orbHigh,
+                "orbLow": market_signal.orbLow,
+                "orbStatus": market_signal.orbStatus,
+                "preBreakoutCoil": market_signal.preBreakoutCoil,
             },
 
             "data": payload_rows,
@@ -601,9 +1895,10 @@ class OiFeedEngine:
     # ASYNC BROADCAST HELPER
     # ========================================================
 
-    def _schedule_broadcast(self):
+    def _emit_broadcast(self):
 
-        if self.websocket_loop is None:
+        loop = getattr(self, "_loop", None) or self.websocket_loop
+        if loop is None or loop.is_closed() or self._stop.is_set():
             return
 
         try:
@@ -612,10 +1907,13 @@ class OiFeedEngine:
                 self._build_snapshot_payload()
             )
 
+            if loop.is_closed() or self._stop.is_set():
+                return
+
             future = (
                 asyncio.run_coroutine_threadsafe(
                     manager.broadcast(payload),
-                    self.websocket_loop,
+                    loop,
                 )
             )
 
@@ -625,10 +1923,168 @@ class OiFeedEngine:
                 self._broadcast_done
             )
 
+        except RuntimeError:
+            # Event loop closed during server shutdown or --reload.
+            return
+
         except Exception:
             logger.exception(
                 "Failed to schedule WebSocket broadcast."
             )
+
+    def _flush_coalesced_broadcast(self):
+
+        with self._broadcast_lock:
+            self._broadcast_timer = None
+            if self._stop.is_set():
+                return
+            self._last_broadcast_ts = time.monotonic()
+
+        self._emit_broadcast()
+
+    def _schedule_broadcast(self, *, force: bool = False):
+
+        loop = getattr(self, "_loop", None) or self.websocket_loop
+        if loop is None or loop.is_closed() or self._stop.is_set():
+            return
+
+        emit_now = False
+        with self._broadcast_lock:
+            now_mono = time.monotonic()
+            if force:
+                if self._broadcast_timer is not None:
+                    self._broadcast_timer.cancel()
+                    self._broadcast_timer = None
+                self._last_broadcast_ts = now_mono
+                emit_now = True
+            else:
+                elapsed = now_mono - self._last_broadcast_ts
+                if elapsed >= self._BROADCAST_MIN_INTERVAL_SECONDS:
+                    if self._broadcast_timer is not None:
+                        self._broadcast_timer.cancel()
+                        self._broadcast_timer = None
+                    self._last_broadcast_ts = now_mono
+                    emit_now = True
+                elif self._broadcast_timer is None:
+                    delay = max(
+                        0.0,
+                        self._BROADCAST_MIN_INTERVAL_SECONDS - elapsed,
+                    )
+                    timer = threading.Timer(
+                        delay,
+                        self._flush_coalesced_broadcast,
+                    )
+                    timer.daemon = True
+                    self._broadcast_timer = timer
+                    timer.start()
+
+        if emit_now:
+            self._emit_broadcast()
+
+
+    # ========================================================
+    # FAST LIGHTWEIGHT TICK DELTA BROADCASTER (<= 40ms)
+    # ========================================================
+
+    def _build_fast_tick_payload(self) -> dict[str, Any]:
+
+        now = time.time()
+        ltps: dict[str, float] = {}
+
+        with self._state_lock:
+            spot_price_snap = self.current_spot
+            spot_timestamp_snap = self.last_spot_tick_ts
+            for state in self.token_states.values():
+                if not state.history:
+                    continue
+                strike_val = float(state.strike)
+                strike_key = (
+                    str(int(strike_val))
+                    if strike_val.is_integer()
+                    else str(strike_val)
+                )
+                ltps[f"{strike_key}|{state.option_type}"] = state.history[-1].ltp
+
+        return {
+            "type": "tick",
+            "timestamp": now,
+            "spotPrice": spot_price_snap,
+            "spotTimestamp": spot_timestamp_snap,
+            "ltps": ltps,
+        }
+
+    def _emit_fast_tick(self):
+
+        loop = getattr(self, "_loop", None) or self.websocket_loop
+        if loop is None or loop.is_closed() or self._stop.is_set():
+            return
+
+        try:
+            payload = self._build_fast_tick_payload()
+
+            if loop.is_closed() or self._stop.is_set():
+                return
+
+            future = asyncio.run_coroutine_threadsafe(
+                manager.broadcast(payload),
+                loop,
+            )
+            future.add_done_callback(self._broadcast_done)
+
+        except RuntimeError:
+            return
+
+        except Exception:
+            logger.exception("Failed to schedule fast tick broadcast.")
+
+    def _flush_fast_tick(self):
+
+        with self._fast_tick_lock:
+            self._fast_tick_timer = None
+            if self._stop.is_set():
+                return
+            self._last_fast_tick_ts = time.monotonic()
+
+        self._emit_fast_tick()
+
+    def _schedule_fast_tick(self, *, force: bool = False):
+
+        loop = getattr(self, "_loop", None) or self.websocket_loop
+        if loop is None or loop.is_closed() or self._stop.is_set():
+            return
+
+        emit_now = False
+        with self._fast_tick_lock:
+            now_mono = time.monotonic()
+            if force:
+                if self._fast_tick_timer is not None:
+                    self._fast_tick_timer.cancel()
+                    self._fast_tick_timer = None
+                self._last_fast_tick_ts = now_mono
+                emit_now = True
+            else:
+                elapsed = now_mono - self._last_fast_tick_ts
+                if elapsed >= self._FAST_TICK_INTERVAL_SECONDS:
+                    if self._fast_tick_timer is not None:
+                        self._fast_tick_timer.cancel()
+                        self._fast_tick_timer = None
+                    self._last_fast_tick_ts = now_mono
+                    emit_now = True
+                elif self._fast_tick_timer is None:
+                    delay = max(
+                        0.0,
+                        self._FAST_TICK_INTERVAL_SECONDS - elapsed,
+                    )
+                    timer = threading.Timer(
+                        delay,
+                        self._flush_fast_tick,
+                    )
+                    timer.daemon = True
+                    self._fast_tick_timer = timer
+                    timer.start()
+
+        if emit_now:
+            self._emit_fast_tick()
 
 
     @staticmethod
@@ -636,6 +2092,8 @@ class OiFeedEngine:
 
         try:
             future.result()
+        except (asyncio.CancelledError, RuntimeError):
+            return
         except Exception:
             logger.exception(
                 "WebSocket broadcast failed."
@@ -718,12 +2176,12 @@ class OiFeedEngine:
 
                 # SmartWebSocketV2 sends prices
                 # in paise/paisa units.
-                spot = (
-                    float(ltp_raw)
-                    / 100.0
-                )
-
-                self.current_spot = spot
+                try:
+                    spot = float(ltp_raw) / 100.0
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(spot) or spot <= 0.0:
+                    return
 
                 timestamp_raw = message.get(
                     "exchange_timestamp"
@@ -732,10 +2190,10 @@ class OiFeedEngine:
                 if timestamp_raw is not None:
 
                     try:
-                        timestamp = (
-                            float(timestamp_raw)
-                            / 1000.0
-                        )
+                        timestamp = float(timestamp_raw) / 1000.0
+                        now_wall = time.time()
+                        if not math.isfinite(timestamp) or timestamp <= 0.0 or abs(now_wall - timestamp) > 60.0:
+                            timestamp = now_wall
                     except (
                         TypeError,
                         ValueError,
@@ -745,22 +2203,30 @@ class OiFeedEngine:
                 else:
                     timestamp = time.time()
 
-                self._add_spot_history(
-                    timestamp,
-                    spot,
-                )
-
-                self.nifty_tick_count += 1
+                with self._state_lock:
+                    spot_changed = (
+                        self.current_spot is None
+                        or spot != self.current_spot
+                    )
+                    self.current_spot = spot
+                    self.last_spot_tick_ts = timestamp
+                    self._add_spot_history(
+                        timestamp,
+                        spot,
+                    )
+                    self.nifty_tick_count += 1
+                    tick_num = self.nifty_tick_count
 
                 logger.info(
                     "NIFTY WS TICK #%d | spot=%s | token=%s",
-                    self.nifty_tick_count,
+                    tick_num,
                     spot,
                     token,
                 )
 
-                # Immediately push the new NIFTY
-                # price to the dashboard.
+                # Immediately emit a fast tick delta frame on Spot change,
+                # and keep the heavy full snapshot on its 1.0s cadence.
+                self._schedule_fast_tick(force=spot_changed)
                 self._schedule_broadcast()
 
                 return
@@ -769,9 +2235,10 @@ class OiFeedEngine:
             # OPTION TICK
             # =================================================
 
-            state = self.token_states.get(
-                token
-            )
+            with self._state_lock:
+                state = self.token_states.get(
+                    token
+                )
 
             if state is None:
                 return
@@ -816,10 +2283,12 @@ class OiFeedEngine:
             if ltp_raw is None:
                 return
 
-            ltp = (
-                float(ltp_raw)
-                / 100.0
-            )
+            try:
+                ltp = float(ltp_raw) / 100.0
+            except (TypeError, ValueError):
+                return
+            if not math.isfinite(ltp) or ltp < 0.0:
+                return
 
             # -------------------------------------------------
             # OI
@@ -835,7 +2304,12 @@ class OiFeedEngine:
                     return
 
             else:
-                oi = float(oi_raw)
+                try:
+                    oi = float(oi_raw)
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(oi) or oi < 0.0:
+                    return
 
             # -------------------------------------------------
             # VOLUME
@@ -851,9 +2325,12 @@ class OiFeedEngine:
                     volume = 0.0
 
             else:
-                volume = float(
-                    volume_raw
-                )
+                try:
+                    volume = float(volume_raw)
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(volume) or volume < 0.0:
+                    volume = state.history[-1].volume if state.history else 0.0
 
             # -------------------------------------------------
             # TIMESTAMP
@@ -866,6 +2343,9 @@ class OiFeedEngine:
                         float(timestamp_raw)
                         / 1000.0
                     )
+                    now_wall = time.time()
+                    if not math.isfinite(timestamp) or timestamp <= 0.0 or abs(now_wall - timestamp) > 60.0:
+                        timestamp = now_wall
                 except (
                     TypeError,
                     ValueError,
@@ -879,21 +2359,31 @@ class OiFeedEngine:
             # STORE TICK
             # -------------------------------------------------
 
-            state.add(
-                Snapshot(
-                    ts=timestamp,
-                    ltp=ltp,
-                    oi=oi,
-                    volume=volume,
-                ),
-                settings.HISTORY_RETENTION_SECONDS,
-            )
+            with self._state_lock:
+                prev_ltp = state.history[-1].ltp if state.history else None
+                accepted = self._record_option_snapshot(
+                    state,
+                    Snapshot(
+                        ts=timestamp,
+                        ltp=ltp,
+                        oi=oi,
+                        volume=volume,
+                    ),
+                )
 
-            self.option_tick_count += 1
+                if not accepted:
+                    return
+
+                ltp_changed = prev_ltp is None or ltp != prev_ltp
+                ws_now = time.time()
+                state.last_ws_tick_ts = ws_now
+                self.last_ws_option_tick_ts = ws_now
+                self.option_tick_count += 1
+                opt_tick_num = self.option_tick_count
 
             logger.debug(
                 "OPTION WS TICK #%d | token=%s | ltp=%s | oi=%s | volume=%s",
-                self.option_tick_count,
+                opt_tick_num,
                 token,
                 ltp,
                 oi,
@@ -901,9 +2391,12 @@ class OiFeedEngine:
             )
 
             # -------------------------------------------------
-            # Immediately broadcast updated option state.
+            # Emit fast price delta (<= 40ms) on LTP change,
+            # and keep heavy full snapshot on its 1.0s cadence.
             # -------------------------------------------------
 
+            if ltp_changed:
+                self._schedule_fast_tick()
             self._schedule_broadcast()
 
         except Exception:
@@ -923,6 +2416,8 @@ class OiFeedEngine:
     ):
 
         self.websocket_connected = True
+        self._ws_reconnect_backoff = 2.0
+        self._next_ws_reconnect_ts = 0.0
 
         logger.info(
             "NFO/NSE SmartWebSocketV2 connected."
@@ -1127,6 +2622,17 @@ class OiFeedEngine:
             "Broker authentication completed."
         )
 
+        # Cleanly close any previous SmartWebSocketV2 before replacing it.
+        old_ws = self.websocket
+        if old_ws is not None:
+            try:
+                old_ws.close_connection()
+            except Exception:
+                logger.warning(
+                    "Failed to close previous SmartWebSocketV2 during re-login.",
+                    exc_info=True,
+                )
+
         # ----------------------------------------------------
         # CREATE SMART WEBSOCKET V2
         # ----------------------------------------------------
@@ -1192,130 +2698,166 @@ class OiFeedEngine:
 
         loop = asyncio.get_running_loop()
 
-        try:
-
-            spot = (
-                await loop.run_in_executor(
-                    None,
-                    get_current_nifty_price,
-                    self.smart_api,
-                )
+        with self._state_lock:
+            spot_rest_needed = (
+                self.last_spot_tick_ts <= 0.0
+                or (time.time() - self.last_spot_tick_ts) > 2.5
             )
-
-            self.current_spot = float(
-                spot
-            )
-
-            self._add_spot_history(
-                time.time(),
-                self.current_spot,
-            )
-
-            logger.info(
-                "ATM SPOT REFRESH | spot=%s",
-                self.current_spot,
-            )
-
-        except Exception as exc:
-
-            logger.warning(
-                "Unable to fetch NIFTY spot "
-                "during strike recompute: %s",
-                exc,
-            )
-
             spot = self.current_spot
 
-            if spot is None:
-                return
+        if spot_rest_needed:
+            try:
+
+                spot = (
+                    await loop.run_in_executor(
+                        None,
+                        get_current_nifty_price,
+                        self.smart_api,
+                    )
+                )
+
+                fresh_spot = float(spot)
+                if math.isfinite(fresh_spot) and fresh_spot > 0.0:
+                    refresh_ts = time.time()
+                    with self._state_lock:
+                        if (
+                            self.last_spot_tick_ts <= 0.0
+                            or (refresh_ts - self.last_spot_tick_ts) > 2.5
+                        ):
+                            self.current_spot = fresh_spot
+                            self.last_spot_tick_ts = refresh_ts
+
+                            self._add_spot_history(
+                                refresh_ts,
+                                self.current_spot,
+                            )
+                            refreshed_spot = self.current_spot
+                        else:
+                            refreshed_spot = self.current_spot
+                            spot = self.current_spot
+                else:
+                    raise ValueError(f"Invalid NIFTY spot price: {spot!r}")
+
+                logger.info(
+                    "ATM SPOT REFRESH | spot=%s",
+                    refreshed_spot,
+                )
+
+            except Exception as exc:
+
+                logger.warning(
+                    "Unable to fetch NIFTY spot "
+                    "during strike recompute: %s",
+                    exc,
+                )
+
+                with self._state_lock:
+                    spot = self.current_spot
+
+        if spot is None:
+            return
 
         atm = get_atm_strike(
             spot,
             settings.STRIKE_STEP,
         )
 
-        if (
-            atm == self.current_atm
-            and self.token_states
-        ):
-
-            self.last_strike_recompute_ts = now
-
-            return
-
-        target_strikes = (
-            get_target_strikes(
-                spot,
-                settings.STRIKE_STEP,
-                settings.STRIKE_COUNT,
-            )
-        )
-
-        new_states = {}
-
-        for strike in target_strikes:
-
-            strike_tokens = (
-                self.strikes_map.get(
-                    strike
-                )
-            )
-
-            if not strike_tokens:
-
-                logger.warning(
-                    "No instrument found "
-                    "for strike=%s",
-                    strike,
-                )
-
-                continue
-
-            for opt_type in (
-                "CE",
-                "PE",
+        with self._state_lock:
+            if (
+                atm == self.current_atm
+                and self.token_states
             ):
 
-                token_info = (
-                    strike_tokens.get(
-                        opt_type
+                self.last_strike_recompute_ts = now
+
+                return
+
+            target_strikes = (
+                get_target_strikes(
+                    spot,
+                    settings.STRIKE_STEP,
+                    settings.STRIKE_COUNT,
+                )
+            )
+
+            new_states = {}
+
+            for strike in target_strikes:
+
+                strike_tokens = (
+                    self.strikes_map.get(
+                        strike
                     )
                 )
 
-                if not token_info:
+                if not strike_tokens:
 
                     logger.warning(
-                        "No %s token for strike=%s",
-                        opt_type,
+                        "No instrument found "
+                        "for strike=%s",
                         strike,
                     )
 
                     continue
 
-                token = str(
-                    token_info["token"]
-                )
+                for opt_type in (
+                    "CE",
+                    "PE",
+                ):
 
-                existing = (
-                    self.token_states.get(
-                        token
+                    token_info = (
+                        strike_tokens.get(
+                            opt_type
+                        )
                     )
-                )
 
-                new_states[token] = (
-                    existing
-                    or TokenState(
-                        strike,
-                        opt_type,
-                        token,
+                    if not token_info:
+
+                        logger.warning(
+                            "No %s token for strike=%s",
+                            opt_type,
+                            strike,
+                        )
+
+                        continue
+
+                    token = str(
+                        token_info["token"]
                     )
-                )
 
-        self.token_states = new_states
+                    existing = (
+                        self.token_states.get(
+                            token
+                        )
+                    )
 
-        self.current_atm = atm
+                    if existing is None:
+                        key = (strike, opt_type)
+                        cached_hist = self.contract_history_map.get(key)
+                        cached_open = self.day_open_oi_map.get(key)
+                        cached_peak = self.peak_day_oi_map.get(key)
+                        existing = TokenState(
+                            strike,
+                            opt_type,
+                            token,
+                            history=cached_hist if cached_hist is not None else deque(),
+                            day_open_date=cached_open[0] if cached_open is not None else None,
+                            day_open_oi=cached_open[1] if cached_open is not None else None,
+                            peak_day_oi=(
+                                cached_peak[1]
+                                if cached_peak is not None
+                                else (cached_open[1] if cached_open is not None else None)
+                            ),
+                        )
 
-        self.last_strike_recompute_ts = now
+                    new_states[token] = existing
+
+            self.token_states = new_states
+
+            self.current_atm = atm
+
+            self.last_strike_recompute_ts = now
+            recomputed_spot = self.current_spot
 
         logger.info(
             "Strikes recomputed. "
@@ -1323,7 +2865,7 @@ class OiFeedEngine:
             "spot=%s "
             "tracked_tokens=%d",
             atm,
-            self.current_spot,
+            recomputed_spot,
             len(new_states),
         )
 
@@ -1342,53 +2884,101 @@ class OiFeedEngine:
 
     async def _poll_once(self):
 
-        if not self.token_states:
-            return
+        with self._state_lock:
+            if not self.token_states:
+                return
 
-        tokens = list(
-            self.token_states.keys()
-        )
+            tokens = list(
+                self.token_states.keys()
+            )
 
         loop = asyncio.get_running_loop()
 
         # ----------------------------------------------------
-        # Polling fallback for NIFTY spot.
+        # Polling fallback & self-healing for NIFTY spot.
         #
         # WebSocket remains the primary tick source.
+        # If the Spot token (99926000) goes silent for > 5.0s,
+        # fetch live Spot LTP via REST and resubscribe WS.
         # ----------------------------------------------------
 
-        try:
+        poll_now = time.time()
+        with self._state_lock:
+            spot_age = (
+                poll_now - self.last_spot_tick_ts
+                if self.last_spot_tick_ts > 0.0
+                else None
+            )
+            spot_stale = (
+                self.last_spot_tick_ts <= 0.0
+                or (poll_now - self.last_spot_tick_ts) > 5.0
+            )
+            should_resubscribe = (
+                spot_stale
+                and self.websocket is not None
+                and self.websocket_connected
+            )
 
-            spot = (
+        if spot_stale:
+            if spot_age is not None:
+                logger.warning(
+                    "NIFTY Spot WebSocket silent for %.2fs (>5.0s); "
+                    "fetching REST LTP and resubscribing token %s.",
+                    spot_age,
+                    getattr(settings, "NIFTY_INDEX_TOKEN", "99926000"),
+                )
+
+            try:
+
+                spot = (
+                    await loop.run_in_executor(
+                        None,
+                        get_current_nifty_price,
+                        self.smart_api,
+                    )
+                )
+
+                fresh_spot = float(spot)
+                if not math.isfinite(fresh_spot) or fresh_spot <= 0.0:
+                    raise ValueError(f"Invalid NIFTY spot price: {spot!r}")
+
+                fetch_ts = time.time()
+                with self._state_lock:
+                    # Guard against an in-flight REST response overwriting a
+                    # live WebSocket Spot tick that arrived within 2.5s.
+                    if (
+                        self.last_spot_tick_ts <= 0.0
+                        or (fetch_ts - self.last_spot_tick_ts) > 2.5
+                    ):
+                        self.current_spot = fresh_spot
+                        self.last_spot_tick_ts = fetch_ts
+
+                        self._add_spot_history(
+                            fetch_ts,
+                            self.current_spot,
+                        )
+                    poll_spot = self.current_spot
+
+                logger.debug(
+                    "NIFTY POLL FALLBACK | spot=%s",
+                    poll_spot,
+                )
+
+            except Exception as exc:
+
+                logger.warning(
+                    "Unable to fetch live NIFTY spot: %s",
+                    exc,
+                )
+
+                with self._state_lock:
+                    spot = self.current_spot
+
+            if should_resubscribe:
                 await loop.run_in_executor(
                     None,
-                    get_current_nifty_price,
-                    self.smart_api,
+                    self._subscribe_websocket_tokens,
                 )
-            )
-
-            self.current_spot = float(
-                spot
-            )
-
-            self._add_spot_history(
-                time.time(),
-                self.current_spot,
-            )
-
-            logger.debug(
-                "NIFTY POLL FALLBACK | spot=%s",
-                self.current_spot,
-            )
-
-        except Exception as exc:
-
-            logger.warning(
-                "Unable to fetch live NIFTY spot: %s",
-                exc,
-            )
-
-            spot = self.current_spot
 
         # ----------------------------------------------------
         # Poll option market data.
@@ -1448,74 +3038,99 @@ class OiFeedEngine:
 
         now = time.time()
 
-        for row in fetched:
+        with self._state_lock:
+            ws_fresh = (
+                self.last_ws_option_tick_ts > 0.0
+                and (now - self.last_ws_option_tick_ts) < 10.0
+            )
+            ws_age = now - self.last_ws_option_tick_ts
 
-            token = (
-                row.get("symbolToken")
-                or row.get("symboltoken")
+        if ws_fresh:
+            logger.debug(
+                "Global WS fresh (age=%.2fs < 10s); only updating tokens with no history or no per-token WS tick.",
+                ws_age,
             )
 
-            if token is None:
-                continue
+        with self._state_lock:
+            for row in fetched:
 
-            token = str(token)
-
-            state = (
-                self.token_states.get(
-                    token
+                token = (
+                    row.get("symbolToken")
+                    or row.get("symboltoken")
                 )
-            )
 
-            if state is None:
-                continue
-
-            ltp = _extract_ltp(
-                row
-            )
-
-            oi = _extract_oi(
-                row
-            )
-
-            volume = _extract_volume(
-                row
-            )
-
-            if ltp is None:
-                continue
-
-            if oi is None:
-
-                if state.history:
-                    oi = state.history[-1].oi
-                else:
+                if token is None:
                     continue
 
-            if volume is None:
+                token = str(token)
 
-                if state.history:
-                    volume = state.history[-1].volume
-                else:
-                    volume = 0.0
+                state = (
+                    self.token_states.get(
+                        token
+                    )
+                )
 
-            # ------------------------------------------------
-            # IMPORTANT:
-            #
-            # Don't add duplicate poll data if a WebSocket
-            # tick has already arrived very recently.
-            # ------------------------------------------------
+                if state is None:
+                    continue
 
-            state.add(
-                Snapshot(
-                    ts=now,
-                    ltp=ltp,
-                    oi=oi,
-                    volume=volume,
-                ),
-                settings.HISTORY_RETENTION_SECONDS,
-            )
+                # When global WS is fresh, skip only if this token has history
+                # AND its own WS tick is under 10s old (silent tokens refresh via REST).
+                if (
+                    ws_fresh
+                    and state.history
+                    and state.last_ws_tick_ts > 0.0
+                    and (now - state.last_ws_tick_ts) < 10.0
+                ):
+                    continue
 
-        self._update_data_readiness()
+                # Never overwrite a fresher per-token WebSocket tick backward.
+                if (
+                    state.last_ws_tick_ts > 0.0
+                    and (time.time() - state.last_ws_tick_ts) < 2.5
+                ):
+                    continue
+
+                ltp = _extract_ltp(
+                    row
+                )
+
+                oi = _extract_oi(
+                    row
+                )
+
+                volume = _extract_volume(
+                    row
+                )
+
+                if ltp is None:
+                    continue
+
+                if oi is None:
+
+                    if state.history:
+                        oi = state.history[-1].oi
+                    else:
+                        continue
+
+                if volume is None:
+
+                    if state.history:
+                        volume = state.history[-1].volume
+                    else:
+                        volume = 0.0
+
+                self._record_option_snapshot(
+                    state,
+                    Snapshot(
+                        ts=now,
+                        ltp=ltp,
+                        oi=oi,
+                        volume=volume,
+                    ),
+                )
+
+        with self._state_lock:
+            self._update_data_readiness()
 
         # Polling snapshot remains as a fallback.
         await manager.broadcast(
@@ -1596,6 +3211,30 @@ class OiFeedEngine:
                 await self._ensure_login()
 
             # ------------------------------------------------
+            # Automatic WebSocket reconnect with backoff (2s -> 30s)
+            # ------------------------------------------------
+
+            if (
+                not self.websocket_connected
+                and not self._stop.is_set()
+                and not is_market_closed()
+            ):
+                now_reconnect = time.monotonic()
+                if now_reconnect >= self._next_ws_reconnect_ts:
+                    backoff = self._ws_reconnect_backoff
+                    self._next_ws_reconnect_ts = now_reconnect + backoff
+                    self._ws_reconnect_backoff = min(30.0, backoff * 2.0)
+                    logger.warning(
+                        "SmartWebSocketV2 disconnected during market session; "
+                        "attempting reconnect (next backoff=%.1fs).",
+                        self._ws_reconnect_backoff,
+                    )
+                    if self.websocket is not None:
+                        await self._start_websocket()
+                    else:
+                        await self._ensure_login()
+
+            # ------------------------------------------------
             # Recalculate ATM / strikes
             # ------------------------------------------------
 
@@ -1607,14 +3246,24 @@ class OiFeedEngine:
 
             await self._poll_once()
 
+            if time.time() - self.last_cache_save_ts >= CACHE_SAVE_INTERVAL_SECONDS:
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self._save_session_cache)
+                self.last_cache_save_ts = time.time()
+
             elapsed = (
                 time.time()
                 - loop_start
             )
 
+            poll_interval = (
+                30.0
+                if is_market_closed()
+                else settings.POLL_INTERVAL_SECONDS
+            )
             sleep_for = max(
                 0.0,
-                settings.POLL_INTERVAL_SECONDS
+                poll_interval
                 - elapsed,
             )
 
@@ -1633,7 +3282,17 @@ class OiFeedEngine:
     # START
     # ========================================================
 
+    async def _run_backfill_background(self) -> None:
+        try:
+            await asyncio.to_thread(self._backfill_intraday_history_sync)
+            self._save_session_cache()
+            self.last_cache_save_ts = time.time()
+        except Exception as exc:
+            logger.warning("Background historical backfill failed: %s", exc)
+
     async def start(self):
+
+        self._load_session_cache()
 
         await self._ensure_login()
 
@@ -1645,6 +3304,13 @@ class OiFeedEngine:
 
         await self._recompute_strikes(
             force=True
+        )
+
+        self._save_session_cache()
+        self.last_cache_save_ts = time.time()
+
+        asyncio.create_task(
+            self._run_backfill_background()
         )
 
         asyncio.create_task(
@@ -1663,6 +3329,15 @@ class OiFeedEngine:
     def stop(self):
 
         self._stop.set()
+        with self._broadcast_lock:
+            if self._broadcast_timer is not None:
+                self._broadcast_timer.cancel()
+                self._broadcast_timer = None
+        with self._fast_tick_lock:
+            if self._fast_tick_timer is not None:
+                self._fast_tick_timer.cancel()
+                self._fast_tick_timer = None
+        self._save_session_cache()
 
         try:
 

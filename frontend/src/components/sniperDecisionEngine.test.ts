@@ -523,4 +523,168 @@ entryLow: 995,
         expect(result.score).toBeGreaterThanOrEqual(0);
         expect(result.score).toBeLessThanOrEqual(100);
     });
+
+    it("gates TRADE_READY when Dual-VWAP confirmation is WAITING and appends missing leg to reason", () => {
+        const result = calculateSniperDecision(
+            baseInput({
+                dualVwapConfirmation: {
+                    status: "WAITING",
+                    spotConfirmed: true,
+                    optionConfirmed: false,
+                    spotReason: "Spot confirmed",
+                    optionReason: "NIFTY 25650 CE LTP 110.00 <= 10M VWAP 115.00",
+                    missingLeg: "OPTION",
+                    reason: "Missing Option VWAP leg",
+                    ema20: 25640,
+                    ema20Slope: 2.5,
+                    adx: 24.5,
+                    regime: "TRENDING",
+                    candidateContract: "NIFTY 25650 CE",
+                    candidateVwapStatus: "Below",
+                    candidateVolumeRatio: 1.3,
+                },
+            })
+        );
+
+        expect(result.state).toBe("WAIT");
+        expect(result.triggerReady).toBe(false);
+        expect(result.reason).toContain("Missing Option VWAP confirmation");
+        const factor = result.factors.find((f) => f.key === "DUAL_VWAP");
+        expect(factor).toBeDefined();
+        expect(factor?.label).toBe("Dual-VWAP confirmation");
+        expect(factor?.status).toBe("WAITING");
+    });
+
+    it("gates TRADE_READY when ATM Straddle is DECAYING and blocked", () => {
+        const result = calculateSniperDecision(
+            baseInput({
+                dualVwapConfirmation: {
+                    status: "PASS",
+                    spotConfirmed: true,
+                    optionConfirmed: true,
+                    spotReason: "Spot confirmed",
+                    optionReason: "Option confirmed",
+                    missingLeg: "NONE",
+                    reason: "Dual-VWAP PASS",
+                    ema20: 25640,
+                    ema20Slope: 2.5,
+                    adx: 26.0,
+                    regime: "TRENDING",
+                    candidateContract: "NIFTY 25650 CE",
+                    candidateVwapStatus: "Above",
+                    candidateVolumeRatio: 1.5,
+                },
+                straddleMonitor: {
+                    atmStrike: 25650,
+                    combinedAtmPremium: 205,
+                    ceLtp: 105,
+                    peLtp: 100,
+                    straddleState: "DECAYING",
+                    netChange: -5.5,
+                    pctChange: -2.61,
+                    referencePremium: 210.5,
+                    ma5Bar: 211,
+                    last5mClose: 210.5,
+                    blockEnabled: true,
+                    isBlocked: true,
+                    reason: "ATM Straddle DECAYING",
+                },
+            })
+        );
+
+        expect(result.state).toBe("WAIT");
+        expect(result.triggerReady).toBe(false);
+        expect(result.reason).toContain("ATM Straddle is DECAYING");
+        expect(result.reason).not.toContain("| Blocked:");
+    });
+
+    it("allows TRADE_READY when Dual-VWAP is PASS and ATM Straddle is EXPANDING", () => {
+        const result = calculateSniperDecision(
+            baseInput({
+                dualVwapConfirmation: {
+                    status: "PASS",
+                    spotConfirmed: true,
+                    optionConfirmed: true,
+                    spotReason: "Spot confirmed",
+                    optionReason: "Option confirmed",
+                    missingLeg: "NONE",
+                    reason: "Dual-VWAP PASS",
+                    ema20: 25640,
+                    ema20Slope: 2.5,
+                    adx: 26.0,
+                    regime: "TRENDING",
+                    candidateContract: "NIFTY 25650 CE",
+                    candidateVwapStatus: "Above",
+                    candidateVolumeRatio: 1.5,
+                },
+                straddleMonitor: {
+                    atmStrike: 25650,
+                    combinedAtmPremium: 220,
+                    ceLtp: 120,
+                    peLtp: 100,
+                    straddleState: "EXPANDING",
+                    netChange: 8.0,
+                    pctChange: 3.77,
+                    referencePremium: 212.0,
+                    ma5Bar: 211,
+                    last5mClose: 212.0,
+                    blockEnabled: true,
+                    isBlocked: false,
+                    reason: "ATM Straddle EXPANDING",
+                },
+            })
+        );
+
+        expect(result.state).toBe("TRADE_READY");
+        expect(result.triggerReady).toBe(true);
+        const factor = result.factors.find((f) => f.key === "DUAL_VWAP");
+        expect(factor?.status).toBe("PASS");
+    });
+
+    it("gates TRADE_READY when persistenceConfirmed is false", () => {
+        const result = calculateSniperDecision(
+            baseInput({
+                persistenceConfirmed: false,
+            })
+        );
+
+        expect(result.state).toBe("WAIT");
+        expect(result.triggerReady).toBe(false);
+        expect(result.reason).toContain("persistence");
+        const factor = result.factors.find((f) => f.key === "SIGNAL_PERSISTENCE");
+        expect(factor?.status).toBe("WAITING");
+    });
+
+    it("gates TRADE_READY when entryCutoffBlocked is true (after 15:10 IST)", () => {
+        const result = calculateSniperDecision(
+            baseInput({
+                entryCutoffBlocked: true,
+            })
+        );
+
+        expect(result.state).toBe("WAIT");
+        expect(result.triggerReady).toBe(false);
+        expect(result.reason).toContain("15:10 IST");
+        expect(result.reason).not.toContain("| Blocked:");
+        const cutoffFactor = result.factors.find((f) => f.key === "SESSION_CUTOFF");
+        expect(cutoffFactor?.label).toBe("Session window");
+        expect(cutoffFactor?.status).toBe("FAIL");
+    });
+
+    it("adds PASS Session window factor before 15:10 IST and deduplicates persistence/straddle block text", () => {
+        const resPass = calculateSniperDecision(
+            baseInput({
+                entryCutoffBlocked: false,
+            })
+        );
+        const cutoffPass = resPass.factors.find((f) => f.key === "SESSION_CUTOFF");
+        expect(cutoffPass?.status).toBe("PASS");
+
+        const resPersist = calculateSniperDecision(
+            baseInput({
+                persistenceConfirmed: false,
+            })
+        );
+        expect(resPersist.reason).not.toContain("| Blocked:");
+    });
 });

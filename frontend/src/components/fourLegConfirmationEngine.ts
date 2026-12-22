@@ -105,21 +105,37 @@ function signalDirection(
   return 0;
 }
 
+export type CoreTargetBias = "BULLISH" | "BEARISH" | "NEUTRAL";
+
+function getCompanionStrike(
+  atmStrike: number | null,
+  targetBias: CoreTargetBias = "NEUTRAL"
+): number | null {
+  if (atmStrike === null) {
+    return null;
+  }
+  return targetBias === "BEARISH" ? atmStrike + 100 : atmStrike - 100;
+}
+
 function getCoreRows(
   rows: OiRow[],
-  atmStrike: number | null
+  atmStrike: number | null,
+  targetBias: CoreTargetBias = "NEUTRAL"
 ): OiRow[] {
 
-  if (atmStrike === null) {
+  const companionStrike =
+    getCompanionStrike(
+      atmStrike,
+      targetBias
+    );
+
+  if (atmStrike === null || companionStrike === null) {
     return [];
   }
 
-  const lowerStrike =
-    atmStrike - 100;
-
   const required = new Set([
-    `${lowerStrike}:CE`,
-    `${lowerStrike}:PE`,
+    `${companionStrike}:CE`,
+    `${companionStrike}:PE`,
     `${atmStrike}:CE`,
     `${atmStrike}:PE`,
   ]);
@@ -171,26 +187,54 @@ function classifyTimeframe(
     };
   }
 
-  if (
-    bullish === totalLegs &&
-    totalLegs === 4
-  ) {
-    return {
-      direction: "BULLISH",
-      confirmedLegs: bullish,
-      totalLegs,
-    };
-  }
+  if (timeframe === "oneMin") {
+    // 1M permits at least 3/4 aligned legs with zero opposing legs so a single
+    // neutral OTM 1M tick does not reset stability during an established trend.
+    if (
+      totalLegs === 4 &&
+      bullish >= 3 &&
+      bearish === 0
+    ) {
+      return {
+        direction: "BULLISH",
+        confirmedLegs: bullish,
+        totalLegs,
+      };
+    }
 
-  if (
-    bearish === totalLegs &&
-    totalLegs === 4
-  ) {
-    return {
-      direction: "BEARISH",
-      confirmedLegs: bearish,
-      totalLegs,
-    };
+    if (
+      totalLegs === 4 &&
+      bearish >= 3 &&
+      bullish === 0
+    ) {
+      return {
+        direction: "BEARISH",
+        confirmedLegs: bearish,
+        totalLegs,
+      };
+    }
+  } else {
+    if (
+      bullish === totalLegs &&
+      totalLegs === 4
+    ) {
+      return {
+        direction: "BULLISH",
+        confirmedLegs: bullish,
+        totalLegs,
+      };
+    }
+
+    if (
+      bearish === totalLegs &&
+      totalLegs === 4
+    ) {
+      return {
+        direction: "BEARISH",
+        confirmedLegs: bearish,
+        totalLegs,
+      };
+    }
   }
 
   if (
@@ -218,21 +262,24 @@ function classifyTimeframe(
 
 export function calculateFourLegConfirmation(
   rows: OiRow[],
-  atmStrike: number | null
+  atmStrike: number | null,
+  targetBias: CoreTargetBias = "NEUTRAL"
 ): FourLegConfirmationResult {
 
   const coreRows =
     getCoreRows(
       rows,
-      atmStrike
+      atmStrike,
+      targetBias
     );
 
   const lowerStrike =
-    atmStrike !== null
-      ? atmStrike - 100
-      : null;
+    getCompanionStrike(
+      atmStrike,
+      targetBias
+    );
 
-  const premiumMetrics = calculateFourLegPremiumDelta(rows, atmStrike);
+  const premiumMetrics = calculateFourLegPremiumDelta(rows, atmStrike, targetBias);
 
   let bullishLegs = 0;
   let bearishLegs = 0;

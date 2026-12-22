@@ -57,15 +57,62 @@ class Settings:
     # ---------------------------------------------------------
     # Historical snapshots
     # ---------------------------------------------------------
-    # Must cover the 5-minute calculation window.
-    HISTORY_RETENTION_SECONDS = int(
-        os.getenv("HISTORY_RETENTION_SECONDS", "1200")
+    # Must cover at least 40 minutes for 15M delta OI, 20 EMA / 14 ADX bars, and 5M straddle bars.
+    HISTORY_RETENTION_SECONDS = max(
+        2400,
+        int(os.getenv("HISTORY_RETENTION_SECONDS", "2400")),
+    )
+
+    # 15-minute OI delta comparison window.
+    DELTA_OI_15M_SECONDS = int(
+        os.getenv("DELTA_OI_15M_SECONDS", "900")
     )
 
     # Rolling option VWAP uses incremental traded volume from the
     # Angel One FULL-mode feed. Retention must remain longer than this window.
     OPTION_VWAP_WINDOW_SECONDS = int(
         os.getenv("OPTION_VWAP_WINDOW_SECONDS", "600")
+    )
+
+    # ---------------------------------------------------------
+    # Dual-VWAP & ATM Straddle Chop Filter
+    # ---------------------------------------------------------
+    SPOT_EMA_PERIOD = int(
+        os.getenv("SPOT_EMA_PERIOD", "20")
+    )
+
+    SPOT_ADX_PERIOD = int(
+        os.getenv("SPOT_ADX_PERIOD", "14")
+    )
+
+    SPOT_ADX_MIN = float(
+        os.getenv("SPOT_ADX_MIN", "18.0")
+    )
+
+    OPTION_MIN_RVOL_RATIO = float(
+        os.getenv("OPTION_MIN_RVOL_RATIO", "1.0")
+    )
+
+    STRADDLE_DECAY_BLOCK_ENABLED = (
+        os.getenv("STRADDLE_DECAY_BLOCK_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+
+    # ---------------------------------------------------------
+    # Strike Selection & Risk Sizing (Upgrade 5)
+    # ---------------------------------------------------------
+    NIFTY_LOT_SIZE = int(
+        os.getenv("NIFTY_LOT_SIZE", "65")
+    )
+
+    DEFAULT_LOTS = int(
+        os.getenv("DEFAULT_LOTS", "1")
+    )
+
+    MAX_OPTION_SL_PCT = float(
+        os.getenv("MAX_OPTION_SL_PCT", "0.15")
     )
 
     # ---------------------------------------------------------

@@ -4,9 +4,15 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("oi_app.signal_engine")
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+ORB_START_TIME = dt_time(9, 15)
+ORB_END_TIME = dt_time(9, 30)
+ENTRY_CUTOFF_TIME = dt_time(15, 10)
 
 
 # ============================================================
@@ -57,7 +63,7 @@ class SignalEngineConfig:
     WINDOW_5M_SECONDS: float = 300.0
 
     # Historical lookback for baseline calculations
-    RVOL_LOOKBACK_SECONDS: float = 300.0
+    RVOL_LOOKBACK_SECONDS: float = 900.0
     STALE_DATA_THRESHOLD_SECONDS: float = 120.0
 
     # --------------------------------------------------------
@@ -107,6 +113,17 @@ class SignalEngineConfig:
     STRIKE_WEIGHT_STEP_1: float = 2.0  # ATM ± 50
     STRIKE_WEIGHT_STEP_2: float = 1.5  # ATM ± 100
     STRIKE_WEIGHT_STEP_3: float = 1.0  # ATM ± 150
+
+    # Dual-VWAP & Straddle Decay Chop Filter
+    SPOT_EMA_PERIOD: int = 20
+    SPOT_ADX_PERIOD: int = 14
+    SPOT_ADX_MIN: float = 18.0
+    OPTION_MIN_RVOL_RATIO: float = 1.0
+    STRIKE_STEP: int = 50
+    STRADDLE_DECAY_BLOCK_ENABLED: bool = True
+    NIFTY_LOT_SIZE: int = 65
+    DEFAULT_LOTS: int = 1
+    MAX_OPTION_SL_PCT: float = 0.15
 
 
 DEFAULT_CONFIG = SignalEngineConfig()
@@ -164,6 +181,13 @@ class MarketSignalResult:
     relativeVolume: Dict[str, Any]
     reason: str
     breakdown: Dict[str, float]
+    dualVwapConfirmation: Dict[str, Any] = field(default_factory=dict)
+    straddleMonitor: Dict[str, Any] = field(default_factory=dict)
+    recommendedContract: Optional[Dict[str, Any]] = None
+    orbHigh: Optional[float] = None
+    orbLow: Optional[float] = None
+    orbStatus: str = "FORMING"
+    preBreakoutCoil: bool = False
 
 
 # ============================================================
@@ -253,8 +277,8 @@ def calculate_spot_metric(
         )
 
     latest = snaps[-1]
-    latest_price = getattr(latest, "price", getattr(latest, "ltp", None))
-    latest_ts = getattr(latest, "ts", getattr(latest, "timestamp", None))
+    latest_price = _safe_float(getattr(latest, "price", getattr(latest, "ltp", None)))
+    latest_ts = _safe_float(getattr(latest, "ts", getattr(latest, "timestamp", None)))
 
     if latest_price is None or latest_ts is None:
         return SpotTimeframeMetric(
@@ -281,8 +305,8 @@ def calculate_spot_metric(
             is_ready=False,
         )
 
-    prior_price = getattr(prior, "price", getattr(prior, "ltp", None))
-    prior_ts = getattr(prior, "ts", getattr(prior, "timestamp", None))
+    prior_price = _safe_float(getattr(prior, "price", getattr(prior, "ltp", None)))
+    prior_ts = _safe_float(getattr(prior, "ts", getattr(prior, "timestamp", None)))
 
     if prior_price is None or prior_ts is None:
         return SpotTimeframeMetric(
@@ -385,6 +409,30 @@ def calculate_contract_oi_metrics(
     oi_change_1m = latest_oi - prior_oi_1m
     oi_change_pct = round((oi_change_1m / prior_oi_1m) * 100, 3) if prior_oi_1m > 0 else 0.0
 
+    # 5-minute OI change with up to 480s (8m) backward fallback when OI == 0
+    # between exchange OI broadcast intervals (price remains strictly anchored to 300s).
+    prior_5m = _find_snapshot_near_time(snaps, config.WINDOW_5M_SECONDS, latest_ts)
+    if prior_5m is None or prior_5m is latest:
+        prior_5m = snaps[0]
+    prior_oi_5m_val = _safe_float(getattr(prior_5m, "oi", None))
+    prior_oi_5m = prior_oi_5m_val if prior_oi_5m_val is not None else latest_oi
+    oi_chg_5m = latest_oi - prior_oi_5m
+    if oi_chg_5m == 0.0 and len(snaps) >= 2:
+        prior_5m_ts = _safe_float(getattr(prior_5m, "ts", None))
+        fallback_cutoff_5m = latest_ts - 480.0
+        for candidate in reversed(snaps):
+            if candidate is latest:
+                continue
+            cand_ts = _safe_float(getattr(candidate, "ts", None))
+            if cand_ts is not None and cand_ts < fallback_cutoff_5m:
+                break
+            if prior_5m_ts is not None and cand_ts is not None and cand_ts > prior_5m_ts:
+                continue
+            cand_oi = _safe_float(getattr(candidate, "oi", None))
+            if cand_oi is not None and cand_oi != latest_oi:
+                oi_chg_5m = latest_oi - cand_oi
+                break
+
     # Acceleration: compare recent 30s rate vs preceding 30s rate
     mid_snap = _find_snapshot_near_time(snaps, 30.0, latest_ts)
     early_snap = _find_snapshot_near_time(snaps, 60.0, latest_ts)
@@ -457,6 +505,7 @@ def calculate_contract_oi_metrics(
 
     return {
         "oiChange": round(oi_change_1m, 2),
+        "oiChange5m": round(oi_chg_5m, 2),
         "oiChangePct": oi_change_pct,
         "oiAcceleration": oi_accel,
         "oiTrend": trend,
@@ -473,7 +522,7 @@ def calculate_contract_oi_metrics(
 def calculate_relative_volume(
     history: Any,
     window_seconds: float = 60.0,
-    lookback_seconds: float = 300.0,
+    lookback_seconds: float = 900.0,
     config: SignalEngineConfig = DEFAULT_CONFIG,
 ) -> RelativeVolumeMetric:
     """
@@ -511,34 +560,59 @@ def calculate_relative_volume(
     if prior is None or prior is latest:
         prior = snaps[0]
 
-    prior_vol = _safe_float(getattr(prior, "volume", None)) or latest_vol
-    current_incremental = max(0.0, latest_vol - prior_vol)
+    prior_vol = _safe_float(getattr(prior, "volume", None))
+    prior_ts = _safe_float(getattr(prior, "ts", None))
+    if prior_vol is None:
+        prior_vol = latest_vol
 
+    if latest_vol < prior_vol:
+        current_incremental = 0.0
+    else:
+        elapsed_curr = (latest_ts - prior_ts) if prior_ts is not None else window_seconds
+        scale_curr = max(1.0, elapsed_curr / max(1.0, window_seconds))
+        current_incremental = (latest_vol - prior_vol) / scale_curr
+
+    # Build non-overlapping per-minute incremental volume deltas over lookback_seconds.
+    # Excludes zero/negative deltas (warmup gaps / volume resets).
     cutoff_ts = latest_ts - lookback_seconds
-    historical_windows: List[float] = []
-
-    for i in range(1, len(snaps) - 1):
-        s_curr = snaps[i]
-        s_curr_ts = _safe_float(getattr(s_curr, "ts", None))
-        s_curr_vol = _safe_float(getattr(s_curr, "volume", None))
-
-        if s_curr_ts is None or s_curr_vol is None or s_curr_ts < cutoff_ts:
+    bucket_last: Dict[int, Tuple[float, float]] = {}
+    for s in snaps[:-1]:
+        s_ts = _safe_float(getattr(s, "ts", None))
+        s_vol = _safe_float(getattr(s, "volume", None))
+        if s_ts is None or s_vol is None or s_ts < cutoff_ts - window_seconds:
             continue
+        b_idx = int(s_ts // max(1.0, window_seconds))
+        prev_b = bucket_last.get(b_idx)
+        if prev_b is None or s_ts >= prev_b[0]:
+            bucket_last[b_idx] = (s_ts, s_vol)
 
-        s_prev = _find_snapshot_near_time(snaps[:i], window_seconds, s_curr_ts)
-        if s_prev is not None:
-            s_prev_vol = _safe_float(getattr(s_prev, "volume", None))
-            if s_prev_vol is not None:
-                inc = max(0.0, s_curr_vol - s_prev_vol)
-                if inc > 0:
-                    historical_windows.append(inc)
+    historical_windows: List[float] = []
+    sorted_buckets = sorted(bucket_last.items(), key=lambda kv: kv[0])
+    for idx in range(1, len(sorted_buckets)):
+        prev_ts, prev_vol = sorted_buckets[idx - 1][1]
+        curr_ts, curr_vol = sorted_buckets[idx][1]
+        if curr_ts < cutoff_ts or curr_vol <= prev_vol:
+            continue
+        dt_s = curr_ts - prev_ts
+        if dt_s <= 0.0:
+            continue
+        rate = (curr_vol - prev_vol) / max(1.0, dt_s / max(1.0, window_seconds))
+        if rate > 0.0:
+            historical_windows.append(rate)
 
-    if historical_windows:
-        baseline = sum(historical_windows) / len(historical_windows)
+    if len(historical_windows) >= 3:
+        # Use median so isolated backfill/gap transition spikes cannot blow up the baseline.
+        sorted_hw = sorted(historical_windows)
+        mid = len(sorted_hw) // 2
+        if len(sorted_hw) % 2 == 1:
+            baseline = sorted_hw[mid]
+        else:
+            baseline = (sorted_hw[mid - 1] + sorted_hw[mid]) / 2.0
     else:
         baseline = current_incremental if current_incremental > 0 else 1.0
 
-    ratio = round(current_incremental / baseline, 2) if baseline > 0 else 1.0
+    raw_ratio = (current_incremental / baseline) if baseline > 0 else 1.0
+    ratio = round(min(10.0, raw_ratio), 2)
 
     if ratio < config.RVOL_LOW_THRESHOLD:
         level = RVOL_LOW
@@ -647,7 +721,17 @@ def evaluate_aggregate_oi_flow(
 
         snaps = list(state.history)
         if len(snaps) >= 2:
-            price_chg = (snaps[-1].ltp - snaps[0].ltp) if hasattr(snaps[0], "ltp") else 0.0
+            last_ltp = _safe_float(getattr(snaps[-1], "ltp", None))
+            latest_ts = _safe_float(getattr(snaps[-1], "ts", None))
+            prior_1m = (
+                _find_snapshot_near_time(snaps, config.WINDOW_1M_SECONDS, latest_ts)
+                if latest_ts is not None
+                else None
+            )
+            if prior_1m is None or prior_1m is snaps[-1]:
+                prior_1m = snaps[0]
+            prior_ltp = _safe_float(getattr(prior_1m, "ltp", None))
+            price_chg = (last_ltp - prior_ltp) if (last_ltp is not None and prior_ltp is not None) else 0.0
         else:
             price_chg = 0.0
 
@@ -778,6 +862,7 @@ def determine_alignment_and_direction(
     execution1m: SpotTimeframeMetric,
     oi_flow: OiFlowMetric,
     rvol: RelativeVolumeMetric,
+    structure15m: Optional[SpotTimeframeMetric] = None,
 ) -> Tuple[str, str, str]:
     """
     Synthesizes 5M, 3M, 1M, OI, and RVOL to determine:
@@ -812,8 +897,14 @@ def determine_alignment_and_direction(
             direction = DIRECTION_BEARISH
         bias = BIAS_BEARISH
 
-    # 3. Early Breakout: 5M neutral/developing, but 3M impulse and 1M execution active
-    elif (s5 in (BIAS_NEUTRAL, BIAS_BULLISH)) and i3 == BIAS_BULLISH and e1 == BIAS_BULLISH:
+    # 3. Early Breakout: 5M neutral/developing, but 3M impulse and 1M execution active.
+    # Do not flip opposite to an active 15M directional trend.
+    elif (
+        (s5 in (BIAS_NEUTRAL, BIAS_BULLISH))
+        and i3 == BIAS_BULLISH
+        and e1 == BIAS_BULLISH
+        and (structure15m is None or structure15m.direction != BIAS_BEARISH)
+    ):
         alignment = "EARLY_BREAKOUT"
         if oi_flow.acceleration == OI_TREND_ACCELERATING or rvol.level in (RVOL_ELEVATED, RVOL_STRONG, RVOL_EXCEPTIONAL):
             direction = DIRECTION_EARLY_BULLISH
@@ -821,7 +912,12 @@ def determine_alignment_and_direction(
             direction = DIRECTION_BULLISH
         bias = BIAS_BULLISH
 
-    elif (s5 in (BIAS_NEUTRAL, BIAS_BEARISH)) and i3 == BIAS_BEARISH and e1 == BIAS_BEARISH:
+    elif (
+        (s5 in (BIAS_NEUTRAL, BIAS_BEARISH))
+        and i3 == BIAS_BEARISH
+        and e1 == BIAS_BEARISH
+        and (structure15m is None or structure15m.direction != BIAS_BULLISH)
+    ):
         alignment = "EARLY_BREAKOUT"
         if oi_flow.acceleration == OI_TREND_ACCELERATING or rvol.level in (RVOL_ELEVATED, RVOL_STRONG, RVOL_EXCEPTIONAL):
             direction = DIRECTION_EARLY_BEARISH
@@ -830,12 +926,22 @@ def determine_alignment_and_direction(
         bias = BIAS_BEARISH
 
     # 4. Developing Setup: 3M Strong Impulse starting while 1M confirms or OI flow confirms (5M neutral)
-    elif s5 == BIAS_NEUTRAL and i3 == BIAS_BULLISH and (e1 == BIAS_BULLISH or oi_flow.bias == BIAS_BULLISH):
+    elif (
+        s5 == BIAS_NEUTRAL
+        and i3 == BIAS_BULLISH
+        and (e1 == BIAS_BULLISH or oi_flow.bias == BIAS_BULLISH)
+        and (structure15m is None or structure15m.direction != BIAS_BEARISH)
+    ):
         alignment = "DEVELOPING_SETUP"
         direction = DIRECTION_EARLY_BULLISH
         bias = BIAS_BULLISH
 
-    elif s5 == BIAS_NEUTRAL and i3 == BIAS_BEARISH and (e1 == BIAS_BEARISH or oi_flow.bias == BIAS_BEARISH):
+    elif (
+        s5 == BIAS_NEUTRAL
+        and i3 == BIAS_BEARISH
+        and (e1 == BIAS_BEARISH or oi_flow.bias == BIAS_BEARISH)
+        and (structure15m is None or structure15m.direction != BIAS_BULLISH)
+    ):
         alignment = "DEVELOPING_SETUP"
         direction = DIRECTION_EARLY_BEARISH
         bias = BIAS_BEARISH
@@ -964,7 +1070,1336 @@ def calculate_signal_score_and_confidence(
 
 
 # ============================================================
-# 7. MAIN SIGNAL ENGINE INTERFACE
+# 7. KEY TAKEAWAY, SPOT EMA/ADX, DUAL-VWAP & STRADDLE DECAY
+# ============================================================
+
+def _check_writer_squeeze_leg(row: Optional[Dict[str, Any]]) -> Tuple[bool, float, float]:
+    """
+    Detect writer squeeze fuel on an option leg:
+      - Previously added >= 10% OI above day_open_oi (tracked via peak_day_oi)
+      - Now unwound >= 3% from peak_day_oi
+      - 15M delta OI < 0
+      - LTP > 10M VWAP
+    """
+    if not isinstance(row, dict):
+        return False, 0.0, 0.0
+
+    day_open_oi = _safe_float(row.get("day_open_oi"))
+    peak_day_oi = _safe_float(row.get("peak_day_oi"))
+    current_oi = _safe_float(row.get("oi"))
+    delta_15m = _safe_float(row.get("delta_oi_15m"))
+    ltp = _safe_float(row.get("ltp"))
+    vwap = _safe_float(row.get("vwap10m"))
+
+    if (
+        day_open_oi is None
+        or day_open_oi <= 0.0
+        or peak_day_oi is None
+        or peak_day_oi <= 0.0
+        or current_oi is None
+        or current_oi < 0.0
+        or delta_15m is None
+        or delta_15m >= 0.0
+        or ltp is None
+        or vwap is None
+        or vwap <= 0.0
+        or ltp <= vwap
+    ):
+        return False, 0.0, 0.0
+
+    added_pct = (peak_day_oi - day_open_oi) / day_open_oi
+    unwound_pct = (peak_day_oi - current_oi) / peak_day_oi
+    if added_pct >= 0.10 and unwound_pct >= 0.03:
+        return True, added_pct, unwound_pct
+    return False, added_pct, unwound_pct
+
+
+def compute_strike_key_takeaway(
+    ce_row: Optional[Dict[str, Any]],
+    pe_row: Optional[Dict[str, Any]],
+    market_closed: bool = False,
+) -> Dict[str, Any]:
+    """
+    Pair CE and PE legs at a strike against their 10M VWAP, peak OI fuel,
+    and 15M/Day delta OI to derive a concise market takeaway badge.
+    """
+    if market_closed:
+        return {
+            "label": "NEUTRAL",
+            "sentiment": "NEUTRAL",
+            "squeeze_active": False,
+            "reason": "Market is closed; takeaway is set to NEUTRAL.",
+        }
+
+    if not ce_row or not pe_row:
+        return {
+            "label": "NEUTRAL",
+            "sentiment": "NEUTRAL",
+            "squeeze_active": False,
+            "reason": "Waiting for both CE and PE contracts at this strike.",
+        }
+
+    ce_squeeze, ce_added, ce_unwound = _check_writer_squeeze_leg(ce_row)
+    pe_squeeze, pe_added, pe_unwound = _check_writer_squeeze_leg(pe_row)
+
+    if ce_squeeze and not pe_squeeze:
+        return {
+            "label": "SQUEEZE IN PROGRESS",
+            "sentiment": "BULLISH",
+            "squeeze_active": True,
+            "squeeze_side": "CE",
+            "reason": (
+                f"CE Writer Squeeze Fuel: OI built +{ce_added * 100:.1f}% above open, "
+                f"unwound -{ce_unwound * 100:.1f}% from peak with 15M ΔOI < 0 and CE LTP > 10M VWAP."
+            ),
+        }
+
+    if pe_squeeze and not ce_squeeze:
+        return {
+            "label": "SQUEEZE IN PROGRESS",
+            "sentiment": "BEARISH",
+            "squeeze_active": True,
+            "squeeze_side": "PE",
+            "reason": (
+                f"PE Writer Squeeze Fuel: OI built +{pe_added * 100:.1f}% above open, "
+                f"unwound -{pe_unwound * 100:.1f}% from peak with 15M ΔOI < 0 and PE LTP > 10M VWAP."
+            ),
+        }
+
+    ce_15m = _safe_float(ce_row.get("delta_oi_15m"))
+    pe_15m = _safe_float(pe_row.get("delta_oi_15m"))
+    ce_day = _safe_float(ce_row.get("day_delta_oi"))
+    pe_day = _safe_float(pe_row.get("day_delta_oi"))
+
+    if ce_15m is not None and pe_15m is not None:
+        ce_doi, pe_doi = ce_15m, pe_15m
+        source = "15M ΔOI"
+    elif ce_day is not None and pe_day is not None:
+        ce_doi, pe_doi = ce_day, pe_day
+        source = "Day ΔOI"
+    else:
+        return {
+            "label": "NEUTRAL",
+            "sentiment": "NEUTRAL",
+            "squeeze_active": False,
+            "reason": "Waiting for 15M / intraday OI delta history.",
+        }
+
+    ce_ltp = _safe_float(ce_row.get("ltp"))
+    pe_ltp = _safe_float(pe_row.get("ltp"))
+    ce_vwap = _safe_float(ce_row.get("vwap10m"))
+    pe_vwap = _safe_float(pe_row.get("vwap10m"))
+
+    ce_vwap_ok = ce_ltp is not None and ce_vwap is not None and ce_vwap > 0
+    pe_vwap_ok = pe_ltp is not None and pe_vwap is not None and pe_vwap > 0
+
+    # 1. CE Writer Trap: CE ΔOI < 0 AND PE ΔOI > 0 AND CE LTP > CE 10M VWAP
+    if ce_doi < 0 and pe_doi > 0 and ce_vwap_ok and ce_ltp > ce_vwap:
+        return {
+            "label": "BULLISH UNWINDING",
+            "sentiment": "BULLISH",
+            "squeeze_active": False,
+            "reason": (
+                f"CE Writer Trap ({source}): CE ΔOI {ce_doi:+,.0f}, "
+                f"PE ΔOI {pe_doi:+,.0f}, CE LTP {ce_ltp:.2f} > 10M VWAP {ce_vwap:.2f}."
+            ),
+        }
+
+    # 2. PE Writer Trap: PE ΔOI < 0 AND CE ΔOI > 0 AND PE LTP > PE 10M VWAP
+    if pe_doi < 0 and ce_doi > 0 and pe_vwap_ok and pe_ltp > pe_vwap:
+        return {
+            "label": "BEARISH UNWINDING",
+            "sentiment": "BEARISH",
+            "squeeze_active": False,
+            "reason": (
+                f"PE Writer Trap ({source}): PE ΔOI {pe_doi:+,.0f}, "
+                f"CE ΔOI {ce_doi:+,.0f}, PE LTP {pe_ltp:.2f} > 10M VWAP {pe_vwap:.2f}."
+            ),
+        }
+
+    # 3. Steady Bullish Drift: CE ΔOI >= 0 AND PE ΔOI > CE ΔOI AND CE LTP > CE 10M VWAP
+    if ce_doi >= 0 and pe_doi > ce_doi and ce_vwap_ok and ce_ltp > ce_vwap:
+        return {
+            "label": "PUT SUPPORT",
+            "sentiment": "SOFT_BULLISH",
+            "squeeze_active": False,
+            "reason": (
+                f"Steady Bullish Drift ({source}): PE ΔOI {pe_doi:+,.0f} > CE ΔOI {ce_doi:+,.0f}, "
+                f"CE LTP {ce_ltp:.2f} > 10M VWAP {ce_vwap:.2f}."
+            ),
+        }
+
+    # 4. Steady Bearish Drift: PE ΔOI >= 0 AND CE ΔOI > PE ΔOI AND PE LTP > PE 10M VWAP
+    if pe_doi >= 0 and ce_doi > pe_doi and pe_vwap_ok and pe_ltp > pe_vwap:
+        return {
+            "label": "CALL RESISTANCE",
+            "sentiment": "SOFT_BEARISH",
+            "squeeze_active": False,
+            "reason": (
+                f"Steady Bearish Drift ({source}): CE ΔOI {ce_doi:+,.0f} > PE ΔOI {pe_doi:+,.0f}, "
+                f"PE LTP {pe_ltp:.2f} > 10M VWAP {pe_vwap:.2f}."
+            ),
+        }
+
+    # 5. Straddle Writing / Chop: CE ΔOI > 0 AND PE ΔOI > 0 AND both LTPs < 10M VWAP
+    if (
+        ce_doi > 0
+        and pe_doi > 0
+        and ce_vwap_ok
+        and pe_vwap_ok
+        and ce_ltp < ce_vwap
+        and pe_ltp < pe_vwap
+    ):
+        return {
+            "label": "CHOP / WRITING",
+            "sentiment": "CHOP",
+            "squeeze_active": False,
+            "reason": (
+                f"Straddle Writing ({source}): Both CE ΔOI ({ce_doi:+,.0f}) & PE ΔOI ({pe_doi:+,.0f}) "
+                "adding below 10M VWAP."
+            ),
+        }
+
+    # 6. Long Unwinding: CE ΔOI < 0 AND PE ΔOI < 0
+    if ce_doi < 0 and pe_doi < 0:
+        return {
+            "label": "BOTH UNWINDING",
+            "sentiment": "UNWINDING",
+            "squeeze_active": False,
+            "reason": (
+                f"Long Unwinding ({source}): CE ΔOI {ce_doi:+,.0f} & "
+                f"PE ΔOI {pe_doi:+,.0f} both unwinding."
+            ),
+        }
+
+    return {
+        "label": "NEUTRAL",
+        "sentiment": "NEUTRAL",
+        "squeeze_active": False,
+        "reason": f"Balanced or unconfirmed option flow ({source}).",
+    }
+
+
+def build_ohlc_bars(
+    history: Any,
+    interval_seconds: int = 60,
+    value_attrs: Tuple[str, ...] = ("price", "ltp", "combined_premium", "close"),
+) -> List[Dict[str, float]]:
+    """
+    Aggregate timestamped samples into deterministic OHLC bars.
+    """
+    samples = []
+    for item in list(history or []):
+        ts = _safe_float(
+            getattr(item, "ts", None)
+            if not isinstance(item, dict)
+            else item.get("ts", item.get("timestamp"))
+        )
+        if ts is None:
+            ts = _safe_float(getattr(item, "timestamp", None))
+
+        val = None
+        if isinstance(item, dict):
+            for key in value_attrs:
+                val = _safe_float(item.get(key))
+                if val is not None:
+                    break
+        else:
+            for key in value_attrs:
+                val = _safe_float(getattr(item, key, None))
+                if val is not None:
+                    break
+
+        if ts is not None and val is not None:
+            samples.append((ts, val))
+
+    if not samples:
+        return []
+
+    samples.sort(key=lambda x: x[0])
+    buckets: Dict[int, List[float]] = {}
+    for ts, val in samples:
+        bucket = int(ts // interval_seconds) * interval_seconds
+        buckets.setdefault(bucket, []).append(val)
+
+    bars: List[Dict[str, float]] = []
+    for bucket in sorted(buckets.keys()):
+        vals = buckets[bucket]
+        bars.append({
+            "ts": float(bucket),
+            "open": vals[0],
+            "high": max(vals),
+            "low": min(vals),
+            "close": vals[-1],
+        })
+    return bars
+
+
+def calculate_ema_series(closes: List[float], period: int = 20) -> List[float]:
+    if len(closes) < period or period <= 0:
+        return []
+    sma = sum(closes[:period]) / float(period)
+    emas = [sma]
+    k = 2.0 / (period + 1.0)
+    for price in closes[period:]:
+        emas.append(price * k + emas[-1] * (1.0 - k))
+    return emas
+
+
+def calculate_adx(bars: List[Dict[str, float]], period: int = 14) -> Optional[float]:
+    """
+    Wilder's 14-period Average Directional Index (ADX).
+    Requires at least 2 * period bars for full Wilder smoothing.
+    """
+    if len(bars) < period * 2 or period <= 0:
+        return None
+
+    tr_list: List[float] = []
+    plus_dm_list: List[float] = []
+    minus_dm_list: List[float] = []
+
+    for i in range(1, len(bars)):
+        curr = bars[i]
+        prev = bars[i - 1]
+        up_move = curr["high"] - prev["high"]
+        down_move = prev["low"] - curr["low"]
+
+        plus_dm = up_move if (up_move > down_move and up_move > 0.0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0.0) else 0.0
+
+        tr = max(
+            curr["high"] - curr["low"],
+            abs(curr["high"] - prev["close"]),
+            abs(curr["low"] - prev["close"]),
+        )
+        tr_list.append(tr)
+        plus_dm_list.append(plus_dm)
+        minus_dm_list.append(minus_dm)
+
+    if len(tr_list) < period * 2 - 1:
+        return None
+
+    smoothed_tr = sum(tr_list[:period])
+    smoothed_plus_dm = sum(plus_dm_list[:period])
+    smoothed_minus_dm = sum(minus_dm_list[:period])
+
+    dx_list: List[float] = []
+
+    def _dx(s_tr: float, s_p: float, s_m: float) -> float:
+        if s_tr <= 0.0:
+            return 0.0
+        p_di = 100.0 * (s_p / s_tr)
+        m_di = 100.0 * (s_m / s_tr)
+        denom = p_di + m_di
+        return 100.0 * abs(p_di - m_di) / denom if denom > 0.0 else 0.0
+
+    dx_list.append(_dx(smoothed_tr, smoothed_plus_dm, smoothed_minus_dm))
+
+    for i in range(period, len(tr_list)):
+        smoothed_tr = smoothed_tr - (smoothed_tr / period) + tr_list[i]
+        smoothed_plus_dm = smoothed_plus_dm - (smoothed_plus_dm / period) + plus_dm_list[i]
+        smoothed_minus_dm = smoothed_minus_dm - (smoothed_minus_dm / period) + minus_dm_list[i]
+        dx_list.append(_dx(smoothed_tr, smoothed_plus_dm, smoothed_minus_dm))
+
+    if len(dx_list) < period:
+        return None
+
+    adx = sum(dx_list[:period]) / float(period)
+    for dx in dx_list[period:]:
+        adx = ((adx * (period - 1)) + dx) / float(period)
+
+    return round(adx, 2)
+
+
+def calculate_spot_regime(
+    spot_history: Any,
+    current_time: Optional[float] = None,
+) -> str:
+    """
+    Determine whether spot is TRENDING, SIDEWAYS, or WARMING_UP over the 15M range.
+    """
+    snaps = list(spot_history or [])
+    if len(snaps) < 2:
+        return "WARMING_UP"
+
+    pts: List[Tuple[float, float]] = []
+    for s in snaps:
+        ts = _safe_float(getattr(s, "ts", getattr(s, "timestamp", None)))
+        pr = _safe_float(getattr(s, "price", getattr(s, "ltp", None)))
+        if ts is not None and pr is not None:
+            pts.append((ts, pr))
+
+    if len(pts) < 2:
+        return "WARMING_UP"
+
+    pts.sort(key=lambda x: x[0])
+    latest_ts, latest_price = pts[-1]
+    now_ts = current_time if current_time is not None else latest_ts
+    window_start = now_ts - 900.0
+
+    if pts[0][0] > window_start + 30.0:
+        return "WARMING_UP"
+
+    window_pts = [p for p in pts if window_start <= p[0] <= now_ts]
+    if len(window_pts) < 2:
+        return "WARMING_UP"
+
+    prior_price = window_pts[0][1]
+    high_val = max(p[1] for p in window_pts)
+    low_val = min(p[1] for p in window_pts)
+    range_size = high_val - low_val
+    net_move = abs(latest_price - prior_price)
+    efficiency = (net_move / range_size) if range_size > 0.0 else 0.0
+
+    if range_size < 10.0 or efficiency < 0.30 or (range_size <= 40.0 and efficiency < 0.55):
+        return "SIDEWAYS"
+    return "TRENDING"
+
+
+def calculate_spot_15m_range(
+    spot_history: Any,
+    current_time: Optional[float] = None,
+) -> Optional[float]:
+    """
+    Compute 15-minute high-low point range from spot_history.
+    """
+    snaps = list(spot_history or [])
+    if len(snaps) < 2:
+        return None
+    pts: List[Tuple[float, float]] = []
+    for s in snaps:
+        ts = _safe_float(getattr(s, "ts", getattr(s, "timestamp", None)))
+        pr = _safe_float(getattr(s, "price", getattr(s, "ltp", None)))
+        if ts is not None and pr is not None:
+            pts.append((ts, pr))
+    if len(pts) < 2:
+        return None
+    pts.sort(key=lambda x: x[0])
+    now_ts = current_time if current_time is not None else pts[-1][0]
+    window_pts = [p for p in pts if (now_ts - 900.0) <= p[0] <= now_ts]
+    if len(window_pts) < 2:
+        return None
+    return round(max(p[1] for p in window_pts) - min(p[1] for p in window_pts), 2)
+
+
+def evaluate_orb_status(
+    spot_history: Any,
+    spot_price: Optional[float] = None,
+    current_time: Optional[float] = None,
+    orb_high: Optional[float] = None,
+    orb_low: Optional[float] = None,
+    market_closed: bool = False,
+) -> Dict[str, Any]:
+    """
+    Compute Opening Range (ORB 09:15-09:30 IST) high/low and breakout status.
+    """
+    snaps = list(spot_history or [])
+    pts: List[Tuple[float, float]] = []
+    for s in snaps:
+        ts = _safe_float(getattr(s, "ts", getattr(s, "timestamp", None)))
+        pr = _safe_float(getattr(s, "price", getattr(s, "ltp", None)))
+        if ts is not None and pr is not None and pr > 0.0:
+            pts.append((ts, pr))
+    pts.sort(key=lambda x: x[0])
+
+    eval_ts = current_time if current_time is not None else (pts[-1][0] if pts else time.time())
+    eval_ist = datetime.fromtimestamp(eval_ts, tz=IST_TZ)
+    today_date = eval_ist.date()
+
+    hi = round(float(orb_high), 2) if orb_high is not None and math.isfinite(orb_high) else None
+    lo = round(float(orb_low), 2) if orb_low is not None and math.isfinite(orb_low) else None
+
+    for ts, pr in pts:
+        dt_ist = datetime.fromtimestamp(ts, tz=IST_TZ)
+        if dt_ist.date() == today_date and ORB_START_TIME <= dt_ist.time() <= ORB_END_TIME:
+            hi = round(pr, 2) if hi is None else round(max(hi, pr), 2)
+            lo = round(pr, 2) if lo is None else round(min(lo, pr), 2)
+
+    cur_spot = _safe_float(spot_price)
+    if cur_spot is None and pts:
+        cur_spot = pts[-1][1]
+
+    if (not market_closed and eval_ist.time() < ORB_END_TIME) or hi is None or lo is None or cur_spot is None:
+        orb_status = "FORMING"
+    elif cur_spot > hi:
+        orb_status = "ABOVE_ORB_HIGH"
+    elif cur_spot < lo:
+        orb_status = "BELOW_ORB_LOW"
+    else:
+        orb_status = "INSIDE_ORB"
+
+    return {
+        "orbHigh": hi,
+        "orbLow": lo,
+        "orbStatus": orb_status,
+    }
+
+
+def evaluate_pre_breakout_coil(
+    spot_history: Any,
+    regime: str,
+    option_rows: Optional[List[Dict[str, Any]]] = None,
+    atm_strike: Optional[float] = None,
+    straddle_monitor: Optional[Dict[str, Any]] = None,
+    current_time: Optional[float] = None,
+    market_closed: bool = False,
+) -> bool:
+    """
+    Detect Pre-Breakout Coil when:
+      - regime == "SIDEWAYS" with tight 15M range < 22 pts
+      - At least one ATM / 1-ITM strike has squeeze_active == True or aggressive 15M OI unwinding
+      - ATM Straddle has stopped decaying (EXPANDING or NEUTRAL, not DECAYING/WARMING_UP)
+    """
+    if market_closed or regime != "SIDEWAYS" or not option_rows:
+        return False
+
+    range_15m = calculate_spot_15m_range(spot_history, current_time=current_time)
+    if range_15m is None or range_15m >= 22.0:
+        return False
+
+    sm = straddle_monitor or {}
+    straddle_state = sm.get("straddleState")
+    if straddle_state not in ("EXPANDING", "NEUTRAL"):
+        return False
+
+    for row in option_rows:
+        if not isinstance(row, dict):
+            continue
+        strike = _safe_float(row.get("strike"))
+        if atm_strike is not None and strike is not None and abs(strike - float(atm_strike)) > 50.0:
+            continue
+
+        kt = row.get("key_takeaway") if isinstance(row.get("key_takeaway"), dict) else {}
+        if kt.get("squeeze_active"):
+            return True
+
+        delta_15m = _safe_float(row.get("delta_oi_15m"))
+        oi = _safe_float(row.get("oi"))
+        if delta_15m is not None and delta_15m < 0.0:
+            pct_unwind = (abs(delta_15m) / oi) if (oi is not None and oi > 0.0) else 0.0
+            if pct_unwind >= 0.02 or abs(delta_15m) >= 25_000.0:
+                return True
+
+    return False
+
+
+def _evaluate_spot_vwap_leg(
+    spot_history: Any,
+    bias: str,
+    config: SignalEngineConfig = DEFAULT_CONFIG,
+    market_closed: bool = False,
+    current_time: Optional[float] = None,
+) -> Dict[str, Any]:
+    bars = build_ohlc_bars(spot_history, interval_seconds=60)
+    closes = [b["close"] for b in bars]
+    ema_series = calculate_ema_series(closes, period=config.SPOT_EMA_PERIOD)
+
+    ema20: Optional[float] = round(ema_series[-1], 2) if ema_series else None
+    ema20_slope: Optional[float] = (
+        round(ema_series[-1] - ema_series[-2], 3) if len(ema_series) >= 2 else None
+    )
+    adx = calculate_adx(bars, period=config.SPOT_ADX_PERIOD)
+    regime = calculate_spot_regime(spot_history, current_time=current_time)
+
+    s5m = calculate_spot_metric(
+        spot_history,
+        window_seconds=config.WINDOW_5M_SECONDS,
+        min_move=config.MIN_5M_PRICE_MOVE,
+        strong_move=config.STRONG_5M_PRICE_MOVE,
+        max_weight=config.WEIGHT_5M_STRUCTURE,
+        current_time=current_time,
+    )
+    s15m = calculate_spot_metric(
+        spot_history,
+        window_seconds=900.0,
+        min_move=config.MIN_5M_PRICE_MOVE * 1.5,
+        strong_move=config.STRONG_5M_PRICE_MOVE * 1.5,
+        max_weight=config.WEIGHT_5M_STRUCTURE,
+        current_time=current_time,
+    )
+    confirmed_5m_15m_trending = (
+        regime == "TRENDING"
+        and s5m.is_ready
+        and s15m.is_ready
+        and s5m.direction == s15m.direction
+        and s5m.direction in (BIAS_BULLISH, BIAS_BEARISH)
+    )
+    effective_bias = (
+        bias
+        if bias in (BIAS_BULLISH, BIAS_BEARISH)
+        else (s5m.direction if confirmed_5m_15m_trending else BIAS_NEUTRAL)
+    )
+
+    spot_confirmed = False
+    if market_closed:
+        spot_reason = "Market is closed."
+    elif effective_bias not in (BIAS_BULLISH, BIAS_BEARISH):
+        spot_reason = "Spot directional bias is NEUTRAL."
+    elif regime == "SIDEWAYS":
+        spot_reason = "Spot regime is SIDEWAYS (chop filter active)."
+    elif (ema20_slope is None or adx is None) and confirmed_5m_15m_trending and s5m.direction == effective_bias:
+        spot_confirmed = True
+        spot_reason = (
+            f"Spot confirmed via {effective_bias} 5M+15M TRENDING alignment "
+            f"(20 EMA / 14 ADX warming up: {len(bars)} 1M bars)."
+        )
+    elif regime == "WARMING_UP":
+        spot_reason = "Spot 15M regime is warming up."
+    elif ema20_slope is None:
+        spot_reason = f"Spot {config.SPOT_EMA_PERIOD} EMA is warming up ({len(bars)}/{config.SPOT_EMA_PERIOD + 1} 1M bars)."
+    elif (effective_bias == BIAS_BULLISH and ema20_slope <= 0.0) or (effective_bias == BIAS_BEARISH and ema20_slope >= 0.0):
+        spot_reason = f"Spot {config.SPOT_EMA_PERIOD} EMA slope ({ema20_slope:+.2f}) opposes {effective_bias}."
+    elif adx is None:
+        spot_reason = f"Spot {config.SPOT_ADX_PERIOD} ADX is warming up ({len(bars)}/{config.SPOT_ADX_PERIOD * 2} 1M bars)."
+    elif adx <= config.SPOT_ADX_MIN:
+        spot_reason = f"Spot ADX ({adx:.1f}) <= {config.SPOT_ADX_MIN:.0f}."
+    else:
+        spot_confirmed = True
+        spot_reason = (
+            f"Spot confirmed: {config.SPOT_EMA_PERIOD} EMA slope {ema20_slope:+.2f}, "
+            f"ADX {adx:.1f} > {config.SPOT_ADX_MIN:.0f}, regime {regime}."
+        )
+
+    return {
+        "spotConfirmed": spot_confirmed,
+        "spotReason": spot_reason,
+        "effectiveBias": effective_bias,
+        "ema20": ema20,
+        "ema20Slope": ema20_slope,
+        "adx": adx,
+        "regime": regime,
+    }
+
+
+def evaluate_dual_vwap_confirmation(
+    spot_history: Any,
+    bias: str,
+    option_rows: Optional[List[Dict[str, Any]]] = None,
+    atm_strike: Optional[float] = None,
+    config: SignalEngineConfig = DEFAULT_CONFIG,
+    market_closed: bool = False,
+    current_time: Optional[float] = None,
+    preferred_strike: Optional[float] = None,
+    preferred_option_type: Optional[str] = None,
+    orb_status: Optional[str] = None,
+    orb_high: Optional[float] = None,
+    orb_low: Optional[float] = None,
+    spot_price: Optional[float] = None,
+    _spot_eval: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Upgrade 3: Dual-VWAP confirmation gating SNIPER READY.
+    Requires BOTH:
+      1. Spot confirmation: 20 EMA sloped in trade direction, ADX > 20, regime != SIDEWAYS
+         (or confirmed 5M + 15M TRENDING alignment while 20 EMA / ADX warms up).
+      2. Option confirmation: Recommended contract (or ATM/1-ITM fallback) has
+         LTP > 10M VWAP (Above) AND RVOL >= 1.2x.
+    """
+    spot_eval = _spot_eval if _spot_eval is not None else _evaluate_spot_vwap_leg(
+        spot_history=spot_history,
+        bias=bias,
+        config=config,
+        market_closed=market_closed,
+        current_time=current_time,
+    )
+    spot_confirmed = spot_eval["spotConfirmed"]
+    spot_reason = spot_eval["spotReason"]
+    effective_bias = spot_eval["effectiveBias"]
+    ema20 = spot_eval["ema20"]
+    ema20_slope = spot_eval["ema20Slope"]
+    adx = spot_eval["adx"]
+    regime = spot_eval["regime"]
+
+    # 2. Option Confirmation
+    option_confirmed = False
+    candidate_contract: Optional[str] = None
+    candidate_vwap_status = "Unavailable"
+    candidate_rvol: Optional[float] = None
+    squeeze_active = False
+    squeeze_bonus = 0
+
+    if market_closed:
+        option_reason = "Market is closed."
+    elif effective_bias not in (BIAS_BULLISH, BIAS_BEARISH):
+        option_reason = "Waiting for directional bias to evaluate CE/PE 10M VWAP."
+    elif (atm_strike is None and preferred_strike is None) or not option_rows:
+        option_reason = "Option chain / ATM strike data unavailable."
+    else:
+        opt_type = preferred_option_type if preferred_option_type in ("CE", "PE") else (
+            "CE" if effective_bias == BIAS_BULLISH else "PE"
+        )
+        candidates: List[Dict[str, Any]] = []
+        if preferred_strike is not None:
+            exact_match = next(
+                (
+                    r for r in option_rows
+                    if _safe_float(r.get("strike")) == float(preferred_strike)
+                    and r.get("optionType") == opt_type
+                ),
+                None,
+            )
+            if exact_match is not None:
+                candidates.append(exact_match)
+
+        if not candidates and atm_strike is not None:
+            itm_strike = (
+                atm_strike - config.STRIKE_STEP
+                if opt_type == "CE"
+                else atm_strike + config.STRIKE_STEP
+            )
+            for target_strike in (atm_strike, itm_strike):
+                match = next(
+                    (
+                        r for r in option_rows
+                        if _safe_float(r.get("strike")) == float(target_strike)
+                        and r.get("optionType") == opt_type
+                    ),
+                    None,
+                )
+                if match is not None:
+                    candidates.append(match)
+
+        if not candidates:
+            option_reason = f"Candidate ATM/1-ITM {opt_type} contracts unavailable."
+        else:
+            confirmed_row = None
+            for cand in candidates:
+                ltp = _safe_float(cand.get("ltp"))
+                vwap = _safe_float(cand.get("vwap10m"))
+                rvol = _safe_float(cand.get("volumeRatio"))
+                if (
+                    ltp is not None
+                    and ltp > 0.0
+                    and vwap is not None
+                    and vwap > 0.0
+                    and ltp > vwap
+                    and ltp <= vwap * 1.15
+                    and rvol is not None
+                    and rvol >= config.OPTION_MIN_RVOL_RATIO
+                ):
+                    confirmed_row = cand
+                    break
+
+            chosen = confirmed_row if confirmed_row is not None else candidates[0]
+            c_strike = int(round(float(chosen["strike"])))
+            candidate_contract = f"NIFTY {c_strike} {opt_type}"
+            c_ltp = _safe_float(chosen.get("ltp"))
+            c_vwap = _safe_float(chosen.get("vwap10m"))
+            c_rvol = _safe_float(chosen.get("volumeRatio"))
+            candidate_rvol = c_rvol
+
+            chosen_kt = chosen.get("key_takeaway") if isinstance(chosen.get("key_takeaway"), dict) else {}
+            if chosen_kt.get("squeeze_active") and (
+                chosen_kt.get("sentiment") == effective_bias
+                or chosen_kt.get("squeeze_side") == opt_type
+            ):
+                squeeze_active = True
+                squeeze_bonus = 10
+
+            if c_vwap is None or c_vwap <= 0.0:
+                candidate_vwap_status = "Warming"
+                option_reason = f"{candidate_contract} 10M VWAP is warming up."
+            elif c_ltp is not None and c_ltp > c_vwap:
+                candidate_vwap_status = "Above"
+                if confirmed_row is not None:
+                    option_confirmed = True
+                    option_reason = (
+                        f"{candidate_contract} LTP {c_ltp:.2f} > 10M VWAP {c_vwap:.2f} "
+                        f"(Above) with RVOL {c_rvol:.2f}x >= {config.OPTION_MIN_RVOL_RATIO:.1f}x."
+                    )
+                elif c_ltp > c_vwap * 1.15:
+                    stretch_pct = ((c_ltp - c_vwap) / c_vwap) * 100.0
+                    option_reason = (
+                        f"{candidate_contract} is over-extended (+{stretch_pct:.1f}% above "
+                        f"10M VWAP {c_vwap:.2f}; max +15.0% allowed)."
+                    )
+                else:
+                    rvol_txt = f"{c_rvol:.2f}x" if c_rvol is not None else "N/A"
+                    option_reason = (
+                        f"{candidate_contract} is Above 10M VWAP ({c_ltp:.2f} > {c_vwap:.2f}), "
+                        f"but RVOL {rvol_txt} < {config.OPTION_MIN_RVOL_RATIO:.1f}x."
+                    )
+            else:
+                candidate_vwap_status = "Below"
+                ltp_txt = f"{c_ltp:.2f}" if c_ltp is not None else "N/A"
+                option_reason = (
+                    f"{candidate_contract} LTP {ltp_txt} <= 10M VWAP {c_vwap:.2f} "
+                    "(10M VWAP status Below)."
+                )
+
+            if squeeze_active:
+                option_reason += " [SQUEEZE IN PROGRESS +10]"
+
+    eval_epoch = current_time if current_time is not None else time.time()
+    entry_cutoff_blocked = False
+    orb_blocked = False
+    resolved_orb_status = orb_status
+    hi = _safe_float(orb_high)
+    lo = _safe_float(orb_low)
+    cur_spot = _safe_float(spot_price)
+    if cur_spot is None and spot_history:
+        last_sample = list(spot_history)[-1]
+        cur_spot = _safe_float(
+            getattr(last_sample, "price", getattr(last_sample, "ltp", None))
+            if not isinstance(last_sample, dict)
+            else last_sample.get("price", last_sample.get("ltp"))
+        )
+    if hi is not None and lo is not None and cur_spot is not None:
+        if cur_spot > hi:
+            resolved_orb_status = "ABOVE_ORB_HIGH"
+        elif cur_spot < lo:
+            resolved_orb_status = "BELOW_ORB_LOW"
+        else:
+            resolved_orb_status = "INSIDE_ORB"
+
+    if not market_closed:
+        ist_dt = datetime.fromtimestamp(eval_epoch, tz=IST_TZ)
+        if ist_dt.time() >= ENTRY_CUTOFF_TIME:
+            entry_cutoff_blocked = True
+        elif (
+            resolved_orb_status == "INSIDE_ORB"
+            and ORB_END_TIME <= ist_dt.time() < dt_time(11, 0)
+            and not squeeze_active
+        ):
+            orb_blocked = True
+
+    if entry_cutoff_blocked:
+        status = "WAITING"
+        missing_leg = "BOTH" if not spot_confirmed and not option_confirmed else (
+            "SPOT" if not spot_confirmed else ("OPTION" if not option_confirmed else "NONE")
+        )
+        reason = "Late-session cutoff (15:10 IST): new SNIPER READY entries blocked after 03:10 PM."
+    elif orb_blocked:
+        status = "WAITING"
+        missing_leg = "SPOT"
+        reason = "Spot inside 09:15–09:30 ORB range — awaiting breakout or writer squeeze."
+    elif spot_confirmed and option_confirmed:
+        status = "PASS"
+        missing_leg = "NONE"
+        reason = f"Dual-VWAP PASS — {spot_reason} {option_reason}"
+    else:
+        status = "WAITING"
+        if not spot_confirmed and not option_confirmed:
+            missing_leg = "BOTH"
+            reason = f"Missing Spot & Option VWAP legs — Spot: {spot_reason} Option: {option_reason}"
+        elif not spot_confirmed:
+            missing_leg = "SPOT"
+            reason = f"Missing Spot leg — {spot_reason}"
+        else:
+            missing_leg = "OPTION"
+            reason = f"Missing Option VWAP leg — {option_reason}"
+
+    return {
+        "status": status,
+        "spotConfirmed": spot_confirmed,
+        "optionConfirmed": option_confirmed,
+        "spotReason": spot_reason,
+        "optionReason": option_reason,
+        "missingLeg": missing_leg,
+        "entryCutoffBlocked": entry_cutoff_blocked,
+        "orbBlocked": orb_blocked,
+        "squeezeActive": squeeze_active,
+        "squeezeBonus": squeeze_bonus,
+        "reason": reason,
+        "effectiveBias": effective_bias,
+        "ema20": ema20,
+        "ema20Slope": ema20_slope,
+        "adx": adx,
+        "regime": regime,
+        "candidateContract": candidate_contract,
+        "candidateVwapStatus": candidate_vwap_status,
+        "candidateVolumeRatio": candidate_rvol,
+    }
+
+
+def _resolve_selected_contract_takeaway(
+    selected_contract: Optional[Dict[str, Any]],
+    option_rows: Optional[List[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(selected_contract, dict):
+        return None
+    kt = selected_contract.get("key_takeaway")
+    if isinstance(kt, dict) and kt.get("label"):
+        return kt
+
+    sel_strike = _safe_float(selected_contract.get("strike"))
+    sel_type = selected_contract.get("option_type")
+    if sel_strike is None or not option_rows:
+        return None
+
+    for row in option_rows:
+        if not isinstance(row, dict):
+            continue
+        if _safe_float(row.get("strike")) == float(sel_strike) and (
+            sel_type is None or row.get("optionType") == sel_type
+        ):
+            r_kt = row.get("key_takeaway")
+            if isinstance(r_kt, dict) and r_kt.get("label"):
+                return r_kt
+    return None
+
+
+def _resolve_selected_contract_takeaway_label(
+    selected_contract: Optional[Dict[str, Any]],
+    option_rows: Optional[List[Dict[str, Any]]],
+) -> Optional[str]:
+    kt = _resolve_selected_contract_takeaway(selected_contract, option_rows)
+    return str(kt["label"]) if isinstance(kt, dict) and kt.get("label") else None
+
+
+def evaluate_straddle_decay(
+    straddle_history: Any,
+    atm_strike: Optional[float] = None,
+    ce_ltp: Optional[float] = None,
+    pe_ltp: Optional[float] = None,
+    block_enabled: bool = True,
+    market_closed: bool = False,
+    selected_contract: Optional[Dict[str, Any]] = None,
+    option_rows: Optional[List[Dict[str, Any]]] = None,
+    spot_regime: Optional[str] = None,
+    spot_bias_5m: Optional[str] = None,
+    spot_bias_15m: Optional[str] = None,
+    adx: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Upgrade 4: ATM Straddle Decay Check (Chop Filter).
+    Computes combined ATM premium (ATM CE LTP + ATM PE LTP) and tracks
+    1-minute and 5-minute rolling bars:
+      - EXPANDING if combined_atm_premium increased over last completed 5m bar
+        OR is above its 5-bar moving average.
+      - DECAYING if it decreased.
+    """
+    filtered: List[Dict[str, float]] = []
+    for item in list(straddle_history or []):
+        item_strike = (
+            item.get("atm_strike", item.get("atmStrike"))
+            if isinstance(item, dict)
+            else getattr(item, "atm_strike", None)
+        )
+        if atm_strike is not None and item_strike is not None and float(item_strike) != float(atm_strike):
+            continue
+        ts = _safe_float(
+            item.get("ts", item.get("timestamp"))
+            if isinstance(item, dict)
+            else getattr(item, "ts", None)
+        )
+        prem = _safe_float(
+            item.get("combined_premium", item.get("combinedAtmPremium"))
+            if isinstance(item, dict)
+            else getattr(item, "combined_premium", None)
+        )
+        if ts is not None and prem is not None and prem > 0.0:
+            filtered.append({"ts": ts, "combined_premium": prem})
+
+    filtered.sort(key=lambda x: x["ts"])
+
+    current_premium: Optional[float] = None
+    if ce_ltp is not None and pe_ltp is not None and ce_ltp > 0.0 and pe_ltp > 0.0:
+        current_premium = round(ce_ltp + pe_ltp, 2)
+    elif filtered:
+        current_premium = round(filtered[-1]["combined_premium"], 2)
+
+    if current_premium is None:
+        return {
+            "atmStrike": atm_strike,
+            "combinedAtmPremium": None,
+            "ceLtp": ce_ltp,
+            "peLtp": pe_ltp,
+            "straddleState": "NEUTRAL" if market_closed else "WARMING_UP",
+            "netChange": None,
+            "pctChange": None,
+            "referencePremium": None,
+            "ma5Bar": None,
+            "last5mClose": None,
+            "blockEnabled": block_enabled,
+            "isBlocked": False,
+            "writerTrapOverride": False,
+            "reason": "Market is closed." if market_closed else "Waiting for ATM CE and PE premiums.",
+        }
+
+    bars_1m = build_ohlc_bars(filtered, interval_seconds=60, value_attrs=("combined_premium",))
+    bars_5m = build_ohlc_bars(filtered, interval_seconds=300, value_attrs=("combined_premium",))
+
+    latest_ts = filtered[-1]["ts"] if filtered else time.time()
+    current_1m_bucket = float(int(latest_ts // 60) * 60)
+    current_5m_bucket = float(int(latest_ts // 300) * 300)
+
+    completed_1m = [b for b in bars_1m if b["ts"] < current_1m_bucket]
+    completed_5m = [b for b in bars_5m if b["ts"] < current_5m_bucket]
+
+    last_5m_close: Optional[float] = (
+        round(completed_5m[-1]["close"], 2) if completed_5m else None
+    )
+
+    ma5_source = completed_5m[-5:] if len(completed_5m) >= 5 else (
+        completed_1m[-5:] if len(completed_1m) >= 5 else []
+    )
+    ma5_bar: Optional[float] = (
+        round(sum(b["close"] for b in ma5_source) / float(len(ma5_source)), 2)
+        if ma5_source
+        else None
+    )
+
+    if market_closed:
+        ref_premium = last_5m_close if last_5m_close is not None else ma5_bar
+        net_chg = round(current_premium - ref_premium, 2) if ref_premium is not None else None
+        pct_chg = (
+            round((net_chg / ref_premium) * 100.0, 2)
+            if (net_chg is not None and ref_premium and ref_premium > 0.0)
+            else None
+        )
+        return {
+            "atmStrike": atm_strike,
+            "combinedAtmPremium": current_premium,
+            "ceLtp": ce_ltp,
+            "peLtp": pe_ltp,
+            "straddleState": "NEUTRAL",
+            "netChange": net_chg,
+            "pctChange": pct_chg,
+            "referencePremium": ref_premium,
+            "ma5Bar": ma5_bar,
+            "last5mClose": last_5m_close,
+            "blockEnabled": block_enabled,
+            "isBlocked": False,
+            "writerTrapOverride": False,
+            "reason": "Market is closed; ATM straddle chop filter paused.",
+        }
+
+    if last_5m_close is None and ma5_bar is None:
+        return {
+            "atmStrike": atm_strike,
+            "combinedAtmPremium": current_premium,
+            "ceLtp": ce_ltp,
+            "peLtp": pe_ltp,
+            "straddleState": "WARMING_UP",
+            "netChange": None,
+            "pctChange": None,
+            "referencePremium": None,
+            "ma5Bar": None,
+            "last5mClose": None,
+            "blockEnabled": block_enabled,
+            "isBlocked": False,
+            "writerTrapOverride": False,
+            "reason": (
+                f"ATM straddle warming up ({len(completed_1m)}/5 1M bars, "
+                f"{len(completed_5m)}/1 5M bars)."
+            ),
+        }
+
+    above_5m = last_5m_close is not None and current_premium > last_5m_close
+    above_ma5 = ma5_bar is not None and current_premium > ma5_bar
+    below_5m = last_5m_close is not None and current_premium < last_5m_close
+    below_ma5 = ma5_bar is not None and current_premium < ma5_bar
+
+    if above_5m or above_ma5:
+        straddle_state = "EXPANDING"
+    elif below_5m or below_ma5:
+        straddle_state = "DECAYING"
+    else:
+        straddle_state = "NEUTRAL"
+
+    ref_premium = last_5m_close if last_5m_close is not None else ma5_bar
+    net_change = round(current_premium - ref_premium, 2) if ref_premium is not None else 0.0
+    pct_change = (
+        round((net_change / ref_premium) * 100.0, 2)
+        if (ref_premium is not None and ref_premium > 0.0)
+        else 0.0
+    )
+
+    is_blocked = bool(block_enabled and straddle_state == "DECAYING")
+    writer_trap_override = False
+    if is_blocked and isinstance(selected_contract, dict) and selected_contract.get("moneyness") == "1-ITM":
+        takeaway = _resolve_selected_contract_takeaway(selected_contract, option_rows) or {}
+        takeaway_label = takeaway.get("label")
+        if takeaway.get("squeeze_active") or takeaway_label in ("BULLISH UNWINDING", "BEARISH UNWINDING"):
+            is_blocked = False
+            writer_trap_override = True
+
+    trend_override = False
+    if is_blocked:
+        has_oi_support = False
+        takeaway = _resolve_selected_contract_takeaway(selected_contract, option_rows)
+        if isinstance(takeaway, dict):
+            kt_label = str(takeaway.get("label") or "").strip().upper()
+            if kt_label and kt_label != "NEUTRAL":
+                has_oi_support = True
+        if not has_oi_support and option_rows and spot_bias_15m in (BIAS_BULLISH, BIAS_BEARISH):
+            opp_type = "PE" if spot_bias_15m == BIAS_BULLISH else "CE"
+            target_strike = (
+                _safe_float(selected_contract.get("strike"))
+                if isinstance(selected_contract, dict)
+                else _safe_float(atm_strike)
+            )
+            if target_strike is None:
+                target_strike = _safe_float(atm_strike)
+            if target_strike is not None:
+                for row in option_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    if (
+                        _safe_float(row.get("strike")) == float(target_strike)
+                        and row.get("optionType") == opp_type
+                    ):
+                        opp_d15 = _safe_float(row.get("delta_oi_15m"))
+                        if opp_d15 is not None and opp_d15 < 0.0:
+                            has_oi_support = True
+                        break
+
+        if (
+            spot_regime == "TRENDING"
+            and spot_bias_5m in (BIAS_BULLISH, BIAS_BEARISH)
+            and spot_bias_5m == spot_bias_15m
+            and adx is not None
+            and adx > 20.0
+            and pct_change > -5.0
+            and has_oi_support
+        ):
+            is_blocked = False
+            trend_override = True
+
+    reason = (
+        f"ATM Straddle {straddle_state}: {current_premium:.2f} "
+        f"({net_change:+.2f} pts / {pct_change:+.2f}% vs ref {ref_premium:.2f})."
+    )
+    if writer_trap_override:
+        contract_label = selected_contract.get("symbol") or "1-ITM contract"
+        takeaway_label = _resolve_selected_contract_takeaway_label(selected_contract, option_rows)
+        reason += f" Override active: {contract_label} (1-ITM) writer squeeze ({takeaway_label}) bypasses decay block."
+    elif trend_override:
+        reason += (
+            f" Override active: TRENDING {spot_bias_15m} (5M+15M aligned, "
+            f"ADX {adx:.1f} > 20, straddle {pct_change:+.2f}% > -5.0%) bypasses decay block."
+        )
+    elif is_blocked:
+        reason += " Sniper entry blocked due to premium decay/chop."
+
+    return {
+        "atmStrike": atm_strike,
+        "combinedAtmPremium": current_premium,
+        "ceLtp": ce_ltp,
+        "peLtp": pe_ltp,
+        "straddleState": straddle_state,
+        "netChange": net_change,
+        "pctChange": pct_change,
+        "referencePremium": ref_premium,
+        "ma5Bar": ma5_bar,
+        "last5mClose": last_5m_close,
+        "blockEnabled": block_enabled,
+        "isBlocked": is_blocked,
+        "writerTrapOverride": writer_trap_override,
+        "trendOverride": trend_override,
+        "reason": reason,
+    }
+
+
+def select_best_option_contract(
+    spot_price: Optional[float],
+    bias: str,
+    option_rows: Optional[List[Dict[str, Any]]],
+    atm_strike: Optional[float] = None,
+    straddle_state: str = "WARMING_UP",
+    adx: Optional[float] = None,
+    config: SignalEngineConfig = DEFAULT_CONFIG,
+    market_closed: bool = False,
+    current_time: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Upgrade 5 + Trend Capture Default + 0DTE Expiry Protection:
+    Prefers 1-ITM (ATM - 50 for CE, ATM + 50 for PE) by default all day for
+    higher Delta and lower Theta decay, switching to ATM only at/after 13:30 IST
+    when ADX > 25, straddle_state == "EXPANDING", and the ATM strike confirms
+    key_takeaway.squeeze_active == True. Deprioritizes sub-35 ATM contracts
+    whenever 1-ITM is eligible.
+    """
+    if market_closed or bias not in (BIAS_BULLISH, BIAS_BEARISH) or not option_rows:
+        return None
+
+    if spot_price is not None and spot_price > 0:
+        resolved_atm = float(round(spot_price / config.STRIKE_STEP) * config.STRIKE_STEP)
+    elif atm_strike is not None and atm_strike > 0:
+        resolved_atm = float(atm_strike)
+    else:
+        return None
+
+    opt_type = "CE" if bias == BIAS_BULLISH else "PE"
+    itm_strike = (
+        resolved_atm - config.STRIKE_STEP
+        if opt_type == "CE"
+        else resolved_atm + config.STRIKE_STEP
+    )
+
+    def _find_candidate(strike_val: float, moneyness: str) -> Optional[Dict[str, Any]]:
+        row = next(
+            (
+                r for r in option_rows
+                if _safe_float(r.get("strike")) == float(strike_val)
+                and r.get("optionType") == opt_type
+            ),
+            None,
+        )
+        if row is None:
+            return None
+        ltp = _safe_float(row.get("ltp"))
+        oi = _safe_float(row.get("oi"))
+        vol = _safe_float(row.get("volume"))
+        if ltp is None or ltp <= 0.0 or oi is None or oi <= 0.0 or vol is None or vol <= 0.0:
+            return None
+        vwap = _safe_float(row.get("vwap10m"))
+        rvol = _safe_float(row.get("volumeRatio"))
+        vwap_confirmed = (
+            vwap is not None
+            and vwap > 0.0
+            and ltp > vwap
+            and ltp <= vwap * 1.15
+            and rvol is not None
+            and rvol >= config.OPTION_MIN_RVOL_RATIO
+        )
+        return {
+            "row": row,
+            "strike": float(strike_val),
+            "moneyness": moneyness,
+            "ltp": ltp,
+            "vwap10m": vwap,
+            "rvol": rvol,
+            "vwap_confirmed": vwap_confirmed,
+        }
+
+    atm_cand = _find_candidate(resolved_atm, "ATM")
+    itm_cand = _find_candidate(itm_strike, "1-ITM")
+    eligible_candidates = [c for c in (atm_cand, itm_cand) if c is not None]
+
+    if not eligible_candidates:
+        return None
+
+    # On 0DTE/expiry sessions, avoid sub-35 ATM noise traps whenever 1-ITM is eligible.
+    if itm_cand is not None and atm_cand is not None and atm_cand["ltp"] < 35.0:
+        candidates = [itm_cand]
+    else:
+        candidates = eligible_candidates
+
+    vwap_passing = [c for c in candidates if c["vwap_confirmed"]]
+    pool = vwap_passing if vwap_passing else candidates
+
+    eval_epoch = current_time if current_time is not None else time.time()
+    ist_dt = datetime.fromtimestamp(eval_epoch, tz=IST_TZ)
+    is_after_1330 = ist_dt.time() >= dt_time(13, 30)
+    atm_kt = (
+        atm_cand["row"].get("key_takeaway")
+        if (atm_cand is not None and isinstance(atm_cand["row"].get("key_takeaway"), dict))
+        else {}
+    )
+    atm_squeeze_active = bool(atm_kt.get("squeeze_active"))
+    atm_late_momentum = (
+        is_after_1330
+        and adx is not None
+        and adx > 25.0
+        and straddle_state == "EXPANDING"
+        and atm_squeeze_active
+    )
+
+    if len(pool) == 1:
+        chosen = pool[0]
+        if chosen["vwap_confirmed"]:
+            tie_reason = (
+                f"Only {chosen['moneyness']} passed Option 10M VWAP + "
+                f"RVOL >= {config.OPTION_MIN_RVOL_RATIO:.1f}x confirmation"
+            )
+        else:
+            tie_reason = f"Only {chosen['moneyness']} met eligibility liquidity filters"
+    else:
+        if atm_late_momentum and atm_cand in pool:
+            chosen = atm_cand
+            tie_reason = (
+                f"ATM selected after 13:30 IST for late-session Gamma expansion "
+                f"(ADX {adx:.1f} > 25, Straddle EXPANDING, writer squeeze active)"
+            )
+        elif itm_cand in pool:
+            chosen = itm_cand
+            tie_reason = (
+                "1-ITM selected as default primary trend strike "
+                "(higher Delta, lower Theta decay)"
+            )
+        else:
+            chosen = pool[0]
+            tie_reason = f"{chosen['moneyness']} selected by fallback priority"
+
+    if chosen["vwap_confirmed"]:
+        vwap_note = (
+            f"10M VWAP confirmed (LTP {chosen['ltp']:.2f} > {chosen['vwap10m']:.2f}, "
+            f"RVOL {chosen['rvol']:.2f}x)."
+        )
+    elif chosen["vwap10m"] is not None and chosen["vwap10m"] > 0.0 and chosen["ltp"] > chosen["vwap10m"] * 1.15:
+        stretch_pct = ((chosen["ltp"] - chosen["vwap10m"]) / chosen["vwap10m"]) * 100.0
+        vwap_note = (
+            f"Over-extended (+{stretch_pct:.1f}% above 10M VWAP {chosen['vwap10m']:.2f}; "
+            "max +15.0% allowed)."
+        )
+    else:
+        vwap_note = "Option 10M VWAP/RVOL confirmation still pending."
+
+    selection_reason = f"{tie_reason}. {vwap_note}"
+
+    entry_price = round(chosen["ltp"], 2)
+    max_chase_price = round(entry_price * 1.015, 2)
+    effective_sl_pct = min(0.95, max(0.01, float(config.MAX_OPTION_SL_PCT)))
+    max_pct_sl = round(entry_price * (1.0 - effective_sl_pct), 2)
+    if entry_price > 0.05:
+        min_sl_points = max(3.0, round(entry_price * 0.04, 2))
+        max_allowed_sl = round(max(0.01, entry_price - min_sl_points), 2)
+        max_pct_sl = min(max_pct_sl, max_allowed_sl)
+        max_pct_sl = max(0.01, max_pct_sl)
+    else:
+        min_sl_points = max(0.01, round(entry_price * 0.5, 2))
+        max_pct_sl = round(max(0.01, entry_price - min_sl_points), 2)
+
+    vwap_val = chosen["vwap10m"]
+    rounded_vwap = round(vwap_val, 2) if vwap_val is not None else None
+
+    if (
+        rounded_vwap is not None
+        and 0.0 < rounded_vwap < entry_price
+        and round(entry_price - rounded_vwap, 2) >= min_sl_points
+    ):
+        stop_loss = max(rounded_vwap, max_pct_sl)
+    else:
+        stop_loss = max_pct_sl
+
+    stop_loss = max(0.01, min(stop_loss, round(max(0.01, entry_price - 0.01), 2)))
+    sl_points = round(max(0.01, entry_price - stop_loss), 2)
+    sl_pct = round((sl_points / entry_price) * 100.0, 1) if entry_price > 0.0 else 0.0
+    target_1 = round(entry_price + (sl_points * 1.5), 2)
+    target_2 = round(entry_price + (sl_points * 2.5), 2)
+
+    suggested_qty = max(1, int(config.NIFTY_LOT_SIZE) * max(1, int(config.DEFAULT_LOTS)))
+    capital_required = round(entry_price * suggested_qty, 2)
+    max_risk_inr = round(sl_points * suggested_qty, 2)
+
+    return {
+        "strike": chosen["strike"],
+        "option_type": opt_type,
+        "symbol": f"NIFTY {int(round(chosen['strike']))} {opt_type}",
+        "moneyness": chosen["moneyness"],
+        "ltp": entry_price,
+        "vwap10m": round(vwap_val, 2) if vwap_val is not None else None,
+        "rvol": round(chosen["rvol"], 2) if chosen["rvol"] is not None else None,
+        "delta_oi_15m": chosen["row"].get("delta_oi_15m"),
+        "selection_reason": selection_reason,
+        "entry_price": entry_price,
+        "max_chase_price": max_chase_price,
+        "stop_loss": stop_loss,
+        "sl_points": sl_points,
+        "sl_pct": sl_pct,
+        "target_1": target_1,
+        "target_2": target_2,
+        "suggested_qty": suggested_qty,
+        "capital_required": capital_required,
+        "max_risk_inr": max_risk_inr,
+        "key_takeaway": chosen["row"].get("key_takeaway"),
+    }
+
+
+# ============================================================
+# 8. MAIN SIGNAL ENGINE INTERFACE
 # ============================================================
 
 def evaluate_market_signal(
@@ -973,6 +2408,15 @@ def evaluate_market_signal(
     atm_strike: Optional[float],
     config: SignalEngineConfig = DEFAULT_CONFIG,
     current_time: Optional[float] = None,
+    option_rows: Optional[List[Dict[str, Any]]] = None,
+    straddle_history: Any = None,
+    ce_ltp: Optional[float] = None,
+    pe_ltp: Optional[float] = None,
+    market_closed: bool = False,
+    spot_price: Optional[float] = None,
+    straddle_atm: Optional[float] = None,
+    orb_high: Optional[float] = None,
+    orb_low: Optional[float] = None,
 ) -> MarketSignalResult:
     """
     Main evaluation pipeline:
@@ -1010,6 +2454,15 @@ def evaluate_market_signal(
         current_time=current_time,
     )
 
+    s15m = calculate_spot_metric(
+        spot_history,
+        window_seconds=900.0,
+        min_move=config.MIN_5M_PRICE_MOVE * 1.5,
+        strong_move=config.STRONG_5M_PRICE_MOVE * 1.5,
+        max_weight=config.WEIGHT_5M_STRUCTURE,
+        current_time=current_time,
+    )
+
     oi_flow, rvol = evaluate_aggregate_oi_flow(
         token_states,
         atm_strike,
@@ -1022,6 +2475,7 @@ def evaluate_market_signal(
         execution1m=e1m,
         oi_flow=oi_flow,
         rvol=rvol,
+        structure15m=s15m,
     )
 
     score, confidence, reason, breakdown = calculate_signal_score_and_confidence(
@@ -1034,6 +2488,131 @@ def evaluate_market_signal(
         bias=bias,
         alignment=alignment,
         config=config,
+    )
+
+    spot_eval = _evaluate_spot_vwap_leg(
+        spot_history=spot_history,
+        bias=bias,
+        config=config,
+        market_closed=market_closed,
+        current_time=current_time,
+    )
+
+    pre_straddle_monitor = evaluate_straddle_decay(
+        straddle_history=straddle_history,
+        atm_strike=straddle_atm if straddle_atm is not None else atm_strike,
+        ce_ltp=ce_ltp,
+        pe_ltp=pe_ltp,
+        block_enabled=config.STRADDLE_DECAY_BLOCK_ENABLED,
+        market_closed=market_closed,
+    )
+
+    latest_spot = spot_price
+    if latest_spot is None and spot_history:
+        last_spot = list(spot_history)[-1]
+        latest_spot = _safe_float(
+            getattr(last_spot, "price", getattr(last_spot, "ltp", None))
+            if not isinstance(last_spot, dict)
+            else last_spot.get("price", last_spot.get("ltp"))
+        )
+
+    effective_contract_bias = (
+        bias
+        if bias in (BIAS_BULLISH, BIAS_BEARISH)
+        else spot_eval.get("effectiveBias", bias)
+    )
+    if (
+        s15m.is_ready
+        and s15m.direction in (BIAS_BULLISH, BIAS_BEARISH)
+        and s5m.direction == BIAS_NEUTRAL
+        and effective_contract_bias != s15m.direction
+    ):
+        effective_contract_bias = s15m.direction
+
+    recommended_contract = select_best_option_contract(
+        spot_price=latest_spot,
+        bias=effective_contract_bias,
+        option_rows=option_rows,
+        atm_strike=atm_strike,
+        straddle_state=pre_straddle_monitor.get("straddleState", "WARMING_UP"),
+        adx=spot_eval.get("adx"),
+        config=config,
+        market_closed=market_closed,
+        current_time=current_time,
+    )
+
+    straddle_monitor = evaluate_straddle_decay(
+        straddle_history=straddle_history,
+        atm_strike=straddle_atm if straddle_atm is not None else atm_strike,
+        ce_ltp=ce_ltp,
+        pe_ltp=pe_ltp,
+        block_enabled=config.STRADDLE_DECAY_BLOCK_ENABLED,
+        market_closed=market_closed,
+        selected_contract=recommended_contract,
+        option_rows=option_rows,
+        spot_regime=spot_eval.get("regime"),
+        spot_bias_5m=s5m.direction,
+        spot_bias_15m=s15m.direction,
+        adx=spot_eval.get("adx"),
+    )
+
+    effective_bias = spot_eval.get("effectiveBias", bias)
+    expected_option_type = (
+        "CE"
+        if effective_bias == BIAS_BULLISH
+        else ("PE" if effective_bias == BIAS_BEARISH else None)
+    )
+    use_recommended_for_vwap = bool(
+        recommended_contract is not None
+        and expected_option_type is not None
+        and recommended_contract.get("option_type") == expected_option_type
+    )
+
+    orb_eval = evaluate_orb_status(
+        spot_history=spot_history,
+        spot_price=latest_spot,
+        current_time=current_time,
+        orb_high=orb_high,
+        orb_low=orb_low,
+        market_closed=market_closed,
+    )
+
+    dual_vwap = evaluate_dual_vwap_confirmation(
+        spot_history=spot_history,
+        bias=bias,
+        option_rows=option_rows,
+        atm_strike=atm_strike,
+        config=config,
+        market_closed=market_closed,
+        current_time=current_time,
+        preferred_strike=recommended_contract["strike"] if use_recommended_for_vwap else None,
+        preferred_option_type=recommended_contract["option_type"] if use_recommended_for_vwap else None,
+        orb_status=orb_eval["orbStatus"],
+        orb_high=orb_eval["orbHigh"],
+        orb_low=orb_eval["orbLow"],
+        spot_price=latest_spot,
+        _spot_eval=spot_eval,
+    )
+
+    squeeze_bonus = float(dual_vwap.get("squeezeBonus") or 0.0)
+    if squeeze_bonus > 0.0:
+        score = round(min(100.0, score + squeeze_bonus), 1)
+        breakdown = dict(breakdown)
+        breakdown["squeezeBonus"] = squeeze_bonus
+        breakdown["total"] = score
+        reason = f"{reason} [Writer Squeeze Fuel +10]".strip()
+    else:
+        breakdown = dict(breakdown)
+        breakdown["squeezeBonus"] = 0.0
+
+    pre_breakout_coil = evaluate_pre_breakout_coil(
+        spot_history=spot_history,
+        regime=spot_eval.get("regime", "WARMING_UP"),
+        option_rows=option_rows,
+        atm_strike=atm_strike,
+        straddle_monitor=straddle_monitor,
+        current_time=current_time,
+        market_closed=market_closed,
     )
 
     return MarketSignalResult(
@@ -1085,4 +2664,11 @@ def evaluate_market_signal(
         },
         reason=reason,
         breakdown=breakdown,
+        dualVwapConfirmation=dual_vwap,
+        straddleMonitor=straddle_monitor,
+        recommendedContract=recommended_contract,
+        orbHigh=orb_eval["orbHigh"],
+        orbLow=orb_eval["orbLow"],
+        orbStatus=orb_eval["orbStatus"],
+        preBreakoutCoil=pre_breakout_coil,
     )

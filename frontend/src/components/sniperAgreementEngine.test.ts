@@ -297,9 +297,11 @@ describe("sniperAgreementEngine", () => {
     expect(result.state).toBe("SNIPER_ARMED");
   });
 
-  it("blocks momentum leg when 3M counter-impulse opposes 5M momentum", () => {
+  it("awards partial momentum credit (8/15) on minor 3M pullback inside aligned 15M+5M TRENDING regime", () => {
     const input = {
       ...baseInput(),
+      marketRegime: "TRENDING_UP" as const,
+      structure15m: "BULLISH" as const,
       momentum5m: "BULLISH" as const,
       impulse3m: {
         direction: "BEARISH" as const,
@@ -314,8 +316,18 @@ describe("sniperAgreementEngine", () => {
     const momentumLeg = result.legs.find((l) => l.key === "MOMENTUM_5M");
 
     expect(momentumLeg?.status).toBe("NEUTRAL");
-    expect(momentumLeg?.points).toBe(0);
-    expect(momentumLeg?.reason).toContain("counter-impulse conflict");
+    expect(momentumLeg?.points).toBe(8);
+    expect(momentumLeg?.reason).toContain("partial credit (8/15)");
+
+    // Outside aligned TRENDING regime, counter-impulse still gets 0 pts
+    const unaligned = calculateSniperAgreement({
+      ...input,
+      marketRegime: "SIDEWAYS" as const,
+    });
+    const unalignedLeg = unaligned.legs.find((l) => l.key === "MOMENTUM_5M");
+    expect(unalignedLeg?.status).toBe("NEUTRAL");
+    expect(unalignedLeg?.points).toBe(0);
+    expect(unalignedLeg?.reason).toContain("counter-impulse conflict");
   });
 
   it("enables early 3M impulse when 5M is neutral and 15M structure is aligned", () => {
@@ -377,5 +389,33 @@ describe("sniperAgreementEngine", () => {
     expect(volumeLeg?.status).toBe("NEUTRAL");
     expect(volumeLeg?.points).toBe(0);
     expect(volumeLeg?.reason).toContain("below normal");
+  });
+
+  it("treats non-opposing unconfirmed ATM VWAP and Breakout/Retest as NEUTRAL instead of FAIL", () => {
+    const result = calculateSniperAgreement({
+      ...baseInput(),
+      atmVwapBias: "NEUTRAL",
+      atmVwapConfirmed: false,
+      breakoutRetest: "NONE",
+      breakoutRetestConfirmed: false,
+    });
+
+    expect(result.legs.find((l) => l.key === "ATM_VWAP")?.status).toBe("NEUTRAL");
+    expect(result.legs.find((l) => l.key === "BREAKOUT_RETEST")?.status).toBe("NEUTRAL");
+
+    const failedRetestDrift = calculateSniperAgreement({
+      ...baseInput(),
+      breakoutRetest: "FAILED",
+      breakoutRetestConfirmed: false,
+    });
+    expect(failedRetestDrift.legs.find((l) => l.key === "BREAKOUT_RETEST")?.status).toBe("NEUTRAL");
+
+    const failedRetestSideways = calculateSniperAgreement({
+      ...baseInput(),
+      marketRegime: "SIDEWAYS",
+      breakoutRetest: "FAILED",
+      breakoutRetestConfirmed: false,
+    });
+    expect(failedRetestSideways.legs.find((l) => l.key === "BREAKOUT_RETEST")?.status).toBe("FAIL");
   });
 });

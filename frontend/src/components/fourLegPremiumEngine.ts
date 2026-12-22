@@ -34,8 +34,8 @@ function roundDec(val: number, places: number = 2): number {
  * Monitored contracts:
  * - ATM CE
  * - ATM PE
- * - ATM-100 CE
- * - ATM-100 PE
+ * - Companion strike CE (ATM - 100 for BULLISH/NEUTRAL, ATM + 100 for BEARISH)
+ * - Companion strike PE (ATM - 100 for BULLISH/NEUTRAL, ATM + 100 for BEARISH)
  * 
  * Sign convention:
  * - CE price rise (>0): Bullish for NIFTY
@@ -46,7 +46,8 @@ function roundDec(val: number, places: number = 2): number {
  */
 export function calculateFourLegPremiumDelta(
   rows: OiRow[],
-  atmStrike: number | null
+  atmStrike: number | null,
+  targetBias: "BULLISH" | "BEARISH" | "NEUTRAL" = "NEUTRAL"
 ): FourLegPremiumMetrics {
   const emptyResult: FourLegPremiumMetrics = {
     ceDelta: 0,
@@ -67,12 +68,12 @@ export function calculateFourLegPremiumDelta(
     return emptyResult;
   }
 
-  const lowerStrike = atmStrike - 100;
+  const companionStrike = targetBias === "BEARISH" ? atmStrike + 100 : atmStrike - 100;
 
   const atmCe = rows.find((r) => r.strike === atmStrike && r.optionType === "CE");
   const atmPe = rows.find((r) => r.strike === atmStrike && r.optionType === "PE");
-  const lowerCe = rows.find((r) => r.strike === lowerStrike && r.optionType === "CE");
-  const lowerPe = rows.find((r) => r.strike === lowerStrike && r.optionType === "PE");
+  const lowerCe = rows.find((r) => r.strike === companionStrike && r.optionType === "CE");
+  const lowerPe = rows.find((r) => r.strike === companionStrike && r.optionType === "PE");
 
   const getPriceChange = (row: OiRow | undefined): number => {
     if (!row) return 0;

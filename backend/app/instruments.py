@@ -15,6 +15,7 @@ def load_nifty_option_tokens(expiry_str: str) -> dict:
       { strike(float): {"CE": {"token": str, "lotsize": int},
                          "PE": {"token": str, "lotsize": int}} }
     """
+    normalized_expiry = expiry_str.strip().upper()
     resp = requests.get(settings.INSTRUMENT_MASTER_URL, timeout=15)
     resp.raise_for_status()
     data = resp.json()
@@ -23,7 +24,7 @@ def load_nifty_option_tokens(expiry_str: str) -> dict:
     for inst in data:
         if (inst.get("name") == "NIFTY"
                 and inst.get("instrumenttype") == "OPTIDX"
-                and inst.get("expiry") == expiry_str):
+                and (inst.get("expiry") or "").strip().upper() == normalized_expiry):
             strike = round(float(inst["strike"]) / 100, 2)
             opt_type = "CE" if inst["symbol"].endswith("CE") else "PE"
             strikes.setdefault(strike, {})[opt_type] = {
@@ -32,9 +33,9 @@ def load_nifty_option_tokens(expiry_str: str) -> dict:
             }
 
     if not strikes:
-        raise ValueError(f"No NIFTY options found for expiry={expiry_str!r}.")
+        raise ValueError(f"No NIFTY options found for expiry={normalized_expiry!r}.")
 
-    logger.info("Loaded %d strikes for expiry=%s", len(strikes), expiry_str)
+    logger.info("Loaded %d strikes for expiry=%s", len(strikes), normalized_expiry)
     return strikes
 
 

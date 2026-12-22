@@ -1,10 +1,20 @@
 import {
+  useCallback,
   useEffect,
+  useMemo,
   useState,
   useRef,
 } from "react";
 
-import type { OiRow } from "./types";
+import "./styles/cockpit.css";
+import type {
+  DualVwapConfirmation,
+  OiRow,
+  RecommendedContract,
+  StraddleMonitor,
+  TradeJournalEntry,
+  TradeJournalResponse,
+} from "./types";
 import LiveSignalMonitor from "./components/LiveSignalMonitor";
 
 // import {
@@ -51,6 +61,8 @@ import {
 import SniperDecisionPanel from "./components/SniperDecisionPanel";
 
 import { useOiSocket } from "./hooks/useOiSocket";
+import { resolveSniperDirection } from "./components/sniperDirection";
+import { getCriticalOptionTimestampSec } from "./components/optionFreshness";
 import { OiTable } from "./components/OiTable";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { MarketSignalDiagnostic } from "./components/MarketSignalDiagnostic";
@@ -113,6 +125,18 @@ import {
 import {
   calculateSwingStructure,
 } from "./components/swingStructureEngine";
+
+import { API_BASE_URL } from "./config";
+
+const DEBUG_DIAGNOSTICS =
+  import.meta.env.VITE_DEBUG_LOGS === "true";
+
+function debugLog(...args: unknown[]) {
+  if (DEBUG_DIAGNOSTICS) {
+    // eslint-disable-next-line no-console
+    console.log(...args);
+  }
+}
 
 // ============================================================
 // MARKET SESSION TYPE
@@ -177,14 +201,41 @@ export default function App() {
     rows,
     atmStrike,
     marketSignal,
+    dualVwapConfirmation,
+    straddleMonitor,
+    recommendedContract,
     spotPrice,
+    spotTimestamp,
     previousSpotPrice,
     priceHistory,
     lastUpdate,
+    lastReceivedAtSec,
+    snapshotSeq,
     status,
   } = useOiSocket();
+
+  // Advance engine recalculation epoch on full snapshot updates
+  // or at most once every 500ms so 40ms `tick` frames only update
+  // Spot price & Option Chain LTP cells without re-running heavy engines.
+  const engineEpochRef = useRef<{ seq: number; tsMs: number; epoch: number }>({
+    seq: -1,
+    tsMs: 0,
+    epoch: 0,
+  });
+  const engineNowMs = Date.now();
+  if (
+    snapshotSeq !== engineEpochRef.current.seq ||
+    engineNowMs - engineEpochRef.current.tsMs >= 500
+  ) {
+    engineEpochRef.current = {
+      seq: snapshotSeq,
+      tsMs: engineNowMs,
+      epoch: engineEpochRef.current.epoch + 1,
+    };
+  }
+  const engineEpoch = engineEpochRef.current.epoch;
   useEffect(() => {
-    console.log(
+    debugLog(
       "========== [APP] HISTORY PROP ==========",
       {
         length: priceHistory.length,
@@ -199,8 +250,8 @@ export default function App() {
 
   const snapshotLabel =
     lastUpdate === null
-      ? "Snapshot: waiting for live data"
-      : `Snapshot: ${new Date(lastUpdate * 1000).toLocaleTimeString()}`;
+      ? "Updated: waiting for live data"
+      : `Updated: ${new Date(lastUpdate * 1000).toLocaleTimeString()}`;
 
   /*
    =========================================================
@@ -229,6 +280,131 @@ export default function App() {
   // STEP 43 — Signal persistence & hysteresis state.
   const signalPersistenceRef =
     useRef<SignalPersistenceState>(INITIAL_PERSISTENCE_STATE);
+  const lastPersistenceReceiptRef = useRef<number | null>(null);
+
+  // ==========================================================
+  // COCKPIT ERGONOMICS (FOCUS MODE & AUDIO CHIME)
+  // ==========================================================
+
+  const [focusMode, setFocusMode] = useState<boolean>(true);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [journalOpen, setJournalOpen] = useState<boolean>(false);
+  const [journalEntries, setJournalEntries] = useState<TradeJournalEntry[]>([]);
+  const [journalLoading, setJournalLoading] = useState<boolean>(false);
+  const [journalError, setJournalError] = useState<string | null>(null);
+  const [clockSec, setClockSec] = useState<number>(() => Date.now() / 1000);
+
+  const fetchTodayJournal = useCallback(async () => {
+    setJournalLoading(true);
+    setJournalError(null);
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/journal`);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as TradeJournalResponse;
+      setJournalEntries(Array.isArray(data.entries) ? data.entries : []);
+    } catch (err) {
+      setJournalError(err instanceof Error ? err.message : "Failed to load journal");
+    } finally {
+      setJournalLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchTodayJournal();
+  }, [fetchTodayJournal]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setClockSec(Date.now() / 1000);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const lastChimeAtRef = useRef<number>(0);
+  const prevSniperReadyRef = useRef<boolean>(false);
+  const lastPostedJournalRef = useRef<{ key: string; tsMs: number } | null>(null);
+  const topBarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = topBarRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      document.documentElement.style.setProperty(
+        "--topbar-height",
+        `${Math.ceil(el.getBoundingClientRect().height) + 8}px`
+      );
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const unlockAudioContext = () => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === "suspended") {
+        void audioCtxRef.current.resume();
+      }
+    } catch {
+      // Ignore Web Audio unlock errors
+    }
+  };
+
+  const playReadyChime = () => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        void ctx.resume();
+      }
+
+      const now = ctx.currentTime;
+
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = "sine";
+      osc1.frequency.setValueAtTime(523.25, now);
+      gain1.gain.setValueAtTime(0.001, now);
+      gain1.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc1.connect(gain1);
+      gain1.connect(ctx.destination);
+      osc1.start(now);
+      osc1.stop(now + 0.23);
+
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = "sine";
+      osc2.frequency.setValueAtTime(783.99, now + 0.16);
+      gain2.gain.setValueAtTime(0.001, now + 0.16);
+      gain2.gain.exponentialRampToValueAtTime(0.2, now + 0.19);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+      osc2.connect(gain2);
+      gain2.connect(ctx.destination);
+      osc2.start(now + 0.16);
+      osc2.stop(now + 0.46);
+    } catch {
+      // Ignore browser autoplay / Web Audio errors safely
+    }
+  };
 
   // ==========================================================
   // MARKET SESSION STATE
@@ -267,7 +443,7 @@ export default function App() {
 
           const response =
             await fetch(
-              "http://127.0.0.1:8000/api/session"
+              `${API_BASE_URL}/api/session`
             );
 
           if (!response.ok) {
@@ -351,12 +527,22 @@ export default function App() {
       atmStrike
     );
 
-  // Diagnostic-only confirmation from the ATM option pair's own 10-minute
-  // volume-weighted prices. It does not alter existing entry gates.
+  const backendTargetBias =
+    dualVwapConfirmation?.effectiveBias ??
+    marketSignal?.dualVwapConfirmation?.effectiveBias ??
+    marketSignal?.bias ??
+    null;
+  const targetVwapBias =
+    backendTargetBias === "BULLISH" || backendTargetBias === "BEARISH"
+      ? backendTargetBias
+      : overall.bias;
+
+  // Diagnostic & Agreement confirmation from the target ATM option leg's 10M VWAP.
   const atmVwapConfirmation =
     calculateAtmVwapConfirmation(
       rows,
-      atmStrike
+      atmStrike,
+      targetVwapBias
     );
   // ==========================================================
   // STEP 34.7
@@ -370,7 +556,8 @@ export default function App() {
   const fourLeg =
     calculateFourLegConfirmation(
       rows,
-      atmStrike
+      atmStrike,
+      targetVwapBias
     );
 
   const fourLegStability =
@@ -398,69 +585,69 @@ export default function App() {
       return;
     }
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
-    console.log(
+    debugLog(
       "PAVAN AI — LIVE FOUR LEG DIAGNOSTIC"
     );
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
-    console.log(
+    debugLog(
       "ATM           :",
       fourLeg.atmStrike
     );
 
-    console.log(
+    debugLog(
       "Lower Strike  :",
       fourLeg.lowerStrike
     );
 
-    console.log(
+    debugLog(
       "Available Legs:",
       `${fourLeg.availableLegs}/${fourLeg.requiredLegs}`
     );
 
-    console.log(
+    debugLog(
       "Bullish Legs  :",
       fourLeg.bullishLegs
     );
 
-    console.log(
+    debugLog(
       "Bearish Legs  :",
       fourLeg.bearishLegs
     );
 
-    console.log(
+    debugLog(
       "Mixed Legs    :",
       fourLeg.mixedLegs
     );
 
-    console.log(
+    debugLog(
       "1M Direction  :",
       fourLeg.oneMin.direction
     );
 
-    console.log(
+    debugLog(
       "5M Direction  :",
       fourLeg.fiveMin.direction
     );
 
-    console.log(
+    debugLog(
       "CORE RESULT   :",
       fourLeg.direction
     );
 
-    console.log(
+    debugLog(
       "Reason        :",
       fourLeg.reason
     );
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
@@ -506,7 +693,8 @@ export default function App() {
       calculateFourLegTransition(
         rows,
         previousRows,
-        atmStrike
+        atmStrike,
+        targetVwapBias
       );
   }
 
@@ -573,15 +761,15 @@ export default function App() {
       return;
     }
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
-    console.log(
+    debugLog(
       "PAVAN AI — RAW FOUR LEG TRANSITION DIAGNOSTIC"
     );
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
@@ -589,27 +777,27 @@ export default function App() {
     // BASIC STRUCTURE
     // ----------------------------------------------------------
 
-    console.log(
+    debugLog(
       "ATM              :",
       fourLegTransition.atmStrike
     );
 
-    console.log(
+    debugLog(
       "Lower Strike     :",
       fourLegTransition.lowerStrike
     );
 
-    console.log(
+    debugLog(
       "Required Legs    :",
       fourLegTransition.requiredLegs
     );
 
-    console.log(
+    debugLog(
       "Available Legs   :",
       fourLegTransition.availableLegs
     );
 
-    console.log(
+    debugLog(
       "Baseline Ready   :",
       fourLegTransition.baselineReady
     );
@@ -618,27 +806,27 @@ export default function App() {
     // 1-MINUTE TRANSITIONS
     // ----------------------------------------------------------
 
-    console.log(
+    debugLog(
       "1M Transitions   :",
       fourLegTransition.oneMinTransitions
     );
 
-    console.log(
+    debugLog(
       "1M Bullish Trans :",
       fourLegTransition.oneMinBullishTransitions
     );
 
-    console.log(
+    debugLog(
       "1M Bearish Trans :",
       fourLegTransition.oneMinBearishTransitions
     );
 
-    console.log(
+    debugLog(
       "1M Bullish Activ :",
       fourLegTransition.oneMinBullishActivations
     );
 
-    console.log(
+    debugLog(
       "1M Bearish Activ :",
       fourLegTransition.oneMinBearishActivations
     );
@@ -647,27 +835,27 @@ export default function App() {
     // 5-MINUTE TRANSITIONS
     // ----------------------------------------------------------
 
-    console.log(
+    debugLog(
       "5M Transitions   :",
       fourLegTransition.fiveMinTransitions
     );
 
-    console.log(
+    debugLog(
       "5M Bullish Trans :",
       fourLegTransition.fiveMinBullishTransitions
     );
 
-    console.log(
+    debugLog(
       "5M Bearish Trans :",
       fourLegTransition.fiveMinBearishTransitions
     );
 
-    console.log(
+    debugLog(
       "5M Bullish Activ :",
       fourLegTransition.fiveMinBullishActivations
     );
 
-    console.log(
+    debugLog(
       "5M Bearish Activ :",
       fourLegTransition.fiveMinBearishActivations
     );
@@ -676,12 +864,12 @@ export default function App() {
     // TOTAL TRANSITIONS
     // ----------------------------------------------------------
 
-    console.log(
+    debugLog(
       "Bullish Total    :",
       fourLegTransition.bullishTransitions
     );
 
-    console.log(
+    debugLog(
       "Bearish Total    :",
       fourLegTransition.bearishTransitions
     );
@@ -690,17 +878,17 @@ export default function App() {
     // ENGINE RESULT
     // ----------------------------------------------------------
 
-    console.log(
+    debugLog(
       "Transition State :",
       fourLegTransition.transitionState
     );
 
-    console.log(
+    debugLog(
       "Strength         :",
       fourLegTransition.strength
     );
 
-    console.log(
+    debugLog(
       "Reason           :",
       fourLegTransition.reason
     );
@@ -709,15 +897,15 @@ export default function App() {
     // INDIVIDUAL FOUR LEGS
     // ----------------------------------------------------------
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
-    console.log(
+    debugLog(
       "PAVAN AI — FOUR LEG RAW TRANSITIONS"
     );
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
@@ -725,81 +913,81 @@ export default function App() {
       const leg of fourLegTransition.legs
     ) {
 
-      console.log(
+      debugLog(
         `${leg.strike} ${leg.optionType}`
       );
 
-      console.log(
+      debugLog(
         "  1M Previous Signal :",
         leg.oneMinPrevious
       );
 
-      console.log(
+      debugLog(
         "  1M Current Signal  :",
         leg.oneMinCurrent
       );
 
-      console.log(
+      debugLog(
         "  1M Signal Changed  :",
         leg.oneMinSignalChanged
       );
 
-      console.log(
+      debugLog(
         "  1M Previous Dir    :",
         leg.oneMinDirectionPrevious
       );
 
-      console.log(
+      debugLog(
         "  1M Current Dir     :",
         leg.oneMinDirectionCurrent
       );
 
-      console.log(
+      debugLog(
         "  1M Direction Chg   :",
         leg.oneMinDirectionChanged
       );
 
-      console.log(
+      debugLog(
         "  1M Transition      :",
         leg.oneMinTransition
       );
 
-      console.log(
+      debugLog(
         "  5M Previous Signal :",
         leg.fiveMinPrevious
       );
 
-      console.log(
+      debugLog(
         "  5M Current Signal  :",
         leg.fiveMinCurrent
       );
 
-      console.log(
+      debugLog(
         "  5M Signal Changed  :",
         leg.fiveMinSignalChanged
       );
 
-      console.log(
+      debugLog(
         "  5M Previous Dir    :",
         leg.fiveMinDirectionPrevious
       );
 
-      console.log(
+      debugLog(
         "  5M Current Dir     :",
         leg.fiveMinDirectionCurrent
       );
 
-      console.log(
+      debugLog(
         "  5M Direction Chg   :",
         leg.fiveMinDirectionChanged
       );
 
-      console.log(
+      debugLog(
         "  5M Transition      :",
         leg.fiveMinTransition
       );
 
-      console.log(
+      debugLog(
         "------------------------------------------------------------"
       );
     }
@@ -859,7 +1047,7 @@ export default function App() {
       )
     );
 
-    console.log(
+    debugLog(
       "============================================================"
     );
 
@@ -871,176 +1059,265 @@ export default function App() {
   // PRICE ACTION CONFIRMATION
   // ==========================================================
 
-  const priceAction =
-    calculatePriceActionConfirmation({
-      overallBias:
-        overall.bias,
+  const priceAction = useMemo(
+    () =>
+      calculatePriceActionConfirmation({
+        overallBias:
+          overall.bias,
 
-      currentPrice:
-        spotPrice,
+        currentPrice:
+          spotPrice,
 
-      history:
-        priceHistory,
+        history:
+          priceHistory,
 
-      confirmationState:
-        priceActionConfirmationRef.current,
-    });
+        confirmationState:
+          priceActionConfirmationRef.current,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
+  );
   // ==========================================================
   // STEP 36 — MULTI-TIMEFRAME PRICE ACTION DIAGNOSTIC
   // ==========================================================
 
-  console.log("========== PRICE ACTION DIAGNOSTIC ==========");
-  console.log("NIFTY SPOT:", spotPrice);
-  console.log("PRICE HISTORY SAMPLES:", priceHistory.length);
+  debugLog("========== PRICE ACTION DIAGNOSTIC ==========");
+  debugLog("NIFTY SPOT:", spotPrice);
+  debugLog("PRICE HISTORY SAMPLES:", priceHistory.length);
 
   if (priceHistory.length > 1) {
     const first = priceHistory[0];
     const last = priceHistory[priceHistory.length - 1];
 
-    console.log("========== HISTORY TIME SPAN ==========");
-    console.log("FIRST:", first);
-    console.log("LAST:", last);
-    console.log(
+    debugLog("========== HISTORY TIME SPAN ==========");
+    debugLog("FIRST:", first);
+    debugLog("LAST:", last);
+    debugLog(
       "SPAN SECONDS:",
       last.timestamp - first.timestamp
     );
-    console.log(
+    debugLog(
       "SPAN MINUTES:",
       (last.timestamp - first.timestamp) / 60
     );
   }
 
-  console.log(
+  debugLog(
     "1M CHANGE:",
     priceAction.oneMinChange
   );
 
-  console.log(
+  debugLog(
     "1M DIRECTION:",
     priceAction.oneMinDirection
   );
 
-  console.log(
+  debugLog(
     "5M CHANGE:",
     priceAction.fiveMinChange
   );
 
-  console.log(
+  debugLog(
     "5M DIRECTION:",
     priceAction.fiveMinDirection
   );
 
-  console.log(
+  debugLog(
     "15M CHANGE:",
     priceAction.fifteenMinChange
   );
 
-  console.log(
+  debugLog(
     "15M DIRECTION:",
     priceAction.fifteenMinDirection
   );
 
-  console.log(
+  debugLog(
     "TIMEFRAME ALIGNMENT:",
     priceAction.timeframeAlignment
   );
 
-  console.log(
+  debugLog(
     "5M PERCENT:",
     priceAction.fiveMinPercent
   );
 
-  console.log(
+  debugLog(
     "15M PERCENT:",
     priceAction.fifteenMinPercent
   );
 
-  console.log(
+  debugLog(
     "15M RANGE:",
     priceAction.rangeSize
   );
 
-  console.log(
+  debugLog(
     "MARKET REGIME:",
     priceAction.marketRegime
   );
 
-  console.log(
+  debugLog(
     "OI BIAS:",
     overall.bias
   );
 
-  console.log(
+  debugLog(
     "PRICE ACTION STATUS:",
     priceAction.status
   );
 
-  console.log(
+  debugLog(
     "PRICE ACTION BIAS:",
     priceAction.bias
   );
 
-  console.log(
+  debugLog(
     "BREAKOUT:",
     priceAction.breakout
   );
 
-  console.log(
+  debugLog(
     "BREAKDOWN:",
     priceAction.breakdown
   );
 
-  console.log(
+  debugLog(
     "REASON:",
     priceAction.reason
   );
 
-  console.log("==============================================");
+  debugLog("==============================================");
 
   // ==========================================================
   // STEP 37 — SIGNAL QUALITY & SNIPER ENTRY QUALIFICATION
   // ==========================================================
 
-  const signalQuality =
-    calculateSignalQuality({
-      overallBias:
-        overall.bias,
-      confidence:
-        overall.confidence,
-      marketState:
-        overall.marketState,
-      activeContracts:
-        overall.activeContracts,
-      priceAction,
-      fourLegConfirmation:
-        fourLeg,
-      fourLegTransition,
-      marketSession,
-      rows,
-      atmStrike,
-    });
+  const effectiveDualVwap: DualVwapConfirmation = dualVwapConfirmation ?? {
+    status: "WAITING",
+    spotConfirmed: false,
+    optionConfirmed: false,
+    spotReason: "Waiting for Spot 20 EMA, ADX > 18, and trending regime.",
+    optionReason: "Waiting for candidate option LTP > 10M VWAP and RVOL >= 1.2x.",
+    missingLeg: "BOTH",
+    reason: "Waiting for Spot and Option 10M VWAP confirmation.",
+    ema20: null,
+    ema20Slope: null,
+    adx: null,
+    regime: priceAction.marketRegime,
+    candidateContract: null,
+    candidateVwapStatus: "Warming",
+    candidateVolumeRatio: null,
+  };
 
-  console.log("========== SIGNAL QUALITY DIAGNOSTIC ==========");
-  console.log("STATUS:", signalQuality.status);
-  console.log("GRADE:", signalQuality.grade);
-  console.log("SCORE:", signalQuality.score);
-  console.log("BIAS:", signalQuality.bias);
-  console.log("IS SNIPER READY:", signalQuality.isSniperReady);
-  console.log("IS 1M PULLBACK:", signalQuality.is1MPullback);
-  console.log("REASON:", signalQuality.reason);
-  console.log("SCORE BREAKDOWN:", signalQuality.scoreBreakdown);
-  console.log("==============================================");
+  const effectiveStraddleMonitor: StraddleMonitor | null = straddleMonitor ?? null;
 
-  // ==========================================================
-  // STEP 43.1 — SIGNAL FRESHNESS EVALUATION
-  // ==========================================================
-
-  const currentEvalTime = lastUpdate ?? Math.floor(Date.now() / 1000);
-  const dataFreshness = evaluateDataFreshness(
-    lastUpdate,
-    currentEvalTime,
-    priceHistory.length > 0 ? priceHistory[priceHistory.length - 1].timestamp : null
+  const signalQuality = useMemo(
+    () =>
+      calculateSignalQuality({
+        overallBias:
+          overall.bias,
+        confidence:
+          overall.confidence,
+        marketState:
+          overall.marketState,
+        activeContracts:
+          overall.activeContracts,
+        priceAction,
+        fourLegConfirmation:
+          fourLeg,
+        fourLegTransition,
+        marketSession,
+        rows,
+        atmStrike,
+        dualVwapConfirmation: effectiveDualVwap,
+        straddleMonitor: effectiveStraddleMonitor,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
   );
+
+  debugLog("========== SIGNAL QUALITY DIAGNOSTIC ==========");
+  debugLog("STATUS:", signalQuality.status);
+  debugLog("GRADE:", signalQuality.grade);
+  debugLog("SCORE:", signalQuality.score);
+  debugLog("BIAS:", signalQuality.bias);
+  debugLog("IS SNIPER READY:", signalQuality.isSniperReady);
+  debugLog("IS 1M PULLBACK:", signalQuality.is1MPullback);
+  debugLog("REASON:", signalQuality.reason);
+  debugLog("SCORE BREAKDOWN:", signalQuality.scoreBreakdown);
+  debugLog("==============================================");
+
+  // ==========================================================
+  // STEP 43.1 — SIGNAL FRESHNESS EVALUATION (CLIENT RECEIPT CLOCK)
+  // ==========================================================
+
+  const latestSpotTimestampSec =
+    priceHistory.length > 0 &&
+    typeof priceHistory[priceHistory.length - 1]?.timestamp === "number" &&
+    Number.isFinite(priceHistory[priceHistory.length - 1].timestamp)
+      ? priceHistory[priceHistory.length - 1].timestamp
+      : lastReceivedAtSec;
+
+  const effectiveSpotTimestampSec =
+    typeof spotTimestamp === "number" &&
+    Number.isFinite(spotTimestamp) &&
+    spotTimestamp > 0
+      ? spotTimestamp
+      : latestSpotTimestampSec;
+
+  const criticalOptionTimestampSec = getCriticalOptionTimestampSec(
+    rows,
+    atmStrike,
+    recommendedContract
+  );
+  const effectiveOptionTimestampSec =
+    criticalOptionTimestampSec === 0
+      ? 0
+      : lastReceivedAtSec !== null && criticalOptionTimestampSec !== null
+        ? Math.min(lastReceivedAtSec, criticalOptionTimestampSec)
+        : lastReceivedAtSec;
+
+  const currentEvalTime =
+    lastReceivedAtSec !== null ? Math.max(lastReceivedAtSec, clockSec) : clockSec;
+  const dataFreshness = evaluateDataFreshness(
+    effectiveOptionTimestampSec,
+    currentEvalTime,
+    effectiveSpotTimestampSec,
+    {
+      FRESH_THRESHOLD_SECONDS: 7.0,
+      AGING_THRESHOLD_SECONDS: 15.0,
+    }
+  );
+  useEffect(() => {
+    if (dataFreshness.status !== "STALE") return;
+    const nowSec = Date.now() / 1000;
+    console.warn("[DATA FRESHNESS] STALE", {
+      clientTimeSec: currentEvalTime,
+      wallClockSec: nowSec,
+      packetReceiveTimeSec: lastReceivedAtSec,
+      spotTimestampSec: effectiveSpotTimestampSec,
+      rawSpotTimestampSec: spotTimestamp,
+      latestPriceHistoryTsSec: latestSpotTimestampSec,
+      packetAgeSec:
+        lastReceivedAtSec !== null ? Number((currentEvalTime - lastReceivedAtSec).toFixed(2)) : null,
+      spotAgeSec:
+        effectiveSpotTimestampSec !== null
+          ? Number((currentEvalTime - effectiveSpotTimestampSec).toFixed(2))
+          : null,
+      optionFreshness: dataFreshness.optionFreshness,
+      spotFreshness: dataFreshness.spotFreshness,
+    });
+  }, [
+    dataFreshness.status,
+    dataFreshness.optionFreshness,
+    dataFreshness.spotFreshness,
+    currentEvalTime,
+    lastReceivedAtSec,
+    effectiveSpotTimestampSec,
+    spotTimestamp,
+    latestSpotTimestampSec,
+  ]);
 
   // ==========================================================
   // STEP 38.1 — SNIPER DATA READINESS
@@ -1063,19 +1340,27 @@ export default function App() {
   // use the directional Four-Leg confirmation as a fallback.
   // ==========================================================
 
+  const backendAuthoritativeBias =
+    dualVwapConfirmation?.effectiveBias ??
+    marketSignal?.dualVwapConfirmation?.effectiveBias ??
+    marketSignal?.bias ??
+    null;
+
+  const priceActionMatchesBackend =
+    (backendAuthoritativeBias === "BULLISH" ||
+      backendAuthoritativeBias === "BEARISH") &&
+    (priceAction.bias === backendAuthoritativeBias ||
+      (priceAction.fifteenMinDirection === backendAuthoritativeBias &&
+        priceAction.fiveMinDirection === backendAuthoritativeBias));
+
   const sniperDirection:
     | "LONG"
     | "SHORT"
     | null =
-    overall.bias === "BULLISH"
-      ? "LONG"
-      : overall.bias === "BEARISH"
-        ? "SHORT"
-        : fourLeg.direction === "BULLISH"
-          ? "LONG"
-          : fourLeg.direction === "BEARISH"
-            ? "SHORT"
-            : null;
+    resolveSniperDirection(
+      backendAuthoritativeBias,
+      priceActionMatchesBackend
+    );
 
   // ==========================================================
   // STEP 38.3 — ATM OI + PRICE CONFIRMATION
@@ -1150,26 +1435,44 @@ export default function App() {
     isReady: marketSignal?.impulse3m?.isReady ?? (priceHistory.length >= 4),
   };
 
-  const sniperCoreRows =
+  const coreTargetBias: "BULLISH" | "BEARISH" | "NEUTRAL" =
+    sniperDirection === "LONG"
+      ? "BULLISH"
+      : sniperDirection === "SHORT"
+        ? "BEARISH"
+        : targetVwapBias;
+
+  const coreCompanionStrike =
     atmStrike !== null
+      ? coreTargetBias === "BEARISH"
+        ? atmStrike + 100
+        : atmStrike - 100
+      : null;
+
+  const sniperCoreRows =
+    atmStrike !== null && coreCompanionStrike !== null
       ? rows.filter(
         (row) =>
           (row.strike === atmStrike ||
-            row.strike === atmStrike - 100) &&
+            row.strike === coreCompanionStrike) &&
           (row.optionType === "CE" ||
             row.optionType === "PE")
       )
       : [];
 
+  const coreRowsHaveLiveVolume =
+    sniperCoreRows.length === 4 &&
+    sniperCoreRows.every(
+      (row) =>
+        typeof row.volume === "number" &&
+        Number.isFinite(row.volume) &&
+        row.volume > 0
+    );
+
   const sniperVolumeConfirmed =
-    (liveRvolRatio !== null && liveRvolRatio >= 1.05) ||
-    (sniperCoreRows.length === 4 &&
-      sniperCoreRows.every(
-        (row) =>
-          typeof row.volume === "number" &&
-          Number.isFinite(row.volume) &&
-          row.volume > 0
-      ));
+    liveRvolRatio !== null
+      ? liveRvolRatio >= 1.05
+      : coreRowsHaveLiveVolume;
 
   const sniperLiquidity =
     sniperCoreRows.length === 0
@@ -1179,175 +1482,200 @@ export default function App() {
         reason:
           "Four core option rows are not available.",
       }
-      : sniperVolumeConfirmed
-        ? {
-          state: "HIGH" as const,
-          score: 100,
-          reason:
-            liveRvolRatio !== null
-              ? `Relative volume participation is verified (${liveRvolRatio.toFixed(2)}x RVOL${liveRvolLevel ? ` — ${liveRvolLevel}` : ""}).`
-              : "All four core option contracts have live volume; participation proxy is HIGH.",
-        }
-        : sniperCoreRows.length >= 2
+      : liveRvolRatio !== null
+        ? liveRvolRatio >= 0.65
           ? {
-            state: "MEDIUM" as const,
-            score: 60,
+            state: "HIGH" as const,
+            score: 100,
             reason:
-              "Core option data is available but full volume participation is not confirmed.",
+              `Relative volume participation is verified (${liveRvolRatio.toFixed(2)}x RVOL${liveRvolLevel ? ` — ${liveRvolLevel}` : ""}).`,
           }
-          : {
-            state: "LOW" as const,
-            score: 30,
+          : liveRvolRatio >= 0.35
+            ? {
+              state: "MEDIUM" as const,
+              score: 60,
+              reason:
+                `Relative volume is moderate (${liveRvolRatio.toFixed(2)}x RVOL; >= 0.65x needed for HIGH liquidity).`,
+            }
+            : {
+              state: "LOW" as const,
+              score: 30,
+              reason:
+                `Relative volume is thin (${liveRvolRatio.toFixed(2)}x RVOL < 0.35x).`,
+            }
+        : coreRowsHaveLiveVolume
+          ? {
+            state: "HIGH" as const,
+            score: 100,
             reason:
-              "Insufficient live option volume participation.",
-          };
+              "All four core option contracts have live volume; participation proxy is HIGH.",
+          }
+          : sniperCoreRows.length >= 2
+            ? {
+              state: "MEDIUM" as const,
+              score: 60,
+              reason:
+                "Core option data is available but full volume participation is not confirmed.",
+            }
+            : {
+              state: "LOW" as const,
+              score: 30,
+              reason:
+                "Insufficient live option volume participation.",
+            };
+
+  const breakoutRetestConfirmed = priceAction.breakoutRetest
+    ? priceAction.breakoutRetest.state === "BREAKOUT_DETECTED" ||
+      priceAction.breakoutRetest.state === "RETEST_CONFIRMED" ||
+      priceAction.breakoutRetest.state === "RESUMPTION_CONFIRMED" ||
+      (priceAction.breakoutRetest.state as string) === "RETEST_HOLDING" ||
+      priceAction.breakoutRetest.retestConfirmed ||
+      priceAction.breakoutRetest.resumptionConfirmed
+    : undefined;
 
   // ==========================================================
   // STEP 38.6 — SNIPER AGREEMENT ENGINE
   // ==========================================================
 
-  let sniperAgreement:
+  const sniperAgreement:
     | SniperAgreementResult
-    | null = null;
+    | null = useMemo(
+    () =>
+      sniperDirection === null
+        ? null
+        : calculateSniperAgreement({
+            direction:
+              sniperDirection,
 
-  if (
-    sniperDirection !== null
-  ) {
-    sniperAgreement =
-      calculateSniperAgreement({
-        direction:
-          sniperDirection,
+            marketRegime:
+              sniperMarketRegime,
 
-        marketRegime:
-          sniperMarketRegime,
+            structure15m:
+              priceAction.fifteenMinDirection,
 
-        structure15m:
-          priceAction.fifteenMinDirection,
+            momentum5m:
+              priceAction.fiveMinDirection,
 
-        momentum5m:
-          priceAction.fiveMinDirection,
+            impulse3m:
+              liveImpulse3m,
 
-        impulse3m:
-          liveImpulse3m,
+            oiSignal:
+              atmOiAgreement.signal,
 
-        oiSignal:
-          atmOiAgreement.signal,
+            oiPriceConfirmed:
+              atmOiAgreement.confirmed,
 
-        oiPriceConfirmed:
-          atmOiAgreement.confirmed,
+            oiPriceReason:
+              atmOiAgreement.reason,
 
-        oiPriceReason:
-          atmOiAgreement.reason,
+            volumeRatio:
+              liveRvolRatio,
 
-        volumeRatio:
-          liveRvolRatio,
+            rvolLevel:
+              liveRvolLevel,
 
-        rvolLevel:
-          liveRvolLevel,
+            volumeConfirmed:
+              sniperVolumeConfirmed,
 
-        volumeConfirmed:
-          sniperVolumeConfirmed,
+            atmVwapBias:
+              atmVwapConfirmation.bias,
 
-        atmVwapBias:
-          atmVwapConfirmation.bias,
+            atmVwapConfirmed:
+              atmVwapConfirmation.status ===
+              "CONFIRMED",
 
-        atmVwapConfirmed:
-          atmVwapConfirmation.status ===
-          "CONFIRMED",
+            fourLegBias:
+              fourLeg.direction,
 
-        fourLegBias:
-          fourLeg.direction,
+            fourLegStable:
+              fourLegStability.isStable,
 
-        fourLegStable:
-          fourLegStability.isStable,
+            fourLegConfirmed:
+              fourLeg.availableLegs ===
+              fourLeg.requiredLegs &&
+              (
+                fourLeg.direction ===
+                "BULLISH" ||
+                fourLeg.direction ===
+                "BEARISH"
+              ),
 
-        fourLegConfirmed:
-          fourLeg.availableLegs ===
-          fourLeg.requiredLegs &&
-          (
-            fourLeg.direction ===
-            "BULLISH" ||
-            fourLeg.direction ===
-            "BEARISH"
-          ),
-
-        breakoutRetest:
-          priceAction.breakoutRetest?.direction === "BULLISH"
-            ? "BULLISH"
-            : priceAction.breakoutRetest?.direction === "BEARISH"
-              ? "BEARISH"
-              : priceAction.breakout
+            breakoutRetest:
+              priceAction.breakoutRetest?.direction === "BULLISH"
                 ? "BULLISH"
-                : priceAction.breakdown
+                : priceAction.breakoutRetest?.direction === "BEARISH"
                   ? "BEARISH"
-                  : "NONE",
+                  : priceAction.breakout
+                    ? "BULLISH"
+                    : priceAction.breakdown
+                      ? "BEARISH"
+                      : "NONE",
 
-        breakoutRetestConfirmed:
-          priceAction.breakoutRetest
-            ? priceAction.breakoutRetest.retestConfirmed || priceAction.breakoutRetest.resumptionConfirmed
-            : undefined,
+            breakoutRetestConfirmed,
 
-        liquidity:
-          sniperLiquidity,
+            liquidity:
+              sniperLiquidity,
 
-        dataReady:
-          sniperDataReady,
+            dataReady:
+              sniperDataReady,
 
-        dangerousMarket:
-          false,
+            dangerousMarket:
+              false,
 
-        reversalCooldown:
-          priceAction.cooldownRemainingSeconds >
-          0,
+            reversalCooldown:
+              priceAction.cooldownRemainingSeconds >
+              0,
 
-        existingEngineVeto:
-          false,
-      });
-  }
+            existingEngineVeto:
+              false,
+          }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
+  );
 
-  console.log(
+  debugLog(
     "========== STEP 38.6 — SNIPER AGREEMENT =========="
   );
-  console.log(
+  debugLog(
     "DATA READY:",
     sniperDataReady
   );
-  console.log(
+  debugLog(
     "DIRECTION:",
     sniperDirection
   );
-  console.log(
+  debugLog(
     "STATE:",
     sniperAgreement?.state ??
     "DATA_NOT_READY"
   );
-  console.log(
+  debugLog(
     "SCORE:",
     sniperAgreement?.score ??
     0
   );
-  console.log(
+  debugLog(
     "AGREEMENT:",
     sniperAgreement
       ? `${sniperAgreement.agreementCount}/${sniperAgreement.legs.length}`
       : "0/8"
   );
-  console.log(
+  debugLog(
     "LIQUIDITY:",
     sniperAgreement?.liquidity ??
     sniperLiquidity
   );
-  console.log(
+  debugLog(
     "SUMMARY:",
     sniperAgreement?.summary ??
     "Waiting for a valid directional setup."
   );
-  console.log(
+  debugLog(
     "LEGS:",
     sniperAgreement?.legs ??
     []
   );
-  console.log(
+  debugLog(
     "=================================================="
   );
 
@@ -1363,14 +1691,29 @@ export default function App() {
     priceAction.cooldownRemainingSeconds > 0 ||
     (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
 
-  const updatedPersistence = updateSignalPersistence({
-    incomingDirection: rawDirection,
-    timestamp: currentEvalTime,
-    currentState: signalPersistenceRef.current,
-    hasHardInvalidation,
-    invalidationReason: hasHardInvalidation ? "Safety-critical invalidation active" : undefined,
-  });
-  signalPersistenceRef.current = updatedPersistence;
+  const isNewSnapshotForPersistence =
+    lastReceivedAtSec !== null &&
+    lastReceivedAtSec !== lastPersistenceReceiptRef.current;
+
+  const updatedPersistence =
+    hasHardInvalidation || isNewSnapshotForPersistence
+      ? updateSignalPersistence({
+          incomingDirection: rawDirection,
+          timestamp: currentEvalTime,
+          currentState: signalPersistenceRef.current,
+          hasHardInvalidation,
+          invalidationReason: hasHardInvalidation ? "Safety-critical invalidation active" : undefined,
+        })
+      : signalPersistenceRef.current;
+
+  useEffect(() => {
+    if (hasHardInvalidation || isNewSnapshotForPersistence) {
+      signalPersistenceRef.current = updatedPersistence;
+      if (isNewSnapshotForPersistence) {
+        lastPersistenceReceiptRef.current = lastReceivedAtSec;
+      }
+    }
+  }, [hasHardInvalidation, isNewSnapshotForPersistence, lastReceivedAtSec, updatedPersistence]);
 
   // ==========================================================
   // STEP 38.6 — SNIPER QUALITY ENGINE
@@ -1465,10 +1808,7 @@ export default function App() {
                 ? "BEARISH"
                 : "NONE",
 
-      breakoutRetestConfirmed:
-        priceAction.breakoutRetest
-          ? priceAction.breakoutRetest.retestConfirmed || priceAction.breakoutRetest.resumptionConfirmed
-          : undefined,
+      breakoutRetestConfirmed,
 
       liquidity:
         sniperLiquidity,
@@ -1482,6 +1822,9 @@ export default function App() {
       reversalCooldown:
         priceAction.cooldownRemainingSeconds >
         0,
+
+      squeezeBonus:
+        effectiveDualVwap.squeezeBonus ?? 0,
     };
 
     sniperQuality =
@@ -1512,9 +1855,9 @@ export default function App() {
         triggerPrice !== null
         ? sniperDirection === "LONG"
           ? spotPrice >
-          triggerPrice * 1.0025
+          triggerPrice * 1.004
           : spotPrice <
-          triggerPrice * 0.9975
+          triggerPrice * 0.996
         : false;
 
     // Use a typed local object so the exact quality input passed
@@ -1564,24 +1907,24 @@ export default function App() {
       });
   }
 
-  console.log("========== SNIPER AGREEMENT DIAGNOSTIC ==========");
+  debugLog("========== SNIPER AGREEMENT DIAGNOSTIC ==========");
 
   if (sniperAgreement) {
-    console.log("STATE:", sniperAgreement.state);
-    console.log("SCORE:", sniperAgreement.score);
-    console.log(
+    debugLog("STATE:", sniperAgreement.state);
+    debugLog("SCORE:", sniperAgreement.score);
+    debugLog(
       "AGREEMENT:",
       `${sniperAgreement.agreementCount}/${sniperAgreement.legs.length}`
     );
-    console.log(
+    debugLog(
       "REQUIRED:",
       sniperAgreement.requiredAgreement
     );
 
-    console.log("---- LEGS ----");
+    debugLog("---- LEGS ----");
 
     sniperAgreement.legs.forEach((leg) => {
-      console.log(
+      debugLog(
         leg.key,
         "|",
         leg.label,
@@ -1596,115 +1939,115 @@ export default function App() {
       );
     });
 
-    console.log("---- REASONS ----");
+    debugLog("---- REASONS ----");
 
     sniperAgreement.reasons.forEach((reason) => {
-      console.log(reason);
+      debugLog(reason);
     });
 
-    console.log("---- VETOES ----");
+    debugLog("---- VETOES ----");
 
-    console.log(
+    debugLog(
       sniperAgreement.hardVetoes
     );
   } else {
-    console.log("SNIPER AGREEMENT: null");
+    debugLog("SNIPER AGREEMENT: null");
   }
 
-  console.log(
+  debugLog(
     "===============================================");
 
-  console.log(
+  debugLog(
     "========== STEP 38.6 — SNIPER QUALITY =========="
   );
-  console.log(
+  debugLog(
     "STATE:",
     sniperQuality?.state ??
     "DATA_NOT_READY"
   );
-  console.log(
+  debugLog(
     "DIRECTION:",
     sniperQuality?.direction ??
     null
   );
-  console.log(
+  debugLog(
     "SCORE:",
     sniperQuality?.score ??
     0
   );
-  console.log(
+  debugLog(
     "TRIGGER READY:",
     sniperQuality?.triggerReady ??
     false
   );
-  console.log(
+  debugLog(
     "REASON:",
     sniperQuality?.reason ??
     "Quality engine is waiting for Agreement."
   );
-  console.log(
+  debugLog(
     "FACTORS:",
     sniperQuality?.factors ??
     []
   );
-  console.log(
+  debugLog(
     "================================================"
   );
 
-  console.log(
+  debugLog(
     "========== STEP 38.7 — SNIPER TRIGGER =========="
   );
-  console.log(
+  debugLog(
     "STATE:",
     sniperTrigger?.state ??
     "DATA_NOT_READY"
   );
-  console.log(
+  debugLog(
     "TYPE:",
     sniperTrigger?.triggerType ??
     "NONE"
   );
-  console.log(
+  debugLog(
     "ENTRY:",
     sniperTrigger?.entryPrice ??
     null
   );
-  console.log(
+  debugLog(
     "STOP:",
     sniperTrigger?.stopLoss ??
     null
   );
-  console.log(
+  debugLog(
     "TARGET 1:",
     sniperTrigger?.target1 ??
     null
   );
-  console.log(
+  debugLog(
     "TARGET 2:",
     sniperTrigger?.target2 ??
     null
   );
-  console.log(
+  debugLog(
     "RR1:",
     sniperTrigger?.riskReward1 ??
     0
   );
-  console.log(
+  debugLog(
     "RR2:",
     sniperTrigger?.riskReward2 ??
     0
   );
-  console.log(
+  debugLog(
     "TRIGGER READY:",
     sniperTrigger?.triggerReady ??
     false
   );
-  console.log(
+  debugLog(
     "REASON:",
     sniperTrigger?.reason ??
     "Trigger engine is waiting for a qualified setup."
   );
-  console.log(
+  debugLog(
     "================================================"
   );
 
@@ -1743,15 +2086,15 @@ export default function App() {
       atmStrike,
     });
 
-  console.log("========== SNIPER ENTRY DIAGNOSTIC ==========");
-  console.log("ENTRY STATE:", sniperEntry.entryState);
-  console.log("ACTION:", sniperEntry.action);
-  console.log("DIRECTION:", sniperEntry.direction);
-  console.log("TRIGGER:", sniperEntry.trigger);
-  console.log("QUALIFICATION:", sniperEntry.entryQualification);
-  console.log("REASON:", sniperEntry.reason);
-  console.log("IS DUPLICATE:", sniperEntry.isDuplicateTrigger);
-  console.log("==============================================");
+  debugLog("========== SNIPER ENTRY DIAGNOSTIC ==========");
+  debugLog("ENTRY STATE:", sniperEntry.entryState);
+  debugLog("ACTION:", sniperEntry.action);
+  debugLog("DIRECTION:", sniperEntry.direction);
+  debugLog("TRIGGER:", sniperEntry.trigger);
+  debugLog("QUALIFICATION:", sniperEntry.entryQualification);
+  debugLog("REASON:", sniperEntry.reason);
+  debugLog("IS DUPLICATE:", sniperEntry.isDuplicateTrigger);
+  debugLog("==============================================");
 
   // ==========================================================
   // STEP 47D — 5M SWING STRUCTURE ENGINE
@@ -1812,115 +2155,110 @@ export default function App() {
   // STEP 39 — FINAL SNIPER DECISION
   // ==========================================================
 
-  const sniperDecision =
-    calculateSniperDecision({
-      agreementState:
-        sniperAgreement?.state ??
-        (sniperDataReady
-          ? "WATCH"
-          : "DATA_NOT_READY"),
+  const istNowDate = new Date(clockSec * 1000 + 5.5 * 3600 * 1000);
+  const istMinutesOfDay = istNowDate.getUTCHours() * 60 + istNowDate.getUTCMinutes();
+  const isPastEntryCutoff = !marketSession?.isClosed && istMinutesOfDay >= 15 * 60 + 10;
 
-      agreement:
-        sniperAgreement,
+  const sniperDecision = useMemo(
+    () =>
+      calculateSniperDecision({
+        agreementState:
+          sniperAgreement?.state ??
+          (sniperDataReady
+            ? "WATCH"
+            : "DATA_NOT_READY"),
 
-      quality:
-        sniperQuality,
+        agreement:
+          sniperAgreement,
 
-      trigger:
-        sniperTrigger,
+        quality:
+          sniperQuality,
 
-      executionPlan:
-        sniperExecutionPlan,
+        trigger:
+          sniperTrigger,
 
-      optionExecutionPlan:
-        sniperOptionExecutionPlan,
+        executionPlan:
+          sniperExecutionPlan,
 
-      dataReady:
-        sniperDataReady,
+        optionExecutionPlan:
+          sniperOptionExecutionPlan,
 
-      dangerousMarket:
-        false,
+        dataReady:
+          sniperDataReady,
 
-      reversalCooldown:
-        priceAction.cooldownRemainingSeconds >
-        0,
-    });
+        dangerousMarket:
+          false,
 
-  console.log(
+        reversalCooldown:
+          priceAction.cooldownRemainingSeconds >
+          0,
+
+        dualVwapConfirmation:
+          effectiveDualVwap,
+
+        straddleMonitor:
+          effectiveStraddleMonitor,
+
+        persistenceConfirmed:
+          updatedPersistence.isConfirmed,
+
+        entryCutoffBlocked:
+          Boolean(effectiveDualVwap.entryCutoffBlocked || isPastEntryCutoff),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
+  );
+
+  debugLog(
     "========== FINAL SNIPER DECISION =========="
   );
-  console.log(
+  debugLog(
     "STATE:",
     sniperDecision.state
   );
-  console.log(
+  debugLog(
     "DIRECTION:",
     sniperDecision.direction
   );
-  console.log(
+  debugLog(
     "SCORE:",
     sniperDecision.score
   );
-  console.log(
+  debugLog(
     "TRIGGER READY:",
     sniperDecision.triggerReady
   );
-  console.log(
+  debugLog(
     "ENTRY:",
     sniperDecision.entryPrice
   );
-  console.log(
+  debugLog(
     "STOP:",
     sniperDecision.stopLoss
   );
-  console.log(
+  debugLog(
     "TARGET 1:",
     sniperDecision.target1
   );
-  console.log(
+  debugLog(
     "TARGET 2:",
     sniperDecision.target2
   );
-  console.log(
+  debugLog(
     "TRIGGER TYPE:",
     sniperDecision.triggerType
   );
-  console.log(
+  debugLog(
     "REASON:",
     sniperDecision.reason
   );
-  console.log(
+  debugLog(
     "FACTORS:",
     sniperDecision.factors
   );
-  console.log(
+  debugLog(
     "===========================================");
 
-  // Preserve the last confirmed direction so an opposite OI reading
-  // cannot immediately flip price-action confirmation during chop.
-  useEffect(() => {
-    const latest =
-      priceHistory[priceHistory.length - 1];
-
-    if (!latest) {
-      return;
-    }
-
-    priceActionConfirmationRef.current =
-      getNextPriceActionConfirmationState(
-        priceAction,
-        priceActionConfirmationRef.current,
-        latest.timestamp
-      );
-
-    sniperEntryMemoryRef.current =
-      getNextSniperEntryState(
-        sniperEntry,
-        sniperEntryMemoryRef.current,
-        latest.timestamp,
-        latest.price
-      );
-  }, [priceAction, sniperEntry, priceHistory]);
   // Preserve the last confirmed direction so an opposite OI reading
   // cannot immediately flip price-action confirmation during chop.
   useEffect(() => {
@@ -2019,6 +2357,230 @@ export default function App() {
             ? "🔵"
             : "●";
 
+  const isSniperReadyNow =
+    Boolean(sniperDecision.triggerReady) || sniperDecision.state === "TRADE_READY";
+  const isMarketLive = Boolean(marketSession?.isLive);
+  const isFeedStale = lastReceivedAtSec !== null && !dataFreshness.isActionable;
+  const effectiveBackendBias =
+    dualVwapConfirmation?.effectiveBias ??
+    marketSignal?.dualVwapConfirmation?.effectiveBias ??
+    marketSignal?.bias;
+  const rawRecommendedContract =
+    !dataFreshness.isActionable ||
+    status !== "open" ||
+    marketSession?.isClosed ||
+    effectiveBackendBias === "NEUTRAL"
+      ? null
+      : recommendedContract;
+
+  // Debounce brief NEUTRAL bias flickers (hold last contract up to 3 ticks / 15s)
+  // so Selected Contract doesn't jump between active and empty states.
+  // NEVER hold an opposite-direction contract when sniperDirection flips actively.
+  const [effectiveRecommendedContract, setEffectiveRecommendedContract] =
+    useState<RecommendedContract | null>(null);
+  const neutralContractGraceRef = useRef<{
+    lastContract: RecommendedContract | null;
+    missedTicks: number;
+    neutralSinceMs: number | null;
+    lastReceiptSec: number | null;
+  }>({
+    lastContract: null,
+    missedTicks: 0,
+    neutralSinceMs: null,
+    lastReceiptSec: null,
+  });
+
+  useEffect(() => {
+    const hardClear =
+      !dataFreshness.isActionable ||
+      status !== "open" ||
+      Boolean(marketSession?.isClosed);
+
+    if (hardClear) {
+      neutralContractGraceRef.current = {
+        lastContract: null,
+        missedTicks: 0,
+        neutralSinceMs: null,
+        lastReceiptSec: lastReceivedAtSec,
+      };
+      setEffectiveRecommendedContract(null);
+      return;
+    }
+
+    const grace = neutralContractGraceRef.current;
+
+    const conflictsWithSniperDirection = (contract: RecommendedContract): boolean =>
+      (sniperDirection === "LONG" && contract.option_type !== "CE") ||
+      (sniperDirection === "SHORT" && contract.option_type !== "PE");
+
+    if (rawRecommendedContract !== null) {
+      if (conflictsWithSniperDirection(rawRecommendedContract)) {
+        neutralContractGraceRef.current = {
+          lastContract: null,
+          missedTicks: 0,
+          neutralSinceMs: null,
+          lastReceiptSec: lastReceivedAtSec,
+        };
+        setEffectiveRecommendedContract(null);
+        return;
+      }
+
+      // Immediately accept the new contract (including opposite-direction flips)
+      // with zero grace delay so an opposite-direction contract is never displayed.
+      neutralContractGraceRef.current = {
+        lastContract: rawRecommendedContract,
+        missedTicks: 0,
+        neutralSinceMs: null,
+        lastReceiptSec: lastReceivedAtSec,
+      };
+      setEffectiveRecommendedContract(rawRecommendedContract);
+      return;
+    }
+
+    if (!grace.lastContract) {
+      setEffectiveRecommendedContract(null);
+      return;
+    }
+
+    // Immediately invalidate held contract if sniperDirection flipped to a conflicting active direction.
+    if (conflictsWithSniperDirection(grace.lastContract)) {
+      neutralContractGraceRef.current = {
+        lastContract: null,
+        missedTicks: 0,
+        neutralSinceMs: null,
+        lastReceiptSec: lastReceivedAtSec,
+      };
+      setEffectiveRecommendedContract(null);
+      return;
+    }
+
+    const nowMs = Date.now();
+    const neutralSince = grace.neutralSinceMs ?? nowMs;
+    const isNewTick =
+      lastReceivedAtSec !== null && lastReceivedAtSec !== grace.lastReceiptSec;
+    const missedTicks = isNewTick ? grace.missedTicks + 1 : grace.missedTicks;
+    const elapsedMs = nowMs - neutralSince;
+
+    if (elapsedMs >= 15_000 && missedTicks >= 3) {
+      neutralContractGraceRef.current = {
+        lastContract: null,
+        missedTicks: 0,
+        neutralSinceMs: null,
+        lastReceiptSec: lastReceivedAtSec,
+      };
+      setEffectiveRecommendedContract(null);
+    } else {
+      neutralContractGraceRef.current = {
+        lastContract: grace.lastContract,
+        missedTicks,
+        neutralSinceMs: neutralSince,
+        lastReceiptSec: lastReceivedAtSec,
+      };
+      setEffectiveRecommendedContract(grace.lastContract);
+    }
+  }, [
+    rawRecommendedContract,
+    sniperDirection,
+    lastReceivedAtSec,
+    clockSec,
+    dataFreshness.isActionable,
+    status,
+    marketSession?.isClosed,
+  ]);
+
+  const isReversalCooldownActive = priceAction.cooldownRemainingSeconds > 0;
+  const contractConflictsWithDecision =
+    effectiveRecommendedContract !== null &&
+    (sniperDecision.direction === null ||
+      (sniperDecision.direction === "LONG" && effectiveRecommendedContract.option_type !== "CE") ||
+      (sniperDecision.direction === "SHORT" && effectiveRecommendedContract.option_type !== "PE"));
+
+  useEffect(() => {
+    const wasReady = prevSniperReadyRef.current;
+    prevSniperReadyRef.current = isSniperReadyNow;
+
+    if (!wasReady && isSniperReadyNow) {
+      if (isMarketLive && effectiveRecommendedContract && sniperDecision.state === "TRADE_READY") {
+        const direction =
+          sniperDecision.direction === "LONG"
+            ? "BULLISH"
+            : sniperDecision.direction === "SHORT"
+              ? "BEARISH"
+              : effectiveRecommendedContract.option_type === "CE"
+                ? "BULLISH"
+                : "BEARISH";
+        const journalKey = `${effectiveRecommendedContract.symbol}|${direction}`;
+        const nowMs = Date.now();
+        const lastPosted = lastPostedJournalRef.current;
+        const alreadyPosted =
+          lastPosted !== null &&
+          lastPosted.key === journalKey &&
+          nowMs - lastPosted.tsMs < 300_000;
+
+        if (!alreadyPosted) {
+          lastPostedJournalRef.current = { key: journalKey, tsMs: nowMs };
+          void fetch(`${API_BASE_URL}/api/journal`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              timestamp: nowMs / 1000,
+              symbol: effectiveRecommendedContract.symbol,
+              direction,
+              strike_type: effectiveRecommendedContract.moneyness,
+              entry: effectiveRecommendedContract.entry_price,
+              sl: effectiveRecommendedContract.stop_loss,
+              t1: effectiveRecommendedContract.target_1,
+              t2: effectiveRecommendedContract.target_2,
+              adx: effectiveDualVwap.adx ?? null,
+              rvol: effectiveRecommendedContract.rvol ?? null,
+              quality_score: sniperDecision.score ?? null,
+              agreement_count: sniperDecision.agreement?.agreementCount ?? null,
+              spot_price: spotPrice,
+              straddle_state: effectiveStraddleMonitor?.straddleState ?? "",
+              key_takeaway: effectiveRecommendedContract.key_takeaway?.label ?? "",
+            }),
+          })
+            .then(() => fetchTodayJournal())
+            .catch(() => {
+              // Ignore transient journal POST failures without breaking UI
+            });
+        } else {
+          void fetchTodayJournal();
+        }
+      } else {
+        void fetchTodayJournal();
+      }
+    }
+
+    if (!wasReady && isSniperReadyNow && isMarketLive && soundEnabled) {
+      const now = Date.now();
+      if (now - lastChimeAtRef.current >= 60_000) {
+        lastChimeAtRef.current = now;
+        playReadyChime();
+      }
+    }
+  }, [
+    isSniperReadyNow,
+    isMarketLive,
+    soundEnabled,
+    effectiveRecommendedContract,
+    sniperDecision.state,
+    sniperDecision.direction,
+    sniperDecision.score,
+    sniperDecision.agreement,
+    effectiveDualVwap.adx,
+    effectiveStraddleMonitor?.straddleState,
+    spotPrice,
+    fetchTodayJournal,
+  ]);
+
+  const straddleTone =
+    effectiveStraddleMonitor?.straddleState === "EXPANDING"
+      ? { bg: "rgba(32, 201, 151, 0.16)", fg: "#20c997", border: "rgba(32, 201, 151, 0.45)" }
+      : effectiveStraddleMonitor?.straddleState === "DECAYING"
+        ? { bg: "rgba(224, 49, 49, 0.18)", fg: "#ff8787", border: "rgba(224, 49, 49, 0.45)" }
+        : { bg: "rgba(134, 142, 150, 0.15)", fg: "#adb5bd", border: "#495057" };
+
 
   //  const sniperDirection =
   // overall.bias === "BULLISH"
@@ -2043,241 +2605,541 @@ export default function App() {
     <div
       style={{
         minHeight: "100vh",
-        backgroundColor:
-          "#121417",
-        fontFamily:
-          "system-ui, sans-serif",
-        padding: 24,
-        boxSizing:
-          "border-box",
+        backgroundColor: "#121417",
+        fontFamily: "system-ui, sans-serif",
+        boxSizing: "border-box",
       }}
     >
       {/* =====================================================
-          HEADER
+          STICKY TOP EXECUTION BAR
       ===================================================== */}
 
-      <header
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 16,
-          marginBottom: 16,
-          flexWrap: "wrap",
-        }}
-      >
-
-        <h1
-          style={{
-            color: "#e9ecef",
-            fontSize: 20,
-            margin: 0,
-          }}
-        >
-          NIFTY Options — Live OI
-        </h1>
-
-
-        {/* ==================================================
-            MARKET SESSION
-        ================================================== */}
-
-        <span
-          title={
-            marketSession?.description ??
-            "Checking market session..."
-          }
-          style={{
-            display:
-              "inline-flex",
-            alignItems:
-              "center",
-            gap: 6,
-            fontSize: 13,
-            fontWeight: 600,
-            color:
-              marketSessionColor,
-          }}
-        >
-
-          <span>
-            {marketSessionSymbol}
-          </span>
-
-          {marketSession?.label ??
-            "CHECKING MARKET"}
-
-        </span>
-
-
-        {/* ==================================================
-            FEED / WEBSOCKET STATUS
-
-            This is NOT the market status.
-        ================================================== */}
-
-        <span
-          title="WebSocket feed connection status"
-          style={{
-            display:
-              "inline-flex",
-            alignItems:
-              "center",
-            gap: 6,
-            fontSize: 12,
-            color: "#adb5bd",
-          }}
-        >
-
-          <span
+      <div className="sticky-top-bar" ref={topBarRef}>
+        <div className="sticky-top-bar-inner">
+          {/* Left: Brand, Spot, Sniper Decision, Contract, Straddle */}
+          <div
             style={{
-              width: 8,
-              height: 8,
-              borderRadius:
-                "50%",
-              backgroundColor:
-                STATUS_COLORS[
-                status
-                ] ??
-                "#868e96",
-              display:
-                "inline-block",
-            }}
-          />
-
-          Feed: {status}
-
-        </span>
-
-
-        {/* ==================================================
-            ATM
-        ================================================== */}
-
-        {atmStrike !== null && (
-
-          <span
-            style={{
-              fontSize: 13,
-              color:
-                "#adb5bd",
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              flexWrap: "nowrap",
             }}
           >
-            ATM: {atmStrike}
-          </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span
+                style={{
+                  fontSize: 15,
+                  fontWeight: 800,
+                  color: "#e9ecef",
+                  letterSpacing: 0.2,
+                }}
+              >
+                NIFTY OI
+              </span>
 
-        )}
+              <span
+                title={`WebSocket feed: ${status}`}
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  backgroundColor: STATUS_COLORS[status] ?? "#868e96",
+                  display: "inline-block",
+                }}
+              />
 
+              <span
+                title={marketSession?.description ?? "Checking market session..."}
+                style={{
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  fontSize: 10,
+                  fontWeight: 800,
+                  letterSpacing: 0.4,
+                  backgroundColor: marketSession?.isClosed
+                    ? "rgba(245, 159, 0, 0.14)"
+                    : marketSession?.isLive
+                      ? "rgba(32, 201, 151, 0.16)"
+                      : "rgba(134, 142, 150, 0.15)",
+                  color: marketSession?.isClosed
+                    ? "#f59f00"
+                    : marketSession?.isLive
+                      ? "#20c997"
+                      : marketSessionColor,
+                  border: `1px solid ${
+                    marketSession?.isClosed
+                      ? "rgba(245, 159, 0, 0.38)"
+                      : marketSession?.isLive
+                        ? "rgba(32, 201, 151, 0.45)"
+                        : "#495057"
+                  }`,
+                }}
+              >
+                {marketSession?.isClosed
+                  ? "MARKET CLOSED"
+                  : marketSession?.isLive
+                    ? "LIVE"
+                    : `${marketSessionSymbol} ${marketSession?.label ?? "CHECKING"}`}
+              </span>
+            </div>
 
-        {/* ==================================================
-            NIFTY SPOT
-        ================================================== */}
-
-        {spotPrice !== null && (
-
-          <span
-            style={{
-              display:
-                "inline-flex",
-              alignItems:
-                "center",
-              gap: 8,
-              fontSize: 14,
-              fontWeight: 700,
-              color:
-                "#e9ecef",
-            }}
-          >
-
-            NIFTY:{" "}
-
-            <strong>
-              {spotPrice.toFixed(
-                2
+            {/* Live NIFTY Spot */}
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "3px 10px",
+                borderRadius: 6,
+                backgroundColor: "#1a1d21",
+                border: "1px solid #2b2f33",
+                fontSize: 13,
+              }}
+            >
+              <span style={{ color: "#868e96", fontWeight: 600 }}>Spot</span>
+              <strong className="tabular-nums" style={{ color: "#f8f9fa" }}>
+                {spotPrice !== null ? spotPrice.toFixed(2) : "--"}
+              </strong>
+              {spotChange !== null && (
+                <span className="tabular-nums" style={{ color: spotDirectionColor, fontWeight: 700, fontSize: 12 }}>
+                  {spotChange > 0 ? "+" : ""}
+                  {spotChange.toFixed(2)} {spotDirectionSymbol}
+                </span>
               )}
-            </strong>
+            </div>
 
-
-            {spotChange !==
-              null && (
-
+            {/* Sniper Decision Badge (WAIT vs READY) */}
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "4px 10px",
+                borderRadius: 999,
+                fontSize: 12,
+                fontWeight: 800,
+                backgroundColor: isSniperReadyNow
+                  ? "rgba(32, 201, 151, 0.2)"
+                  : "rgba(245, 159, 0, 0.16)",
+                color: isSniperReadyNow ? "#20c997" : "#f59f00",
+                border: `1px solid ${isSniperReadyNow ? "#20c997" : "rgba(245, 159, 0, 0.5)"}`,
+              }}
+            >
+              <span>Sniper:</span>
+              <span>{isSniperReadyNow ? "READY" : "WAIT"}</span>
+              {sniperDecision.direction !== null && (
                 <span
                   style={{
-                    color:
-                      spotDirectionColor,
-                    fontWeight: 700,
+                    color: sniperDecision.direction === "LONG" ? "#20c997" : "#ff8787",
+                    fontWeight: 800,
                   }}
                 >
-
-                  {spotChange > 0
-                    ? "+"
-                    : ""}
-
-                  {spotChange.toFixed(
-                    2
-                  )}
-
+                  ·{" "}
+                  {sniperDecision.state === "TRADE_READY" ||
+                  sniperDecision.triggerReady
+                    ? sniperDecision.direction === "LONG"
+                      ? "BUY CE"
+                      : "BUY PE"
+                    : sniperDecision.direction === "LONG"
+                      ? "Leaning CE"
+                      : "Leaning PE"}
                 </span>
-
               )}
+            </div>
 
-
-            <span
+            {/* Selected Contract */}
+            <div
+              title={
+                contractConflictsWithDecision
+                  ? `${
+                      sniperDecision.direction === null
+                        ? `No confirmed Sniper direction for ${effectiveRecommendedContract?.symbol}`
+                        : `Contract (${effectiveRecommendedContract?.symbol}) disagrees with Sniper direction (${sniperDecision.direction})`
+                    }${isReversalCooldownActive ? " during reversal cooldown" : ""}`
+                  : undefined
+              }
               style={{
-                color:
-                  spotDirectionColor,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "3px 10px",
+                borderRadius: 6,
+                backgroundColor:
+                  sniperDecision.state === "TRADE_READY" && effectiveRecommendedContract
+                    ? "rgba(16, 185, 129, 0.16)"
+                    : "#1a1d21",
+                border: isFeedStale
+                  ? "1px solid rgba(224, 49, 49, 0.45)"
+                  : contractConflictsWithDecision
+                    ? "1px solid rgba(245, 159, 0, 0.5)"
+                    : sniperDecision.state === "TRADE_READY" && effectiveRecommendedContract
+                      ? "1px solid #10b981"
+                      : effectiveRecommendedContract
+                        ? "1px solid rgba(32, 201, 151, 0.3)"
+                        : "1px solid #2b2f33",
+                opacity:
+                  isFeedStale ||
+                  contractConflictsWithDecision ||
+                  sniperDecision.state === "TRADE_READY"
+                    ? 1
+                    : 0.6,
+                fontSize: 12,
+              }}
+            >
+              {isFeedStale ? (
+                <span style={{ color: "#ff8787", fontWeight: 700 }}>
+                  STALE (
+                  {dataFreshness.spotFreshness === "STALE" && dataFreshness.optionFreshness === "STALE"
+                    ? "Spot & Packet "
+                    : dataFreshness.spotFreshness === "STALE"
+                      ? "Spot "
+                      : "Packet "}
+                  {dataFreshness.ageSeconds}s)
+                </span>
+              ) : contractConflictsWithDecision && effectiveRecommendedContract ? (
+                <span style={{ color: "#f59f00", fontWeight: 700 }}>
+                  {effectiveRecommendedContract.symbol} · PENDING
+                  {isReversalCooldownActive ? " (Cooldown)" : ""}
+                </span>
+              ) : effectiveRecommendedContract ? (
+                <>
+                  <strong style={{ color: "#f8f9fa" }}>{effectiveRecommendedContract.symbol}</strong>
+                  <span
+                    style={{
+                      color: sniperDecision.state === "TRADE_READY" ? "#34d399" : "#20c997",
+                      fontWeight: 700,
+                    }}
+                  >
+                    Entry ₹{effectiveRecommendedContract.entry_price.toFixed(2)}
+                  </span>
+                  <span
+                    style={{
+                      color: sniperDecision.state === "TRADE_READY" ? "#fb7185" : "#ff8787",
+                      fontWeight: 700,
+                    }}
+                  >
+                    SL ₹{effectiveRecommendedContract.stop_loss.toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                <span style={{ color: "#868e96" }}>Contract: Awaiting bias</span>
+              )}
+            </div>
+
+            {/* ATM Straddle Pill */}
+            <div
+              title={effectiveStraddleMonitor?.reason ?? "Waiting for ATM straddle data"}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "3px 10px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 800,
+                backgroundColor: straddleTone.bg,
+                color: straddleTone.fg,
+                border: `1px solid ${straddleTone.border}`,
+              }}
+            >
+              <span>Straddle: {effectiveStraddleMonitor?.straddleState ?? "WARMING_UP"}</span>
+              {effectiveStraddleMonitor?.netChange !== null &&
+              effectiveStraddleMonitor?.netChange !== undefined &&
+              effectiveStraddleMonitor?.pctChange !== null &&
+              effectiveStraddleMonitor?.pctChange !== undefined ? (
+                <span>
+                  ({effectiveStraddleMonitor.netChange >= 0 ? "+" : ""}
+                  {effectiveStraddleMonitor.netChange.toFixed(1)} /{" "}
+                  {effectiveStraddleMonitor.pctChange >= 0 ? "+" : ""}
+                  {effectiveStraddleMonitor.pctChange.toFixed(1)}%)
+                </span>
+              ) : effectiveStraddleMonitor?.combinedAtmPremium != null ? (
+                <span>(₹{effectiveStraddleMonitor.combinedAtmPremium.toFixed(1)})</span>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Right: Today's Signals, Sound Alert & Focus Mode Controls */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "nowrap" }}>
+            <button
+              type="button"
+              onClick={() => {
+                setJournalOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    void fetchTodayJournal();
+                  }
+                  return next;
+                });
+              }}
+              title="View today's automatically logged SNIPER READY signals (GET /api/journal)"
+              style={{
+                padding: "5px 10px",
+                borderRadius: 999,
+                fontSize: 11,
                 fontWeight: 700,
+                cursor: "pointer",
+                backgroundColor: journalOpen
+                  ? "rgba(59, 130, 246, 0.22)"
+                  : "#1e293b",
+                color: journalOpen || journalEntries.length > 0 ? "#93c5fd" : "#cbd5e1",
+                border: `1px solid ${journalOpen ? "#3b82f6" : "#334155"}`,
               }}
             >
+              📋 Today's Signals ({journalEntries.length})
+            </button>
 
-              {spotDirectionSymbol}{" "}
-              {spotDirection}
-
-            </span>
-
-          </span>
-
-        )}
-
-
-        {/* ==================================================
-            LAST UPDATE
-        ================================================== */}
-
-        {lastUpdate !==
-          null && (
-
-            <span
+            <button
+              type="button"
+              onClick={() => {
+                unlockAudioContext();
+                setSoundEnabled((prev) => !prev);
+              }}
+              title="Toggle two-tone audio alert when SNIPER READY flips to YES during live market hours"
               style={{
-                fontSize: 13,
-                color:
-                  "#868e96",
+                padding: "5px 10px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: "pointer",
+                backgroundColor: soundEnabled
+                  ? "rgba(59, 130, 246, 0.18)"
+                  : "#1e293b",
+                color: soundEnabled ? "#93c5fd" : "#94a3b8",
+                border: `1px solid ${soundEnabled ? "rgba(59, 130, 246, 0.55)" : "#334155"}`,
               }}
             >
+              {soundEnabled ? "🔔 Sound: ON" : "🔇 Sound: OFF"}
+            </button>
 
-              Updated{" "}
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                padding: 2,
+                borderRadius: 999,
+                backgroundColor: "#1e293b",
+                border: "1px solid #334155",
+                gap: 2,
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  unlockAudioContext();
+                  setFocusMode(true);
+                }}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  border: "none",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  backgroundColor: focusMode ? "rgba(59, 130, 246, 0.25)" : "transparent",
+                  color: focusMode ? "#e2e8f0" : "#94a3b8",
+                }}
+              >
+                Focus Mode
+              </button>
 
-              {new Date(
-                lastUpdate * 1000
-              ).toLocaleTimeString()}
+              <button
+                type="button"
+                onClick={() => {
+                  unlockAudioContext();
+                  setFocusMode(false);
+                }}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  border: "none",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  backgroundColor: !focusMode ? "rgba(59, 130, 246, 0.25)" : "transparent",
+                  color: !focusMode ? "#e2e8f0" : "#94a3b8",
+                }}
+              >
+                Diagnostics
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
 
-            </span>
-
-          )}
-
-      </header>
-
+      <div className="cockpit-main">
 
       {/* =====================================================
-          MARKET SESSION DESCRIPTION
+          TODAY'S SIGNALS JOURNAL DRAWER
       ===================================================== */}
 
-      {marketSession && (
+      {journalOpen && (
+        <div
+          style={{
+            marginBottom: 14,
+            padding: "12px 14px",
+            borderRadius: 10,
+            border: "1px solid rgba(116, 192, 252, 0.45)",
+            backgroundColor: "#14181d",
+            boxShadow: "0 6px 20px rgba(0, 0, 0, 0.35)",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              marginBottom: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <strong style={{ fontSize: 13, color: "#f8f9fa", letterSpacing: 0.4 }}>
+                TODAY'S SIGNALS ({journalEntries.length})
+              </strong>
+              <span style={{ fontSize: 11, color: "#868e96" }}>
+                Auto-logged SNIPER READY entries from trade_journal.csv
+              </span>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => void fetchTodayJournal()}
+                disabled={journalLoading}
+                style={{
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: journalLoading ? "wait" : "pointer",
+                  backgroundColor: "#1f2937",
+                  color: "#74c0fc",
+                  border: "1px solid #374151",
+                }}
+              >
+                {journalLoading ? "Refreshing…" : "Refresh"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setJournalOpen(false)}
+                style={{
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  backgroundColor: "#1f2937",
+                  color: "#adb5bd",
+                  border: "1px solid #374151",
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          {journalError ? (
+            <div style={{ fontSize: 12, color: "#ff8787" }}>
+              Could not load today's journal: {journalError}
+            </div>
+          ) : journalEntries.length === 0 ? (
+            <div style={{ fontSize: 12, color: "#868e96" }}>
+              No SNIPER READY signals logged yet today.
+            </div>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table
+                style={{
+                  width: "100%",
+                  borderCollapse: "collapse",
+                  fontSize: 12,
+                  color: "#e9ecef",
+                }}
+              >
+                <thead>
+                  <tr style={{ borderBottom: "1px solid #2b2f33", color: "#868e96", textAlign: "left" }}>
+                    <th style={{ padding: "6px 8px" }}>Time</th>
+                    <th style={{ padding: "6px 8px" }}>Contract</th>
+                    <th style={{ padding: "6px 8px" }}>Entry</th>
+                    <th style={{ padding: "6px 8px" }}>SL</th>
+                    <th style={{ padding: "6px 8px" }}>T1</th>
+                    <th style={{ padding: "6px 8px" }}>ADX</th>
+                    <th style={{ padding: "6px 8px" }}>RVOL</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {journalEntries
+                    .slice()
+                    .reverse()
+                    .map((entry, idx) => {
+                      const istTime = entry.timestamp_ist
+                        ? new Date(entry.timestamp_ist).toLocaleTimeString("en-IN", {
+                            timeZone: "Asia/Kolkata",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                          })
+                        : "—";
+                      const dirColor =
+                        entry.direction === "BULLISH"
+                          ? "#20c997"
+                          : entry.direction === "BEARISH"
+                            ? "#ff8787"
+                            : "#adb5bd";
+                      return (
+                        <tr
+                          key={`${entry.timestamp_ist}-${entry.symbol}-${idx}`}
+                          style={{ borderBottom: "1px solid #212529" }}
+                        >
+                          <td style={{ padding: "6px 8px", whiteSpace: "nowrap", color: "#adb5bd" }}>
+                            {istTime}
+                          </td>
+                          <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>
+                            <strong style={{ color: dirColor }}>{entry.symbol || "—"}</strong>{" "}
+                            {entry.moneyness && (
+                              <span style={{ fontSize: 10, color: "#868e96" }}>
+                                ({entry.moneyness})
+                              </span>
+                            )}
+                          </td>
+                          <td style={{ padding: "6px 8px", fontWeight: 700, color: "#20c997" }}>
+                            {entry.entry_price !== null ? `₹${entry.entry_price.toFixed(2)}` : "—"}
+                          </td>
+                          <td style={{ padding: "6px 8px", fontWeight: 700, color: "#ff8787" }}>
+                            {entry.stop_loss !== null ? `₹${entry.stop_loss.toFixed(2)}` : "—"}
+                          </td>
+                          <td style={{ padding: "6px 8px", fontWeight: 700, color: "#69db7c" }}>
+                            {entry.target_1 !== null ? `₹${entry.target_1.toFixed(2)}` : "—"}
+                          </td>
+                          <td style={{ padding: "6px 8px" }}>
+                            {entry.adx !== null ? entry.adx.toFixed(1) : "—"}
+                          </td>
+                          <td style={{ padding: "6px 8px" }}>
+                            {entry.rvol !== null ? `${entry.rvol.toFixed(2)}x` : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* =====================================================
+          MARKET SESSION & COMPACT META STRIP
+      ===================================================== */}
+
+      {marketSession && (marketSession.isClosed || !focusMode) && (
 
         <div
           style={{
-            marginBottom: 16,
+            marginBottom: 14,
             padding:
-              "10px 14px",
+              "8px 12px",
             borderRadius: 8,
             border:
               "1px solid #343a40",
@@ -2286,38 +3148,52 @@ export default function App() {
             color:
               "#adb5bd",
             fontSize: 12,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
           }}
         >
-
-          <strong
-            style={{
-              color:
-                marketSessionColor,
-            }}
-          >
-            {marketSession.label}
-          </strong>
-
-          {" — "}
-
-          {marketSession.description}
-
-          {marketSession.isClosed && (
-            <div
+          <div>
+            <strong
               style={{
-                marginTop: 6,
-                fontSize: 12,
-                color: "#adb5bd",
+                color:
+                  marketSessionColor,
               }}
             >
-              Latest available market snapshot is shown.
-              Live OI signal generation is paused.
-            </div>
-          )}
+              {marketSession.label}
+            </strong>
 
+            {" — "}
+
+            {marketSession.description}
+
+            {marketSession.isClosed && (
+              <span> Latest available market snapshot is shown; live OI signal generation is paused.</span>
+            )}
+          </div>
+
+          <div style={{ fontSize: 11, color: "#868e96", whiteSpace: "nowrap" }}>
+            {atmStrike !== null ? `ATM: ${atmStrike} · ` : ""}
+            {lastUpdate !== null
+              ? `Updated ${new Date(lastUpdate * 1000).toLocaleTimeString()}`
+              : "Waiting for tick"}
+          </div>
         </div>
 
       )}
+
+      {/* =====================================================
+          2-COLUMN DESKTOP COCKPIT GRID
+      ===================================================== */}
+
+      <div className="cockpit-grid">
+
+        {/* -------------------------------------------------
+            LEFT COLUMN: DECISION, PRICE ACTION, READINESS
+        ------------------------------------------------- */}
+        <div className="cockpit-left">
 
       {/* =====================================================
           STEP 39 & 40 — SNIPER DECISION & VOLATILITY PANEL
@@ -2328,8 +3204,13 @@ export default function App() {
         priceAction={priceAction}
         dataFreshness={dataFreshness}
         signalPersistence={updatedPersistence}
+        signalQuality={signalQuality}
         executionPlan={sniperExecutionPlan}
         optionPlan={sniperOptionExecutionPlan}
+        recommendedContract={effectiveRecommendedContract}
+        optionRows={rows}
+        marketClosed={Boolean(marketSession?.isClosed)}
+        focusMode={focusMode}
       />
 
       {/* =====================================================
@@ -2338,8 +3219,8 @@ export default function App() {
 
       <div
         style={{
-          marginBottom: 16,
-          padding: 16,
+          marginBottom: 0,
+          padding: "12px 14px",
           borderRadius: 10,
           border:
             "1px solid #343a40",
@@ -2603,6 +3484,130 @@ export default function App() {
             {priceAction.marketRegime}
           </span>
 
+          {/* ATM Straddle Decay Check (Chop Filter) */}
+          <span
+            title={
+              effectiveStraddleMonitor?.reason ??
+              "Waiting for ATM CE + PE straddle premium data."
+            }
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              color: "#adb5bd",
+            }}
+          >
+            ATM Straddle:{" "}
+            <span
+              style={{
+                fontSize: 11,
+                padding: "2px 8px",
+                borderRadius: 999,
+                fontWeight: 800,
+                backgroundColor:
+                  effectiveStraddleMonitor?.straddleState === "EXPANDING"
+                    ? "rgba(32, 201, 151, 0.16)"
+                    : effectiveStraddleMonitor?.straddleState === "DECAYING"
+                      ? "rgba(224, 49, 49, 0.18)"
+                      : "rgba(134, 142, 150, 0.15)",
+                color:
+                  effectiveStraddleMonitor?.straddleState === "EXPANDING"
+                    ? "#20c997"
+                    : effectiveStraddleMonitor?.straddleState === "DECAYING"
+                      ? "#ff8787"
+                      : "#adb5bd",
+                border: `1px solid ${
+                  effectiveStraddleMonitor?.straddleState === "EXPANDING"
+                    ? "rgba(32, 201, 151, 0.45)"
+                    : effectiveStraddleMonitor?.straddleState === "DECAYING"
+                      ? "rgba(224, 49, 49, 0.45)"
+                      : "#495057"
+                }`,
+              }}
+            >
+              {effectiveStraddleMonitor?.straddleState ?? "WARMING_UP"}
+              {effectiveStraddleMonitor?.netChange !== null &&
+              effectiveStraddleMonitor?.netChange !== undefined &&
+              effectiveStraddleMonitor?.pctChange !== null &&
+              effectiveStraddleMonitor?.pctChange !== undefined
+                ? ` (${effectiveStraddleMonitor.netChange >= 0 ? "+" : ""}${effectiveStraddleMonitor.netChange.toFixed(2)} pts / ${effectiveStraddleMonitor.pctChange >= 0 ? "+" : ""}${effectiveStraddleMonitor.pctChange.toFixed(2)}%)`
+                : effectiveStraddleMonitor?.combinedAtmPremium != null
+                  ? ` (₹${effectiveStraddleMonitor.combinedAtmPremium.toFixed(2)})`
+                  : ""}
+            </span>
+          </span>
+
+          {/* Opening Range Breakout (ORB 09:15-09:30 IST) */}
+          <span
+            title="Opening Range (09:15-09:30 IST) High / Low & Breakout Status"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              color: "#adb5bd",
+            }}
+          >
+            ORB:{" "}
+            <span
+              style={{
+                fontSize: 11,
+                padding: "2px 8px",
+                borderRadius: 999,
+                fontWeight: 800,
+                backgroundColor:
+                  marketSignal?.orbStatus === "ABOVE_ORB_HIGH"
+                    ? "rgba(32, 201, 151, 0.16)"
+                    : marketSignal?.orbStatus === "BELOW_ORB_LOW"
+                      ? "rgba(224, 49, 49, 0.18)"
+                      : marketSignal?.orbStatus === "INSIDE_ORB"
+                        ? "rgba(245, 159, 0, 0.14)"
+                        : "rgba(134, 142, 150, 0.15)",
+                color:
+                  marketSignal?.orbStatus === "ABOVE_ORB_HIGH"
+                    ? "#20c997"
+                    : marketSignal?.orbStatus === "BELOW_ORB_LOW"
+                      ? "#ff8787"
+                      : marketSignal?.orbStatus === "INSIDE_ORB"
+                        ? "#fcc419"
+                        : "#adb5bd",
+                border: `1px solid ${
+                  marketSignal?.orbStatus === "ABOVE_ORB_HIGH"
+                    ? "rgba(32, 201, 151, 0.45)"
+                    : marketSignal?.orbStatus === "BELOW_ORB_LOW"
+                      ? "rgba(224, 49, 49, 0.45)"
+                      : marketSignal?.orbStatus === "INSIDE_ORB"
+                        ? "rgba(245, 159, 0, 0.45)"
+                        : "#495057"
+                }`,
+              }}
+            >
+              {marketSignal?.orbHigh != null && marketSignal?.orbLow != null
+                ? `${marketSignal.orbHigh.toFixed(1)} / ${marketSignal.orbLow.toFixed(1)} · ${marketSignal.orbStatus ?? "FORMING"}`
+                : marketSignal?.orbStatus ?? "FORMING"}
+            </span>
+          </span>
+
+          {/* Pre-Breakout Coil Tag */}
+          {marketSignal?.preBreakoutCoil && (
+            <span
+              title="Tight 15M range (< 22 pts) with active writer unwinding/squeeze while ATM Straddle stopped decaying"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                fontSize: 11,
+                padding: "2px 9px",
+                borderRadius: 999,
+                fontWeight: 800,
+                backgroundColor: "rgba(252, 196, 25, 0.18)",
+                color: "#fcc419",
+                border: "1px solid #fcc419",
+                boxShadow: "0 0 8px rgba(252, 196, 25, 0.25)",
+              }}
+            >
+              ⚡ COILED · WATCH BREAKOUT
+            </span>
+          )}
+
           {/* 15M Range */}
           <span style={{ color: "#adb5bd" }}>
             15M Range:{" "}
@@ -2625,475 +3630,123 @@ export default function App() {
             </strong>
           </span>
 
-          {/* Spot ATR & Volatility */}
-          <span style={{ color: "#adb5bd" }}>
-            Spot ATR (14M):{" "}
-            <strong style={{ color: priceAction.atr ? "#74c0fc" : "#868e96" }}>
-              {priceAction.atr ? `${priceAction.atr.toFixed(2)} pts` : "UNAVAILABLE"}
-            </strong>
-            {" "}
-            <span
-              style={{
-                fontSize: 11,
-                padding: "2px 6px",
-                borderRadius: 4,
-                backgroundColor:
-                  priceAction.volatilityState === "HIGH"
-                    ? "#3b1212"
-                    : priceAction.volatilityState === "NORMAL"
-                      ? "#123b20"
-                      : priceAction.volatilityState === "LOW"
-                        ? "#102a45"
-                        : "#2b2f33",
-                color:
-                  priceAction.volatilityState === "HIGH"
-                    ? "#ff8787"
-                    : priceAction.volatilityState === "NORMAL"
-                      ? "#69db7c"
-                      : priceAction.volatilityState === "LOW"
-                        ? "#74c0fc"
-                        : "#868e96",
-                fontWeight: 700,
-              }}
-            >
-              {priceAction.volatilityState ?? "UNAVAILABLE"}
-            </span>
-          </span>
-          {/* Recent High */}
-
-          <span
-            style={{
-              color:
-                "#adb5bd",
-            }}
-          >
-
-            Recent High:{" "}
-
-            <strong
-              style={{
-                color:
-                  "#e9ecef",
-              }}
-            >
-
-              {priceAction.recentHigh !==
-                null
-                ? priceAction.recentHigh.toFixed(
-                  2
-                )
-                : "--"}
-
-            </strong>
-
-          </span>
-
-
-          {/* Recent Low */}
-
-          <span
-            style={{
-              color:
-                "#adb5bd",
-            }}
-          >
-
-            Recent Low:{" "}
-
-            <strong
-              style={{
-                color:
-                  "#e9ecef",
-              }}
-            >
-
-              {priceAction.recentLow !==
-                null
-                ? priceAction.recentLow.toFixed(
-                  2
-                )
-                : "--"}
-
-            </strong>
-
-          </span>
-
-
-          {/* Breakout */}
-
-          <span
-            style={{
-              color:
-                priceAction.breakout
-                  ? "#75b798"
-                  : "#868e96",
-              fontWeight: 600,
-            }}
-          >
-
-            Breakout:{" "}
-
-            {priceAction.breakout
-              ? "YES"
-              : "NO"}
-
-          </span>
-
-
-          {/* Breakdown */}
-
-          <span
-            style={{
-              color:
-                priceAction.breakdown
-                  ? "#ea868f"
-                  : "#868e96",
-              fontWeight: 600,
-            }}
-          >
-
-            Breakdown:{" "}
-
-            {priceAction.breakdown
-              ? "YES"
-              : "NO"}
-
-          </span>
-
-
-          {/* Samples */}
-
-          <span
-            style={{
-              color:
-                "#adb5bd",
-            }}
-          >
-
-            Samples:{" "}
-
-            <strong
-              style={{
-                color:
-                  "#e9ecef",
-              }}
-            >
-              {priceHistory.length}
-            </strong>
-
-          </span>
-
-        </div>
-
-      </div>
-
-
-      {/* =====================================================
-          AUTHORITATIVE NIFTY MARKET SIGNAL DIAGNOSTICS
-      ===================================================== */}
-
-      <MarketSignalDiagnostic
-        marketSignal={marketSignal}
-        spotPrice={spotPrice}
-        previousSpotPrice={previousSpotPrice}
-      />
-
-      <LiveSignalMonitor
-        spotPrice={spotPrice}
-        previousSpotPrice={previousSpotPrice}
-        marketSignal={marketSignal}
-        priceHistory={priceHistory}
-        rows={rows}
-        websocketConnected={status === "open"}
-        lastMarketTimestamp={lastUpdate}
-        backendTimestamp={lastUpdate}
-      />
-
-      {/* 
-      =====================================================
-          OVERALL NIFTY BIAS
-      ===================================================== */}
-
-      <OverallNiftyBias
-        rows={rows}
-        atmStrike={atmStrike}
-      />
-
-
-      {/* =====================================================
-          DATA READINESS
-      ===================================================== */}
-
-      <DataReadiness />
-
-
-      {/* =====================================================
-          STEP 37 — SIGNAL QUALITY & SNIPER QUALIFICATION
-      ===================================================== */}
-
-      <div
-        style={{
-          marginBottom: 16,
-          padding: 16,
-          borderRadius: 10,
-          border: "1px solid #343a40",
-          backgroundColor: "#17191c",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 16,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-            <div>
-              <div
-                style={{
-                  fontSize: 12,
-                  color: "#868e96",
-                  marginBottom: 4,
-                  letterSpacing: "0.5px",
-                }}
-              >
-                SIGNAL QUALITY & SNIPER QUALIFICATION
-              </div>
-              <div
-                style={{
-                  fontSize: 12,
-                  color: "#75b798",
-                  marginBottom: 8,
-                }}
-              >
-                {snapshotLabel}
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                {/* Grade Badge */}
+          {/* Spot ATR & Volatility + High/Low/Breakout/Samples (Diagnostics only) */}
+          {!focusMode && (
+            <>
+              <span style={{ color: "#adb5bd" }}>
+                Spot ATR (14M):{" "}
+                <strong style={{ color: priceAction.atr ? "#74c0fc" : "#868e96" }}>
+                  {priceAction.atr ? `${priceAction.atr.toFixed(2)} pts` : "UNAVAILABLE"}
+                </strong>
+                {" "}
                 <span
                   style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    padding: "4px 12px",
-                    borderRadius: 6,
-                    fontSize: 18,
-                    fontWeight: 800,
-                    backgroundColor:
-                      signalQuality.grade === "A+"
-                        ? "rgba(0, 230, 118, 0.15)"
-                        : signalQuality.grade === "A"
-                          ? "rgba(46, 204, 113, 0.15)"
-                          : signalQuality.grade === "B"
-                            ? "rgba(117, 183, 152, 0.15)"
-                            : signalQuality.grade === "C"
-                              ? "rgba(240, 173, 78, 0.15)"
-                              : "rgba(134, 142, 150, 0.15)",
-                    color:
-                      signalQuality.grade === "A+"
-                        ? "#00e676"
-                        : signalQuality.grade === "A"
-                          ? "#2ecc71"
-                          : signalQuality.grade === "B"
-                            ? "#75b798"
-                            : signalQuality.grade === "C"
-                              ? "#f0ad4e"
-                              : "#868e96",
-                    border: `1px solid ${signalQuality.grade === "A+"
-                      ? "#00e676"
-                      : signalQuality.grade === "A"
-                        ? "#2ecc71"
-                        : signalQuality.grade === "B"
-                          ? "#75b798"
-                          : signalQuality.grade === "C"
-                            ? "#f0ad4e"
-                            : "#495057"
-                      }`,
-                  }}
-                >
-                  Grade {signalQuality.grade}
-                </span>
-
-                {/* Score */}
-                <span
-                  style={{
-                    fontSize: 16,
-                    fontWeight: 700,
-                    color: "#e9ecef",
-                  }}
-                >
-                  Score:{" "}
-                  <strong
-                    style={{
-                      color:
-                        signalQuality.score >= 80
-                          ? "#2ecc71"
-                          : signalQuality.score >= 65
-                            ? "#75b798"
-                            : signalQuality.score >= 50
-                              ? "#f0ad4e"
-                              : "#868e96",
-                    }}
-                  >
-                    {signalQuality.score}
-                  </strong>
-                  /100
-                </span>
-
-                {/* Status Badge */}
-                <span
-                  style={{
-                    padding: "3px 10px",
+                    fontSize: 11,
+                    padding: "2px 6px",
                     borderRadius: 4,
-                    fontSize: 12,
-                    fontWeight: 700,
                     backgroundColor:
-                      signalQuality.status === "SNIPER_READY"
-                        ? "rgba(0, 230, 118, 0.2)"
-                        : signalQuality.status === "QUALIFIED"
-                          ? "rgba(46, 204, 113, 0.2)"
-                          : signalQuality.status === "MONITORING"
-                            ? "rgba(240, 173, 78, 0.2)"
-                            : "rgba(108, 117, 125, 0.2)",
+                      priceAction.volatilityState === "HIGH"
+                        ? "#3b1212"
+                        : priceAction.volatilityState === "NORMAL"
+                          ? "#123b20"
+                          : priceAction.volatilityState === "LOW"
+                            ? "#102a45"
+                            : "#2b2f33",
                     color:
-                      signalQuality.status === "SNIPER_READY"
-                        ? "#00e676"
-                        : signalQuality.status === "QUALIFIED"
-                          ? "#2ecc71"
-                          : signalQuality.status === "MONITORING"
-                            ? "#f0ad4e"
-                            : "#adb5bd",
+                      priceAction.volatilityState === "HIGH"
+                        ? "#ff8787"
+                        : priceAction.volatilityState === "NORMAL"
+                          ? "#69db7c"
+                          : priceAction.volatilityState === "LOW"
+                            ? "#74c0fc"
+                            : "#868e96",
+                    fontWeight: 700,
                   }}
                 >
-                  {signalQuality.status.replace("_", " ")}
+                  {priceAction.volatilityState ?? "UNAVAILABLE"}
                 </span>
-              </div>
-            </div>
-          </div>
+              </span>
+              {/* Recent High */}
 
-          <div
-            style={{
-              fontSize: 13,
-              color: "#adb5bd",
-              maxWidth: 620,
-              lineHeight: 1.4,
-            }}
-          >
-            {signalQuality.reason}
-          </div>
-        </div>
+              <span style={{ color: "#adb5bd" }}>
+                Recent High:{" "}
+                <strong style={{ color: "#e9ecef" }}>
+                  {priceAction.recentHigh !== null
+                    ? priceAction.recentHigh.toFixed(2)
+                    : "--"}
+                </strong>
+              </span>
 
-        {/* Breakdown Row */}
-        <div
-          style={{
-            marginTop: 14,
-            paddingTop: 12,
-            borderTop: "1px solid #343a40",
-            display: "flex",
-            gap: 20,
-            flexWrap: "wrap",
-            fontSize: 12,
-            color: "#868e96",
-          }}
-        >
-          <span>
-            Base: <strong style={{ color: "#e9ecef" }}>{signalQuality.scoreBreakdown.base} pts</strong>
-          </span>
-          <span>
-            MTF Alignment:{" "}
-            <strong
-              style={{
-                color: signalQuality.scoreBreakdown.timeframeAlignment > 0 ? "#75b798" : "#868e96",
-              }}
-            >
-              +{signalQuality.scoreBreakdown.timeframeAlignment} pts
-            </strong>
-          </span>
-          <span>
-            OI Confidence:{" "}
-            <strong
-              style={{
-                color: signalQuality.scoreBreakdown.oiConfidence > 0 ? "#75b798" : "#868e96",
-              }}
-            >
-              +{signalQuality.scoreBreakdown.oiConfidence} pts
-            </strong>
-          </span>
-          <span>
-            Breakout:{" "}
-            <strong
-              style={{
-                color: signalQuality.scoreBreakdown.breakout > 0 ? "#75b798" : "#868e96",
-              }}
-            >
-              +{signalQuality.scoreBreakdown.breakout} pts
-            </strong>
-          </span>
-          <span>
-            4-Leg Core:{" "}
-            <strong
-              style={{
-                color: signalQuality.scoreBreakdown.fourLeg > 0 ? "#75b798" : "#868e96",
-              }}
-            >
-              +{signalQuality.scoreBreakdown.fourLeg} pts
-            </strong>
-          </span>
-          {signalQuality.is1MPullback && (
-            <span style={{ color: "#f0ad4e", fontWeight: 600 }}>
-              ⚠️ 1M Pullback In Progress
-            </span>
+              {/* Recent Low */}
+
+              <span style={{ color: "#adb5bd" }}>
+                Recent Low:{" "}
+                <strong style={{ color: "#e9ecef" }}>
+                  {priceAction.recentLow !== null
+                    ? priceAction.recentLow.toFixed(2)
+                    : "--"}
+                </strong>
+              </span>
+
+              {/* Breakout */}
+
+              <span
+                style={{
+                  color: priceAction.breakout ? "#75b798" : "#868e96",
+                  fontWeight: 600,
+                }}
+              >
+                Breakout: {priceAction.breakout ? "YES" : "NO"}
+              </span>
+
+              {/* Breakdown */}
+
+              <span
+                style={{
+                  color: priceAction.breakdown ? "#ea868f" : "#868e96",
+                  fontWeight: 600,
+                }}
+              >
+                Breakdown: {priceAction.breakdown ? "YES" : "NO"}
+              </span>
+
+              {/* Samples */}
+
+              <span style={{ color: "#adb5bd" }}>
+                Samples: <strong style={{ color: "#e9ecef" }}>{priceHistory.length}</strong>
+              </span>
+            </>
           )}
-          <span
-            style={{
-              color: fourLegStability.isStable ? "#75b798" : "#adb5bd",
-              fontWeight: fourLegStability.isStable ? 700 : 400,
-            }}
-            title={fourLegStability.reason}
-          >
-            Four-leg stability: {fourLegStability.isStable ? "STABLE" : "WATCH"}
-            {" "}({fourLegStability.consecutiveSnapshots}/{fourLegStability.requiredSnapshots})
-          </span>
-          <span
-            style={{
-              color: atmVwapConfirmation.status === "CONFIRMED" ? "#75b798" : "#adb5bd",
-              fontWeight: atmVwapConfirmation.status === "CONFIRMED" ? 700 : 400,
-            }}
-            title={atmVwapConfirmation.reason}
-          >
-            ATM 10M VWAP: {atmVwapConfirmation.status}
-            {atmVwapConfirmation.bias !== "NEUTRAL" ? ` ${atmVwapConfirmation.bias}` : ""}
-          </span>
+
         </div>
+
       </div>
 
-
       {/* =====================================================
-          TRADE READINESS
+          TRADE READINESS (LEFT COLUMN)
       ===================================================== */}
 
       <TradeReadiness
         rows={rows}
-        overallBias={
-          overall.bias
-        }
-        marketState={
-          overall.marketState
-        }
-        confidence={
-          overall.confidence
-        }
-        atmStrike={
-          atmStrike
-        }
-        priceAction={
-          priceAction
-        }
+        overallBias={overall.bias}
+        marketState={overall.marketState}
+        confidence={overall.confidence}
+        atmStrike={atmStrike}
+        priceAction={priceAction}
         snapshotLabel={snapshotLabel}
+        sniperReady={sniperDecision.triggerReady}
+        marketClosed={Boolean(marketSession?.isClosed)}
+        dualVwapPass={effectiveDualVwap.status === "PASS"}
+        straddleBlocked={Boolean(effectiveStraddleMonitor?.isBlocked)}
+        entryCutoffBlocked={Boolean(effectiveDualVwap.entryCutoffBlocked || isPastEntryCutoff)}
       />
 
+        </div>
+
+        {/* -------------------------------------------------
+            RIGHT COLUMN: LIVE OPTION CHAIN & HISTORY LOOKUP
+        ------------------------------------------------- */}
+        <div className="cockpit-right">
 
       {/* =====================================================
           LIVE OPTION CHAIN
@@ -3101,31 +3754,306 @@ export default function App() {
 
       <div
         style={{
-          backgroundColor:
-            "#1a1d21",
+          backgroundColor: "#1a1d21",
           borderRadius: 8,
-          border:
-            "1px solid #2b2f33",
-          overflow:
-            "hidden",
+          border: "1px solid #2b2f33",
+          overflow: "hidden",
         }}
       >
 
         <OiTable
           rows={rows}
+          recommendedContract={effectiveRecommendedContract}
+          spotPrice={spotPrice}
+          atmStrike={atmStrike}
+          focusMode={focusMode}
+          marketClosed={Boolean(marketSession?.isClosed)}
         />
 
       </div>
 
-
-      {/* 
-      =====================================================
-          HISTORY
+      {/* =====================================================
+          HISTORY LOOKUP
       ===================================================== */}
 
-      
+      <HistoryPanel
+        history={priceHistory}
+        atmStrike={atmStrike}
+        recommendedContract={effectiveRecommendedContract}
+      />
 
-      <HistoryPanel history={priceHistory} />
+      {/* =====================================================
+          DIAGNOSTICS MODE ONLY: SECONDARY DIAGNOSTIC PANELS
+      ===================================================== */}
+
+      {!focusMode && (
+        <div style={{ marginTop: 20 }}>
+          <MarketSignalDiagnostic
+            marketSignal={marketSignal}
+            spotPrice={spotPrice}
+            previousSpotPrice={previousSpotPrice}
+          />
+
+          <LiveSignalMonitor
+            spotPrice={spotPrice}
+            previousSpotPrice={previousSpotPrice}
+            marketSignal={marketSignal}
+            priceHistory={priceHistory}
+            rows={rows}
+            websocketConnected={status === "open"}
+            lastMarketTimestamp={lastReceivedAtSec ?? lastUpdate}
+            backendTimestamp={lastUpdate}
+          />
+
+          <OverallNiftyBias
+            rows={rows}
+            atmStrike={atmStrike}
+          />
+
+          <DataReadiness />
+
+          {/* SIGNAL QUALITY & SNIPER QUALIFICATION */}
+          <div
+            style={{
+              marginBottom: 16,
+              padding: 16,
+              borderRadius: 10,
+              border: "1px solid #343a40",
+              backgroundColor: "#17191c",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 16,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                <div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "#868e96",
+                      marginBottom: 4,
+                      letterSpacing: "0.5px",
+                    }}
+                  >
+                    SIGNAL QUALITY & SNIPER QUALIFICATION
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "#75b798",
+                      marginBottom: 8,
+                    }}
+                  >
+                    {snapshotLabel}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        padding: "4px 12px",
+                        borderRadius: 6,
+                        fontSize: 18,
+                        fontWeight: 800,
+                        backgroundColor:
+                          signalQuality.grade === "A+"
+                            ? "rgba(0, 230, 118, 0.15)"
+                            : signalQuality.grade === "A"
+                              ? "rgba(46, 204, 113, 0.15)"
+                              : signalQuality.grade === "B"
+                                ? "rgba(117, 183, 152, 0.15)"
+                                : signalQuality.grade === "C"
+                                  ? "rgba(240, 173, 78, 0.15)"
+                                  : "rgba(134, 142, 150, 0.15)",
+                        color:
+                          signalQuality.grade === "A+"
+                            ? "#00e676"
+                            : signalQuality.grade === "A"
+                              ? "#2ecc71"
+                              : signalQuality.grade === "B"
+                                ? "#75b798"
+                                : signalQuality.grade === "C"
+                                  ? "#f0ad4e"
+                                  : "#868e96",
+                        border: `1px solid ${signalQuality.grade === "A+"
+                          ? "#00e676"
+                          : signalQuality.grade === "A"
+                            ? "#2ecc71"
+                            : signalQuality.grade === "B"
+                              ? "#75b798"
+                              : signalQuality.grade === "C"
+                                ? "#f0ad4e"
+                                : "#495057"
+                          }`,
+                      }}
+                    >
+                      Grade {signalQuality.grade}
+                    </span>
+
+                    <span
+                      style={{
+                        fontSize: 16,
+                        fontWeight: 700,
+                        color: "#e9ecef",
+                      }}
+                    >
+                      Score:{" "}
+                      <strong
+                        style={{
+                          color:
+                            signalQuality.score >= 80
+                              ? "#2ecc71"
+                              : signalQuality.score >= 65
+                                ? "#75b798"
+                                : signalQuality.score >= 50
+                                  ? "#f0ad4e"
+                                  : "#868e96",
+                        }}
+                      >
+                        {signalQuality.score}
+                      </strong>
+                      /100
+                    </span>
+
+                    <span
+                      style={{
+                        padding: "3px 10px",
+                        borderRadius: 4,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        backgroundColor:
+                          signalQuality.status === "SNIPER_READY"
+                            ? "rgba(0, 230, 118, 0.2)"
+                            : signalQuality.status === "QUALIFIED"
+                              ? "rgba(46, 204, 113, 0.2)"
+                              : signalQuality.status === "MONITORING"
+                                ? "rgba(240, 173, 78, 0.2)"
+                                : "rgba(108, 117, 125, 0.2)",
+                        color:
+                          signalQuality.status === "SNIPER_READY"
+                            ? "#00e676"
+                            : signalQuality.status === "QUALIFIED"
+                              ? "#2ecc71"
+                              : signalQuality.status === "MONITORING"
+                                ? "#f0ad4e"
+                                : "#adb5bd",
+                      }}
+                    >
+                      {signalQuality.status.replace("_", " ")}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 13,
+                  color: "#adb5bd",
+                  maxWidth: 620,
+                  lineHeight: 1.4,
+                }}
+              >
+                {signalQuality.reason}
+              </div>
+            </div>
+
+            <div
+              style={{
+                marginTop: 14,
+                paddingTop: 12,
+                borderTop: "1px solid #343a40",
+                display: "flex",
+                gap: 20,
+                flexWrap: "wrap",
+                fontSize: 12,
+                color: "#868e96",
+              }}
+            >
+              <span>
+                Base: <strong style={{ color: "#e9ecef" }}>{signalQuality.scoreBreakdown.base} pts</strong>
+              </span>
+              <span>
+                MTF Alignment:{" "}
+                <strong
+                  style={{
+                    color: signalQuality.scoreBreakdown.timeframeAlignment > 0 ? "#75b798" : "#868e96",
+                  }}
+                >
+                  +{signalQuality.scoreBreakdown.timeframeAlignment} pts
+                </strong>
+              </span>
+              <span>
+                OI Confidence:{" "}
+                <strong
+                  style={{
+                    color: signalQuality.scoreBreakdown.oiConfidence > 0 ? "#75b798" : "#868e96",
+                  }}
+                >
+                  +{signalQuality.scoreBreakdown.oiConfidence} pts
+                </strong>
+              </span>
+              <span>
+                Breakout:{" "}
+                <strong
+                  style={{
+                    color: signalQuality.scoreBreakdown.breakout > 0 ? "#75b798" : "#868e96",
+                  }}
+                >
+                  +{signalQuality.scoreBreakdown.breakout} pts
+                </strong>
+              </span>
+              <span>
+                4-Leg Core:{" "}
+                <strong
+                  style={{
+                    color: signalQuality.scoreBreakdown.fourLeg > 0 ? "#75b798" : "#868e96",
+                  }}
+                >
+                  +{signalQuality.scoreBreakdown.fourLeg} pts
+                </strong>
+              </span>
+              {signalQuality.is1MPullback && (
+                <span style={{ color: "#f0ad4e", fontWeight: 600 }}>
+                  ⚠️ 1M Pullback In Progress
+                </span>
+              )}
+              <span
+                style={{
+                  color: fourLegStability.isStable ? "#75b798" : "#adb5bd",
+                  fontWeight: fourLegStability.isStable ? 700 : 400,
+                }}
+                title={fourLegStability.reason}
+              >
+                Four-leg stability: {fourLegStability.isStable ? "STABLE" : "WATCH"}
+                {" "}({fourLegStability.consecutiveSnapshots}/{fourLegStability.requiredSnapshots})
+              </span>
+              <span
+                style={{
+                  color: atmVwapConfirmation.status === "CONFIRMED" ? "#75b798" : "#adb5bd",
+                  fontWeight: atmVwapConfirmation.status === "CONFIRMED" ? 700 : 400,
+                }}
+                title={atmVwapConfirmation.reason}
+              >
+                ATM 10M VWAP: {atmVwapConfirmation.status}
+                {atmVwapConfirmation.bias !== "NEUTRAL" ? ` ${atmVwapConfirmation.bias}` : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+        </div>
+
+      </div>
+
+      </div>
 
     </div>
   );

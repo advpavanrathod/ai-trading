@@ -175,10 +175,21 @@ describe("sniperTriggerEngine", () => {
     expect(result.triggerReady).toBe(false);
   });
 
-  it("rejects an overextended move", () => {
+  it("allows 1.5x ATR extension within the widened 1.75x breakout window", () => {
     const result = calculateSniperTrigger(
       baseInput({
         extensionATR: 1.5,
+      })
+    );
+
+    expect(result.state).toBe("ENTRY_READY");
+    expect(result.triggerReady).toBe(true);
+  });
+
+  it("rejects an overextended move (> 1.75x ATR)", () => {
+    const result = calculateSniperTrigger(
+      baseInput({
+        extensionATR: 1.85,
       })
     );
 

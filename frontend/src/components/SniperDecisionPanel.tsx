@@ -1,17 +1,35 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { OiRow, RecommendedContract } from "../types";
 import type { SniperDecisionResult } from "./sniperDecisionEngine";
 import type { LegStatus } from "./sniperAgreementEngine";
 import type { PriceActionResult } from "./priceActionEngine";
 import type { FreshnessEvaluation, SignalPersistenceState } from "./signalPersistenceEngine";
 import type { SniperExecutionResult } from "./sniperExecutionEngine";
 import type { OptionExecutionResult } from "./optionExecutionEngine";
+import type { SignalQualityResult } from "./signalQualityEngine";
+import {
+  createTrackedTrade,
+  evaluateTrailingStop,
+  findTrackedOptionRow,
+  type TrackedTradeState,
+} from "./trailingStopEngine";
 
 interface SniperDecisionPanelProps {
   decision: SniperDecisionResult;
   priceAction?: PriceActionResult | null;
   dataFreshness?: FreshnessEvaluation | null;
   signalPersistence?: SignalPersistenceState | null;
+  signalQuality?: SignalQualityResult | null;
   executionPlan?: SniperExecutionResult | null;
   optionPlan?: OptionExecutionResult | null;
+  recommendedContract?: RecommendedContract | null;
+  optionRows?: OiRow[] | null;
+  marketClosed?: boolean;
+  focusMode?: boolean;
+}
+
+function formatExecutionPlanText(contract: RecommendedContract): string {
+  return `BUY NIFTY ${contract.strike} ${contract.option_type} | Qty: ${contract.suggested_qty} | Entry: ${contract.entry_price.toFixed(2)} | SL: ${contract.stop_loss.toFixed(2)} | T1: ${contract.target_1.toFixed(2)} | T2: ${contract.target_2.toFixed(2)}`;
 }
 
 function getStateColor(
@@ -67,7 +85,7 @@ function formatNumber(
 }
 
 function getFactorColor(
-  status: LegStatus | SniperDecisionResult["factors"][number]["status"]
+  status: LegStatus | SniperDecisionResult["factors"][number]["status"] | "PAUSED"
 ): string {
   switch (status) {
     case "PASS":
@@ -76,7 +94,9 @@ function getFactorColor(
     case "FAIL":
       return "#e03131";
 
+    case "PAUSED":
     case "NOT_READY":
+    case "WAITING":
       return "#f59f00";
 
     case "NEUTRAL":
@@ -99,14 +119,176 @@ function getLiquidityColor(state: string | undefined): string {
   }
 }
 
+function getFactorShortLabel(label: string): string {
+  switch (label) {
+    case "Sniper agreement":
+      return "Sniper Agree";
+    case "Dual-VWAP confirmation":
+      return "Dual-VWAP";
+    case "ATM Straddle chop filter":
+      return "Straddle Chop";
+    case "Signal persistence":
+      return "Persistence";
+    case "Session window":
+      return "Session";
+    default:
+      return label;
+  }
+}
+
+function getShortFactorReason(
+  key: string,
+  reason: string
+): string {
+  const lower = reason.toLowerCase();
+  if (key === "DATA_READY" && lower.includes("market closed")) {
+    return "Resumes 09:15 IST";
+  }
+  if (key === "DUAL_VWAP") {
+    if (lower.includes("sideways")) return "Spot SIDEWAYS";
+    if (lower.includes("orb")) return "Inside ORB range";
+    if (lower.includes("15:10")) return "After 15:10 IST";
+    if (lower.includes("warming")) return "Warming up";
+    if (lower.includes("missing spot") && lower.includes("option")) return "Spot & Option pending";
+    if (lower.includes("missing spot")) return "Spot leg pending";
+    if (lower.includes("missing option")) return "Option leg pending";
+  }
+  if (key === "STRADDLE_DECAY") {
+    if (lower.includes("decaying")) return "Straddle DECAYING";
+    if (lower.includes("warming")) return "Warming up";
+    if (lower.includes("neutral")) return "Straddle NEUTRAL";
+  }
+  if (key === "SIGNAL_PERSISTENCE") {
+    return "Confirming 2 snaps";
+  }
+  if (key === "SESSION_CUTOFF") {
+    if (lower.includes("market closed")) {
+      return "Market closed — resumes 09:15 IST";
+    }
+    return "After 15:10 IST";
+  }
+  if (key === "AGREEMENT") {
+    if (lower.includes("avoid")) return "Agreement veto";
+    if (lower.includes("not armed")) return "Not armed yet";
+    return "Insufficient data";
+  }
+  if (key === "QUALITY") {
+    if (lower.includes("avoid")) return "Quality veto";
+    return "Below threshold";
+  }
+  if (key === "TRIGGER") {
+    return "No entry trigger";
+  }
+  const compact = reason.split(/[—|.]/)[0].trim();
+  return compact.length > 36 ? `${compact.slice(0, 33)}…` : compact;
+}
+
 export function SniperDecisionPanel({
   decision,
   priceAction,
   dataFreshness,
   signalPersistence,
+  signalQuality,
   executionPlan,
   optionPlan,
+  recommendedContract,
+  optionRows,
+  marketClosed = false,
+  focusMode = false,
 }: SniperDecisionPanelProps) {
+  const [copiedPlan, setCopiedPlan] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const [trackedTrade, setTrackedTrade] = useState<TrackedTradeState | null>(null);
+
+  const trackedRow = trackedTrade ? findTrackedOptionRow(trackedTrade, optionRows) : null;
+  const fallbackMatchingContract =
+    trackedTrade &&
+      recommendedContract &&
+      recommendedContract.strike === trackedTrade.strike &&
+      recommendedContract.option_type === trackedTrade.optionType
+      ? recommendedContract
+      : null;
+  const trackedLiveLtp = trackedRow?.ltp ?? fallbackMatchingContract?.ltp ?? null;
+  const trackedLiveVwap = trackedRow?.vwap10m ?? fallbackMatchingContract?.vwap10m ?? null;
+
+  useEffect(() => {
+    if (!trackedTrade || trackedLiveLtp === null || !Number.isFinite(trackedLiveLtp) || trackedLiveLtp <= 0) {
+      return;
+    }
+    setTrackedTrade((prev) => {
+      if (!prev) return prev;
+      const nextPeak = Number(Math.max(prev.peakLtp, trackedLiveLtp).toFixed(2));
+      const nextT1Hit = prev.t1Hit || nextPeak >= prev.target1;
+      if (nextPeak === prev.peakLtp && nextT1Hit === prev.t1Hit) {
+        return prev;
+      }
+      return {
+        ...prev,
+        peakLtp: nextPeak,
+        t1Hit: nextT1Hit,
+      };
+    });
+  }, [trackedTrade, trackedLiveLtp]);
+
+  const trailingEval = trackedTrade
+    ? evaluateTrailingStop(trackedTrade, trackedLiveLtp, trackedLiveVwap)
+    : null;
+
+  const handleToggleEnterTrade = () => {
+    if (trackedTrade) {
+      return;
+    }
+    if (!recommendedContract) return;
+    const liveMatch = optionRows?.find(
+      (r) =>
+        r.strike === recommendedContract.strike &&
+        r.optionType === recommendedContract.option_type
+    );
+    setTrackedTrade(
+      createTrackedTrade(recommendedContract, liveMatch?.ltp ?? recommendedContract.ltp)
+    );
+  };
+
+  const handleExitTrackedTrade = () => {
+    setTrackedTrade(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPlan = async () => {
+    if (!recommendedContract) return;
+    const text = formatExecutionPlanText(recommendedContract);
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textarea);
+      }
+      setCopiedPlan(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedPlan(false);
+      }, 2000);
+    } catch {
+      // Ignore clipboard failures safely
+    }
+  };
+
   const stateColor = getStateColor(decision.state);
 
   const directionColor =
@@ -119,14 +301,22 @@ export function SniperDecisionPanel({
   const agreement = decision.agreement;
   const liquidity = decision.liquidity ?? agreement?.liquidity;
   const opt = optionPlan ?? decision.optionExecutionPlan;
+  const isSniperReady =
+    decision.state === "TRADE_READY" || Boolean(decision.triggerReady);
+  const hasDirectionConflict = Boolean(
+    recommendedContract &&
+    (decision.direction === null ||
+      (decision.direction === "LONG" && recommendedContract.option_type !== "CE") ||
+      (decision.direction === "SHORT" && recommendedContract.option_type !== "PE"))
+  );
 
   return (
     <section
       style={{
-        marginTop: 20,
-        marginBottom: 20,
-        padding: 20,
-        borderRadius: 14,
+        marginTop: 0,
+        marginBottom: 0,
+        padding: "12px 14px",
+        borderRadius: 12,
         border: `1px solid ${stateColor}`,
         background: "#111827",
         color: "#f8f9fa",
@@ -182,13 +372,12 @@ export function SniperDecisionPanel({
                 padding: "6px 12px",
                 borderRadius: 999,
                 background: "#1f2937",
-                border: `1px solid ${
-                  agreement.state === "SNIPER_ARMED"
+                border: `1px solid ${agreement.state === "SNIPER_ARMED"
                     ? "#20c997"
                     : agreement.state === "AVOID"
                       ? "#e03131"
                       : "#f59f00"
-                }`,
+                  }`,
                 color:
                   agreement.state === "SNIPER_ARMED"
                     ? "#20c997"
@@ -224,7 +413,7 @@ export function SniperDecisionPanel({
               padding: "8px 16px",
               borderRadius: 999,
               background: stateColor,
-              color: "#111",
+              color: decision.state === "AVOID" ? "#ffffff" : "#111",
               fontWeight: 800,
               fontSize: 14,
             }}
@@ -240,23 +429,59 @@ export function SniperDecisionPanel({
 
       <div
         style={{
-          marginTop: 18,
+          marginTop: 10,
           display: "grid",
           gridTemplateColumns:
-            "repeat(auto-fit, minmax(140px, 1fr))",
-          gap: 12,
+            "repeat(auto-fit, minmax(125px, 1fr))",
+          gap: 8,
         }}
       >
         <Metric
           label="DIRECTION"
-          value={decision?.direction ?? "—"}
+          value={
+            decision?.direction === "LONG"
+              ? isSniperReady
+                ? "BUY CE"
+                : "Leaning CE"
+              : decision?.direction === "SHORT"
+                ? isSniperReady
+                  ? "BUY PE"
+                  : "Leaning PE"
+                : "—"
+          }
           valueColor={directionColor}
         />
 
         <Metric
           label="QUALITY SCORE"
           value={`${formatNumber(decision.score)} / 100`}
-          valueColor={decision.score >= 80 ? "#20c997" : decision.score >= 60 ? "#f59f00" : "#adb5bd"}
+          valueColor={decision.score >= 75 ? "#20c997" : decision.score >= 60 ? "#f59f00" : "#adb5bd"}
+          subtitle={
+            signalQuality && signalQuality.scoreBreakdown.total > 0 ? (
+              <span
+                style={{
+                  fontSize: 9,
+                  fontWeight: 600,
+                  color: "#adb5bd",
+                  lineHeight: 1.25,
+                }}
+              >
+                {`Signal model ${signalQuality.scoreBreakdown.total}: Base ${signalQuality.scoreBreakdown.base} · MTF ${signalQuality.scoreBreakdown.timeframeAlignment} · OI ${signalQuality.scoreBreakdown.oiConfidence} · BO ${signalQuality.scoreBreakdown.breakout} · 4-Leg ${signalQuality.scoreBreakdown.fourLeg} `}
+                <strong style={{ color: "#e9ecef" }}>{`[${signalQuality.grade}]`}</strong>
+              </span>
+            ) : (
+              <span
+                style={{
+                  fontSize: 9,
+                  fontWeight: 600,
+                  color: "#868e96",
+                  lineHeight: 1.25,
+                }}
+              >
+                No signal-model breakdown yet
+              </span>
+            )
+          }
         />
 
         <Metric
@@ -265,7 +490,7 @@ export function SniperDecisionPanel({
         />
 
         <Metric
-          label="TRIGGER READY"
+          label="SNIPER READY"
           value={decision.triggerReady ? "YES" : "NO"}
           valueColor={decision.triggerReady ? "#20c997" : "#f59f00"}
         />
@@ -292,13 +517,21 @@ export function SniperDecisionPanel({
 
         <Metric
           label="DATA FRESHNESS"
-          value={dataFreshness ? `${dataFreshness.status} (${dataFreshness.ageSeconds}s)` : "FRESH"}
+          value={
+            marketClosed
+              ? "CLOSED"
+              : dataFreshness
+                ? `${dataFreshness.status} (${dataFreshness.ageSeconds}s)`
+                : "FRESH"
+          }
           valueColor={
-            dataFreshness?.status === "FRESH"
-              ? "#20c997"
-              : dataFreshness?.status === "AGING"
-                ? "#f59f00"
-                : "#e03131"
+            marketClosed
+              ? "#94a3b8"
+              : dataFreshness?.status === "FRESH"
+                ? "#20c997"
+                : dataFreshness?.status === "AGING"
+                  ? "#f59f00"
+                  : "#e03131"
           }
         />
 
@@ -320,202 +553,560 @@ export function SniperDecisionPanel({
       </div>
 
       {/* =====================================================
-          OPTION BUYER EXECUTION PLAN (STEP 47C)
+          SELECTED CONTRACT (AUTOMATED ATM / 1-ITM EXECUTION)
       ===================================================== */}
 
-      <div style={{ marginTop: 18 }}>
-        <SectionTitle title="OPTION BUYER EXECUTION PLAN" />
+      <div style={{ marginTop: 12 }}>
+        <SectionTitle title="SELECTED CONTRACT (AUTO STRIKE & RISK ENGINE)" />
 
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns:
-              "repeat(auto-fit, minmax(130px, 1fr))",
-            gap: 10,
-          }}
-        >
-          <Metric
-            label="CONTRACT"
-            value={opt?.contract ?? (decision.direction === "LONG" ? "ATM CE" : decision.direction === "SHORT" ? "ATM PE" : "—")}
-            valueColor="#74c0fc"
-          />
+        <div style={{ minHeight: 215, display: "flex", flexDirection: "column" }}>
+          {recommendedContract ? (
+            <div
+              style={{
+                flex: 1,
+                padding: 14,
+                borderRadius: 12,
+                background: "linear-gradient(135deg, rgba(32, 201, 151, 0.10), rgba(17, 24, 39, 0.95))",
+                border: "1px solid rgba(32, 201, 151, 0.55)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  marginBottom: 10,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span
+                    style={{
+                      fontSize: 18,
+                      fontWeight: 800,
+                      color: "#f8f9fa",
+                    }}
+                  >
+                    {recommendedContract.symbol}
+                  </span>
 
-          <Metric
-            label="OPTION LTP"
-            value={opt?.optionLtp !== null && opt?.optionLtp !== undefined ? `₹${formatNumber(opt.optionLtp)}` : "—"}
-          />
+                  <span
+                    style={{
+                      padding: "3px 9px",
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background:
+                        recommendedContract.moneyness === "ATM"
+                          ? "rgba(116, 192, 252, 0.16)"
+                          : "rgba(32, 201, 151, 0.16)",
+                      color:
+                        recommendedContract.moneyness === "ATM"
+                          ? "#74c0fc"
+                          : "#20c997",
+                      border: `1px solid ${recommendedContract.moneyness === "ATM"
+                          ? "rgba(116, 192, 252, 0.45)"
+                          : "rgba(32, 201, 151, 0.45)"
+                        }`,
+                    }}
+                  >
+                    {recommendedContract.moneyness}
+                  </span>
 
-          <Metric
-            label="OPTION ENTRY"
-            value={opt?.optionEntry !== null && opt?.optionEntry !== undefined ? `₹${formatNumber(opt.optionEntry)}` : "—"}
-            valueColor="#20c997"
-          />
+                  {recommendedContract.rvol !== null && (
+                    <span style={{ fontSize: 12, color: "#adb5bd" }}>
+                      RVOL <strong style={{ color: "#e9ecef" }}>{recommendedContract.rvol.toFixed(2)}x</strong>
+                    </span>
+                  )}
+                </div>
 
-          <Metric
-            label="OPTION SL"
-            value={opt?.optionStopLoss !== null && opt?.optionStopLoss !== undefined ? `₹${formatNumber(opt.optionStopLoss)}` : "—"}
-            valueColor="#ff8787"
-          />
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ fontSize: 12, color: "#adb5bd" }}>
+                    {recommendedContract.selection_reason}
+                  </div>
 
-          <Metric
-            label="TARGET 1 (1.5R)"
-            value={opt?.target1 !== null && opt?.target1 !== undefined ? `₹${formatNumber(opt.target1)}` : "—"}
-            valueColor="#69db7c"
-          />
+                  <button
+                    type="button"
+                    onClick={handleToggleEnterTrade}
+                    disabled={Boolean(trackedTrade) || hasDirectionConflict || !isSniperReady}
+                    title={
+                      trackedTrade
+                        ? "TSL tracker is active. Use Exit / Reset to close."
+                        : hasDirectionConflict
+                          ? "Entry tracking disabled while contract is in grace hold or conflicts with Sniper direction"
+                          : !isSniperReady
+                            ? "Locked until SNIPER DECISION reaches TRADE_READY"
+                            : "Start live Trailing Stop-Loss tracker"
+                    }
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor:
+                        trackedTrade || hasDirectionConflict || !isSniperReady
+                          ? "not-allowed"
+                          : "pointer",
+                      opacity: !trackedTrade && (hasDirectionConflict || !isSniperReady) ? 0.5 : 1,
+                      background: trackedTrade
+                        ? "rgba(32, 201, 151, 0.24)"
+                        : isSniperReady && !hasDirectionConflict
+                          ? "rgba(16, 185, 129, 0.22)"
+                          : "#1e293b",
+                      color: trackedTrade
+                        ? "#20c997"
+                        : isSniperReady && !hasDirectionConflict
+                          ? "#34d399"
+                          : "#94a3b8",
+                      border: `1px solid ${
+                        trackedTrade
+                          ? "#20c997"
+                          : isSniperReady && !hasDirectionConflict
+                            ? "#10b981"
+                            : "#334155"
+                      }`,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {trackedTrade ? "Tracking TSL" : "Enter Trade (Track TSL)"}
+                  </button>
 
-          <Metric
-            label="TARGET 2 (2.5R)"
-            value={opt?.target2 !== null && opt?.target2 !== undefined ? `₹${formatNumber(opt.target2)}` : "—"}
-            valueColor="#51cf66"
-          />
+                  <button
+                    type="button"
+                    onClick={handleCopyPlan}
+                    disabled={hasDirectionConflict}
+                    title={
+                      hasDirectionConflict
+                        ? "Copy Plan disabled while contract conflicts with Sniper direction"
+                        : formatExecutionPlanText(recommendedContract)
+                    }
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor: hasDirectionConflict ? "not-allowed" : "pointer",
+                      opacity: hasDirectionConflict ? 0.45 : 1,
+                      background: copiedPlan
+                        ? "rgba(32, 201, 151, 0.25)"
+                        : "rgba(59, 130, 246, 0.16)",
+                      color: copiedPlan ? "#20c997" : "#93c5fd",
+                      border: `1px solid ${copiedPlan ? "#20c997" : "rgba(59, 130, 246, 0.5)"}`,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {copiedPlan ? "Copied!" : "Copy Plan"}
+                  </button>
+                </div>
+              </div>
 
-          <Metric
-            label="OPTION RISK"
-            value={opt?.optionRisk ? `₹${formatNumber(opt.optionRisk)}` : "—"}
-          />
+              {hasDirectionConflict && (
+                <div
+                  style={{
+                    marginBottom: 10,
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    background: "rgba(245, 159, 0, 0.16)",
+                    border: "1px solid rgba(245, 159, 0, 0.55)",
+                    color: "#fcc419",
+                    fontSize: 11,
+                    fontWeight: 800,
+                  }}
+                >
+                  HOLDING / DIRECTION CONFLICT — DO NOT ENTER
+                  <span style={{ fontWeight: 500, color: "#ffe066", marginLeft: 8 }}>
+                    {decision.direction === null
+                      ? "Sniper direction is currently neutral; contract held briefly during consolidation."
+                      : `Sniper direction (${decision.direction}) disagrees with ${recommendedContract.symbol}.`}
+                  </span>
+                </div>
+              )}
 
-          <Metric
-            label="R:R 1"
-            value={opt?.riskReward1 ? `${opt.riskReward1}R` : "1.5R"}
-            valueColor="#74c0fc"
-          />
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <Metric
+                  label="ENTRY (MAX CHASE)"
+                  value={`₹${formatNumber(recommendedContract.entry_price)} (≤ ₹${formatNumber(recommendedContract.max_chase_price)})`}
+                  valueColor="#20c997"
+                />
 
-          <Metric
-            label="R:R 2"
-            value={opt?.riskReward2 ? `${opt.riskReward2}R` : "2.5R"}
-            valueColor="#74c0fc"
-          />
+                <Metric
+                  label="STOP LOSS (VWAP / %)"
+                  value={`₹${formatNumber(recommendedContract.stop_loss)} (-${formatNumber(recommendedContract.sl_points)} / -${recommendedContract.sl_pct}%)`}
+                  valueColor="#ff8787"
+                />
 
-          <Metric
-            label="OPTION STATE"
-            value={opt?.state ?? (decision.state === "TRADE_READY" ? "EXECUTION_READY" : "WAIT")}
-            valueColor={
-              opt?.state === "EXECUTION_READY" || decision.state === "TRADE_READY"
-                ? "#20c997"
-                : opt?.state === "RETEST_CONFIRMED" || opt?.state === "READY_FOR_RESUMPTION"
-                  ? "#74c0fc"
-                  : "#adb5bd"
-            }
-          />
+                <Metric
+                  label="T1 (1:1.5) & T2 (1:2.5)"
+                  value={`₹${formatNumber(recommendedContract.target_1)} / ₹${formatNumber(recommendedContract.target_2)}`}
+                  valueColor="#69db7c"
+                />
+
+                <Metric
+                  label={`QTY (${recommendedContract.suggested_qty}) / CAPITAL / RISK`}
+                  value={`₹${recommendedContract.capital_required.toLocaleString("en-IN")} | Risk ₹${recommendedContract.max_risk_inr.toLocaleString("en-IN")}`}
+                  valueColor="#74c0fc"
+                />
+              </div>
+            </div>
+          ) : (
+            <div
+              style={{
+                flex: 1,
+                display: "flex",
+                alignItems: "center",
+                padding: 14,
+                borderRadius: 10,
+                background: "#1f2937",
+                border: "1px solid #374151",
+                color: "#868e96",
+                fontSize: 13,
+              }}
+            >
+              No contract selected yet
+            </div>
+          )}
         </div>
+
+        {trackedTrade && trailingEval && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: 14,
+              borderRadius: 12,
+              background: trailingEval.slHit
+                ? "linear-gradient(135deg, rgba(224, 49, 49, 0.16), rgba(17, 24, 39, 0.96))"
+                : trailingEval.t1Hit
+                  ? "linear-gradient(135deg, rgba(32, 201, 151, 0.18), rgba(17, 24, 39, 0.96))"
+                  : "linear-gradient(135deg, rgba(252, 196, 25, 0.12), rgba(17, 24, 39, 0.96))",
+              border: `1px solid ${trailingEval.slHit
+                  ? "#e03131"
+                  : trailingEval.t1Hit
+                    ? "#20c997"
+                    : "rgba(252, 196, 25, 0.55)"
+                }`,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                marginBottom: 10,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12, fontWeight: 800, letterSpacing: 0.7, color: "#adb5bd" }}>
+                  LIVE TSL TRACKER · {trackedTrade.symbol}
+                </span>
+
+                {trailingEval.t1Hit ? (
+                  <span
+                    style={{
+                      padding: "3px 10px",
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background: "rgba(32, 201, 151, 0.24)",
+                      color: "#20c997",
+                      border: "1px solid #20c997",
+                    }}
+                  >
+                    T1 HIT · RISK FREE
+                  </span>
+                ) : (
+                  <span
+                    style={{
+                      padding: "3px 10px",
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background: "rgba(252, 196, 25, 0.16)",
+                      color: "#fcc419",
+                      border: "1px solid rgba(252, 196, 25, 0.5)",
+                    }}
+                  >
+                    INITIAL SL ACTIVE
+                  </span>
+                )}
+
+                {trailingEval.slHit && (
+                  <span
+                    style={{
+                      padding: "3px 10px",
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background: "rgba(224, 49, 49, 0.25)",
+                      color: "#ff8787",
+                      border: "1px solid #e03131",
+                    }}
+                  >
+                    TSL HIT · EXIT
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleExitTrackedTrade}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  fontWeight: 800,
+                  cursor: "pointer",
+                  background: "rgba(224, 49, 49, 0.18)",
+                  color: "#ff8787",
+                  border: "1px solid rgba(224, 49, 49, 0.5)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Exit / Reset
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(125px, 1fr))",
+                gap: 10,
+              }}
+            >
+              <Metric
+                label="RECORDED ENTRY"
+                value={`₹${formatNumber(trackedTrade.entryPrice)}`}
+                valueColor="#74c0fc"
+              />
+              <Metric
+                label="LIVE LTP (PEAK)"
+                value={`₹${formatNumber(trailingEval.currentLtp)} (₹${formatNumber(trailingEval.peakLtp)})`}
+                valueColor={trailingEval.pnlPoints >= 0 ? "#20c997" : "#ff8787"}
+              />
+              <Metric
+                label={`TRAILING SL (${trailingEval.slMode})`}
+                value={`₹${formatNumber(trailingEval.trailingSl)}`}
+                valueColor={trailingEval.t1Hit ? "#20c997" : "#ff8787"}
+              />
+              <Metric
+                label="UNREALIZED P&L"
+                value={`${trailingEval.pnlPoints >= 0 ? "+" : ""}${trailingEval.pnlPoints.toFixed(2)} pts (${trailingEval.pnlInr >= 0 ? "+" : "-"}₹${Math.abs(trailingEval.pnlInr).toLocaleString("en-IN")})`}
+                valueColor={trailingEval.pnlPoints >= 0 ? "#20c997" : "#ff8787"}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* =====================================================
-          UNDERLYING SPOT PLAN (INDEX LEVELS)
+          OPTION BUYER EXECUTION PLAN (STEP 47C — LEGACY REFERENCE)
       ===================================================== */}
 
-      <div style={{ marginTop: 18 }}>
-        <SectionTitle title="UNDERLYING SPOT PLAN" />
+      {!focusMode && !recommendedContract && (
+        <div style={{ marginTop: 18 }}>
+          <SectionTitle title="LEGACY ATM REFERENCE (INFORMATIONAL ONLY)" />
 
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns:
-              "repeat(auto-fit, minmax(130px, 1fr))",
-            gap: 10,
-          }}
-        >
-          <Metric
-            label="SPOT EXEC STATE"
-            value={executionPlan?.state ?? (decision.state === "TRADE_READY" ? "EXECUTION_READY" : "WAIT")}
-            valueColor={
-              executionPlan?.state === "EXECUTION_READY" || decision.state === "TRADE_READY"
-                ? "#20c997"
-                : executionPlan?.state === "RETEST_CONFIRMED" || executionPlan?.state === "READY_FOR_RESUMPTION"
-                  ? "#74c0fc"
-                  : "#adb5bd"
-            }
-          />
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns:
+                "repeat(auto-fit, minmax(130px, 1fr))",
+              gap: 10,
+            }}
+          >
+            <Metric
+              label="CONTRACT"
+              value={opt?.contract ?? (decision.direction === "LONG" ? "ATM CE" : decision.direction === "SHORT" ? "ATM PE" : "—")}
+              valueColor="#74c0fc"
+            />
 
-          <Metric
-            label="5M STRUCTURE"
-            value={
-              executionPlan?.structureValidity === "VALID"
-                ? "VALID"
-                : executionPlan?.structureStatus === "INSUFFICIENT_HISTORY"
-                  ? "INSUFFICIENT_HISTORY"
-                  : (executionPlan?.structureValidity ?? "WAITING FOR 5M STRUCTURE")
-            }
-            valueColor={
-              executionPlan?.structureValidity === "VALID"
-                ? "#20c997"
-                : executionPlan?.structureValidity === "INVALIDATED"
-                  ? "#ff8787"
-                  : "#adb5bd"
-            }
-          />
+            <Metric
+              label="OPTION LTP"
+              value={opt?.optionLtp !== null && opt?.optionLtp !== undefined ? `₹${formatNumber(opt.optionLtp)}` : "—"}
+            />
 
-          <Metric
-            label="SPOT ENTRY"
-            value={formatNumber(decision.entryPrice)}
-          />
+            <Metric
+              label="OPTION ENTRY"
+              value={opt?.optionEntry !== null && opt?.optionEntry !== undefined ? `₹${formatNumber(opt.optionEntry)}` : "—"}
+              valueColor="#20c997"
+            />
 
-          <Metric
-            label="SPOT ENTRY ZONE"
-            value={
-              decision.entryLow !== null && decision.entryHigh !== null
-                ? `${formatNumber(decision.entryLow)} - ${formatNumber(decision.entryHigh)}`
-                : "—"
-            }
-            valueColor="#74c0fc"
-          />
+            <Metric
+              label="OPTION SL"
+              value={opt?.optionStopLoss !== null && opt?.optionStopLoss !== undefined ? `₹${formatNumber(opt.optionStopLoss)}` : "—"}
+              valueColor="#ff8787"
+            />
 
-          <Metric
-            label="SL REFERENCE"
-            value={
-              executionPlan?.stopReferencePrice !== null && executionPlan?.stopReferencePrice !== undefined
-                ? `${formatNumber(executionPlan.stopReferencePrice)} (${decision.direction === "LONG" ? "5M Swing Low" : "5M Swing High"})`
-                : "—"
-            }
-            valueColor="#74c0fc"
-          />
+            <Metric
+              label="TARGET 1 (1.5R)"
+              value={opt?.target1 !== null && opt?.target1 !== undefined ? `₹${formatNumber(opt.target1)}` : "—"}
+              valueColor="#69db7c"
+            />
 
-          <Metric
-            label="SPOT INVALIDATION (SL)"
-            value={formatNumber(decision.stopLoss)}
-            valueColor="#ff8787"
-          />
+            <Metric
+              label="TARGET 2 (2.5R)"
+              value={opt?.target2 !== null && opt?.target2 !== undefined ? `₹${formatNumber(opt.target2)}` : "—"}
+              valueColor="#51cf66"
+            />
 
-          <Metric
-            label="STRUCTURAL TARGET"
-            value={
-              executionPlan?.structuralTarget !== null && executionPlan?.structuralTarget !== undefined
-                ? `${formatNumber(executionPlan.structuralTarget)} (${decision.direction === "LONG" ? "5M Swing High" : "5M Swing Low"})`
-                : (decision.target1 !== null ? formatNumber(decision.target1) : "—")
-            }
-            valueColor="#69db7c"
-          />
+            <Metric
+              label="OPTION RISK"
+              value={opt?.optionRisk ? `₹${formatNumber(opt.optionRisk)}` : "—"}
+            />
 
-          <Metric
-            label="SPOT TARGET 2 (2.5R)"
-            value={formatNumber(decision.target2)}
-            valueColor="#51cf66"
-          />
+            <Metric
+              label="R:R 1"
+              value={opt?.riskReward1 ? `${opt.riskReward1}R` : "1.5R"}
+              valueColor="#74c0fc"
+            />
 
-          <Metric
-            label="SPOT RISK"
-            value={decision.risk ? `${formatNumber(decision.risk)} pts` : "—"}
-          />
+            <Metric
+              label="R:R 2"
+              value={opt?.riskReward2 ? `${opt.riskReward2}R` : "2.5R"}
+              valueColor="#74c0fc"
+            />
 
-          <Metric
-            label="SPOT R:R 1"
-            value={decision.riskReward1 ? `${formatNumber(decision.riskReward1)}R` : "1.5R"}
-            valueColor="#74c0fc"
-          />
-
-          <Metric
-            label="SPOT R:R 2 (2.5R)"
-            value={decision.riskReward2 ? `${formatNumber(decision.riskReward2)}R` : "2.5R"}
-            valueColor="#74c0fc"
-          />
+            <Metric
+              label="OPTION STATE"
+              value={opt?.state ?? (decision.state === "TRADE_READY" ? "EXECUTION_READY" : "WAIT")}
+              valueColor={
+                opt?.state === "EXECUTION_READY" || decision.state === "TRADE_READY"
+                  ? "#20c997"
+                  : opt?.state === "RETEST_CONFIRMED" || opt?.state === "READY_FOR_RESUMPTION"
+                    ? "#74c0fc"
+                    : "#adb5bd"
+              }
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* =====================================================
-          VOLATILITY & DYNAMIC ATR THRESHOLDS (STEP 40)
+          UNDERLYING SPOT PLAN (INDEX LEVELS — DIAGNOSTICS)
       ===================================================== */}
 
-      {priceAction && (
+      {!focusMode && (
+        <div style={{ marginTop: 18 }}>
+          <SectionTitle title="UNDERLYING SPOT PLAN" />
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns:
+                "repeat(auto-fit, minmax(130px, 1fr))",
+              gap: 10,
+            }}
+          >
+            <Metric
+              label="SPOT EXEC STATE"
+              value={executionPlan?.state ?? (decision.state === "TRADE_READY" ? "EXECUTION_READY" : "WAIT")}
+              valueColor={
+                executionPlan?.state === "EXECUTION_READY" || decision.state === "TRADE_READY"
+                  ? "#20c997"
+                  : executionPlan?.state === "RETEST_CONFIRMED" || executionPlan?.state === "READY_FOR_RESUMPTION"
+                    ? "#74c0fc"
+                    : "#adb5bd"
+              }
+            />
+
+            <Metric
+              label="5M STRUCTURE"
+              value={
+                executionPlan?.structureValidity === "VALID"
+                  ? "VALID"
+                  : executionPlan?.structureStatus === "INSUFFICIENT_HISTORY"
+                    ? "INSUFFICIENT_HISTORY"
+                    : (executionPlan?.structureValidity ?? "WAITING FOR 5M STRUCTURE")
+              }
+              valueColor={
+                executionPlan?.structureValidity === "VALID"
+                  ? "#20c997"
+                  : executionPlan?.structureValidity === "INVALIDATED"
+                    ? "#ff8787"
+                    : "#adb5bd"
+              }
+            />
+
+            <Metric
+              label="SPOT ENTRY"
+              value={formatNumber(decision.entryPrice)}
+            />
+
+            <Metric
+              label="SPOT ENTRY ZONE"
+              value={
+                decision.entryLow !== null && decision.entryHigh !== null
+                  ? `${formatNumber(decision.entryLow)} - ${formatNumber(decision.entryHigh)}`
+                  : "—"
+              }
+              valueColor="#74c0fc"
+            />
+
+            <Metric
+              label="SL REFERENCE"
+              value={
+                executionPlan?.stopReferencePrice !== null && executionPlan?.stopReferencePrice !== undefined
+                  ? `${formatNumber(executionPlan.stopReferencePrice)} (${decision.direction === "LONG" ? "5M Swing Low" : "5M Swing High"})`
+                  : "—"
+              }
+              valueColor="#74c0fc"
+            />
+
+            <Metric
+              label="SPOT INVALIDATION (SL)"
+              value={formatNumber(decision.stopLoss)}
+              valueColor="#ff8787"
+            />
+
+            <Metric
+              label="STRUCTURAL TARGET"
+              value={
+                executionPlan?.structuralTarget !== null && executionPlan?.structuralTarget !== undefined
+                  ? `${formatNumber(executionPlan.structuralTarget)} (${decision.direction === "LONG" ? "5M Swing High" : "5M Swing Low"})`
+                  : (decision.target1 !== null ? formatNumber(decision.target1) : "—")
+              }
+              valueColor="#69db7c"
+            />
+
+            <Metric
+              label="SPOT TARGET 2 (2.5R)"
+              value={formatNumber(decision.target2)}
+              valueColor="#51cf66"
+            />
+
+            <Metric
+              label="SPOT RISK"
+              value={decision.risk ? `${formatNumber(decision.risk)} pts` : "—"}
+            />
+
+            <Metric
+              label="SPOT R:R 1"
+              value={decision.riskReward1 ? `${formatNumber(decision.riskReward1)}R` : "1.5R"}
+              valueColor="#74c0fc"
+            />
+
+            <Metric
+              label="SPOT R:R 2 (2.5R)"
+              value={decision.riskReward2 ? `${formatNumber(decision.riskReward2)}R` : "2.5R"}
+              valueColor="#74c0fc"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================
+          VOLATILITY & DYNAMIC ATR THRESHOLDS (STEP 40 — DIAGNOSTICS)
+      ===================================================== */}
+
+      {!focusMode && priceAction && (
         <div style={{ marginTop: 18 }}>
           <SectionTitle title="SPOT VOLATILITY & DYNAMIC ATR THRESHOLDS" />
 
@@ -571,10 +1162,10 @@ export function SniperDecisionPanel({
       )}
 
       {/* =====================================================
-          SNIPER AGREEMENT LEGS (8-LEG MATRIX)
+          SNIPER AGREEMENT LEGS (8-LEG MATRIX — DIAGNOSTICS)
       ===================================================== */}
 
-      {agreement && agreement.legs.length > 0 && (
+      {!focusMode && agreement && agreement.legs.length > 0 && (
         <div style={{ marginTop: 22 }}>
           <SectionTitle title={`AGREEMENT ENGINE LEGS (${agreement.agreementCount}/${agreement.legs.length} PASS)`} />
 
@@ -667,10 +1258,10 @@ export function SniperDecisionPanel({
       )}
 
       {/* =====================================================
-          LIQUIDITY & HARD VETOES
+          LIQUIDITY & HARD VETOES (DIAGNOSTICS)
       ===================================================== */}
 
-      {(liquidity || (agreement && agreement.hardVetoes.length > 0)) && (
+      {!focusMode && (liquidity || (agreement && agreement.hardVetoes.length > 0)) && (
         <div style={{ marginTop: 18 }}>
           <SectionTitle title="LIQUIDITY & MARKET SAFETY" />
 
@@ -724,20 +1315,25 @@ export function SniperDecisionPanel({
           DECISION REASON
       ===================================================== */}
 
-      <div style={{ marginTop: 18 }}>
+      <div style={{ marginTop: 12 }}>
         <SectionTitle title="DECISION REASON" />
 
         <div
+          title={decision.reason || "No decision reason available."}
           style={{
-            padding: 14,
-            borderRadius: 10,
+            padding: "8px 12px",
+            borderRadius: 9,
             background: "#1f2937",
             color: "#dee2e6",
-            lineHeight: 1.5,
-            fontSize: 14,
+            lineHeight: 1.35,
+            fontSize: 12.5,
+            display: "-webkit-box",
+            WebkitLineClamp: 3,
+            WebkitBoxOrient: "vertical",
+            overflow: "hidden",
           }}
         >
-          {decision.reason || "No decision reason available."}
+          {(decision.reason || "No decision reason available.").replace(/\s*\|\s*/g, "; ")}
         </div>
       </div>
 
@@ -746,31 +1342,41 @@ export function SniperDecisionPanel({
       ===================================================== */}
 
       {decision.factors.length > 0 && (
-        <div style={{ marginTop: 18 }}>
+        <div style={{ marginTop: 10 }}>
           <SectionTitle title="DECISION SUMMARY FACTORS" />
 
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
+          <div className="decision-factors-grid">
             {decision.factors.map(
               (factor, index) => {
-                const factorColor =
-                  getFactorColor(
-                    factor.status
-                  );
+                const isClosedDataReady =
+                  marketClosed && factor.key === "DATA_READY";
+                const isClosedSession =
+                  marketClosed && factor.key === "SESSION_CUTOFF";
+                const displayStatus =
+                  isClosedDataReady || isClosedSession
+                    ? ("PAUSED" as const)
+                    : factor.status;
+                const displayReason = isClosedDataReady
+                  ? "Market closed — live stream resumes at 09:15 IST"
+                  : isClosedSession
+                    ? "Market closed — resumes 09:15 IST"
+                    : factor.reason;
+                const factorColor = getFactorColor(displayStatus);
+                const isPass = displayStatus === "PASS";
 
                 return (
                   <div
                     key={`${factor.key}-${index}`}
+                    title={`${factor.label}: ${displayReason}`}
                     style={{
-                      padding: 11,
-                      borderRadius: 9,
+                      padding: isPass ? "5px 7px" : "6px 7px",
+                      borderRadius: 7,
                       background: "#1f2937",
-                      border: "1px solid #374151",
+                      border: `1px solid ${isPass ? "#374151" : factorColor}`,
+                      display: "flex",
+                      flexDirection: "column",
+                      justifyContent: "center",
+                      minWidth: 0,
                     }}
                   >
                     <div
@@ -778,42 +1384,55 @@ export function SniperDecisionPanel({
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
-                        gap: 10,
+                        gap: 6,
+                        minWidth: 0,
                       }}
                     >
                       <strong
                         style={{
-                          fontSize: 13,
+                          fontSize: 10,
                           color: "#f1f3f5",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
                       >
-                        {factor.label}
+                        {getFactorShortLabel(factor.label)}
                       </strong>
 
                       <span
                         style={{
-                          padding: "3px 8px",
+                          padding: "1px 5px",
                           borderRadius: 999,
-                          fontSize: 10,
+                          fontSize: 9,
                           fontWeight: 800,
                           color: factorColor,
                           border: `1px solid ${factorColor}`,
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
                         }}
                       >
-                        {factor.status}
+                        {displayStatus}
                       </span>
                     </div>
 
-                    <div
-                      style={{
-                        marginTop: 5,
-                        fontSize: 12,
-                        color: "#adb5bd",
-                        lineHeight: 1.4,
-                      }}
-                    >
-                      {factor.reason}
-                    </div>
+                    {!isPass && (
+                      <div
+                        style={{
+                          marginTop: 2,
+                          fontSize: 9.5,
+                          color: "#adb5bd",
+                          lineHeight: 1.2,
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                          overflowWrap: "break-word",
+                        }}
+                      >
+                        {getShortFactorReason(factor.key, displayReason)}
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -837,10 +1456,10 @@ function SectionTitle({
   return (
     <div
       style={{
-        marginBottom: 10,
-        fontSize: 12,
+        marginBottom: 6,
+        fontSize: 11,
         fontWeight: 800,
-        letterSpacing: 1,
+        letterSpacing: 0.9,
         color: "#868e96",
       }}
     >
@@ -853,16 +1472,19 @@ function Metric({
   label,
   value,
   valueColor = "#f8f9fa",
+  subtitle,
 }: {
   label: string;
   value: string | number;
   valueColor?: string;
+  subtitle?: ReactNode;
 }) {
   return (
     <div
       style={{
-        padding: 12,
-        borderRadius: 10,
+        minWidth: 0,
+        padding: "7px 10px",
+        borderRadius: 8,
         background: "#1f2937",
         border: "1px solid #374151",
       }}
@@ -871,26 +1493,35 @@ function Metric({
         style={{
           fontSize: 10,
           fontWeight: 700,
-          color: "#868e96",
-          letterSpacing: 0.8,
+          color: "#adb5bd",
+          letterSpacing: 0.7,
         }}
       >
         {label}
       </div>
 
       <div
+        className="tabular-nums"
         style={{
-          marginTop: 5,
-          fontSize: 15,
+          marginTop: 4,
+          fontSize: 13,
+          lineHeight: 1.35,
           fontWeight: 800,
           color: valueColor,
-          wordBreak: "break-word",
+          overflowWrap: "break-word",
+          wordBreak: "normal",
         }}
       >
         {value}
       </div>
+
+      {subtitle && (
+        <div style={{ marginTop: 3 }}>
+          {subtitle}
+        </div>
+      )}
     </div>
   );
 }
 
-export default SniperDecisionPanel;
+export default SniperDecisionPanel;

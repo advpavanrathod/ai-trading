@@ -11,7 +11,7 @@ import type {
 
 import type { FourLegConfirmationResult } from "./fourLegConfirmationEngine";
 import type { FourLegTransitionResult } from "./fourLegTransitionEngine";
-import type { OiRow } from "../types";
+import type { DualVwapConfirmation, OiRow, StraddleMonitor } from "../types";
 
 export type SignalGrade = "A+" | "A" | "B" | "C" | "WAIT";
 
@@ -48,6 +48,10 @@ export type SignalQualityInput = {
   // Raw option chain rows (Optional / Available)
   rows?: OiRow[];
   atmStrike?: number | null;
+
+  // Dual-VWAP & Straddle Decay gates (Optional / Available)
+  dualVwapConfirmation?: DualVwapConfirmation | null;
+  straddleMonitor?: StraddleMonitor | null;
 };
 
 export type SignalQualityResult = {
@@ -315,8 +319,28 @@ export function calculateSignalQuality(
 
   // Construct comprehensive explainable reason
   let reason = "";
+  const dualVwapBlocked =
+    input.dualVwapConfirmation !== undefined &&
+    input.dualVwapConfirmation !== null &&
+    input.dualVwapConfirmation.status !== "PASS";
+  const straddleBlocked = Boolean(input.straddleMonitor?.isBlocked);
+
+  if (isSniperReady && (dualVwapBlocked || straddleBlocked)) {
+    isSniperReady = false;
+    status = "QUALIFIED";
+  }
+
   if (isSniperReady) {
     reason = `${overallBias} (Grade ${grade}, Score ${totalScore}) — Flawless alignment across OI (${confidence}%), 15M context, 5M momentum and 1M flow${breakoutConfirmed ? " with range breakout confirmation" : ""}.`;
+  } else if (dualVwapBlocked || straddleBlocked) {
+    const blocks: string[] = [];
+    if (dualVwapBlocked && input.dualVwapConfirmation) {
+      blocks.push(input.dualVwapConfirmation.reason);
+    }
+    if (straddleBlocked && input.straddleMonitor) {
+      blocks.push(input.straddleMonitor.reason);
+    }
+    reason = `${overallBias} (Grade ${grade}, Score ${totalScore}) — Sniper Ready gated: ${blocks.join(" | ")}`;
   } else if (is1MPullback) {
     reason = `${overallBias} (Grade ${grade}, Score ${totalScore}) — Higher-timeframe 15M+5M aligned; 1M pullback in progress. Monitor for 1M trigger alignment.`;
   } else if (grade === "A" || grade === "B") {

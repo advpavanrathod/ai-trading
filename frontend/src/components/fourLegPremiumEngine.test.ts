@@ -305,6 +305,19 @@ assert(conf20.netPremiumDelta === -10.0, `Test 20: expected -10.0, got ${conf20.
 assert(conf20.direction === "BEARISH", "Test 20: confirmed BEARISH");
 console.log("✅ TEST 20 PASSED: Bearish Integration Verified");
 
+// ------------------------------------------------------------
+// TEST 21: Bearish Symmetry Uses ATM + 100
+// ------------------------------------------------------------
+const rowsBearishSym = [
+  makeContract(24300, "CE", 150, -6.0, "SHORT_BUILDUP"),
+  makeContract(24300, "PE", 140, +6.0, "LONG_BUILDUP"),
+  makeContract(24400, "CE", 95, -6.0, "SHORT_BUILDUP"),
+  makeContract(24400, "PE", 210, +6.0, "LONG_BUILDUP"),
+];
+const res21 = calculateFourLegPremiumDelta(rowsBearishSym, 24300, "BEARISH");
+assert(res21.netPremiumDelta === -12.0, `Test 21: expected -12.0 from ATM+100, got ${res21.netPremiumDelta}`);
+console.log("✅ TEST 21 PASSED: Bearish ATM+100 Premium Symmetry Verified");
+
 console.log("============================================================");
-console.log("✅ ALL 20 STEP 46 FOUR-LEG PREMIUM & SYMMETRY TESTS PASSED");
+console.log("✅ ALL 21 STEP 46 FOUR-LEG PREMIUM & SYMMETRY TESTS PASSED");
 console.log("============================================================");

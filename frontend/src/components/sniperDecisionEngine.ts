@@ -1,3 +1,4 @@
+import type { DualVwapConfirmation, StraddleMonitor } from "../types";
 import type { AgreementState, SniperAgreementResult, LiquidityAssessment } from "./sniperAgreementEngine";
 import type {
   SniperQualityResult,
@@ -39,12 +40,20 @@ export interface SniperDecisionInput {
   reversalCooldown?: boolean;
 
   agreement?: SniperAgreementResult | null;
+
+  dualVwapConfirmation?: DualVwapConfirmation | null;
+
+  straddleMonitor?: StraddleMonitor | null;
+
+  persistenceConfirmed?: boolean;
+
+  entryCutoffBlocked?: boolean;
 }
 
 export interface SniperDecisionFactor {
   key: string;
   label: string;
-  status: "PASS" | "FAIL" | "NEUTRAL" | "NOT_READY";
+  status: "PASS" | "FAIL" | "NEUTRAL" | "NOT_READY" | "WAITING";
   reason: string;
 }
 
@@ -96,6 +105,136 @@ export interface SniperDecisionResult {
   executionPlan?: SniperExecutionResult | null;
 
   optionExecutionPlan?: OptionExecutionResult | null;
+
+  dualVwapConfirmation?: DualVwapConfirmation | null;
+
+  straddleMonitor?: StraddleMonitor | null;
+
+  persistenceConfirmed?: boolean;
+
+  entryCutoffBlocked?: boolean;
+}
+
+function enrichFactors(
+  factors: SniperDecisionFactor[],
+  input?: SniperDecisionInput
+): SniperDecisionFactor[] {
+  const result = [...factors];
+
+  if (
+    input?.dualVwapConfirmation &&
+    !result.some((f) => f.key === "DUAL_VWAP")
+  ) {
+    result.push({
+      key: "DUAL_VWAP",
+      label: "Dual-VWAP confirmation",
+      status: input.dualVwapConfirmation.status,
+      reason: input.dualVwapConfirmation.reason,
+    });
+  }
+
+  if (
+    input?.straddleMonitor &&
+    !result.some((f) => f.key === "STRADDLE_DECAY")
+  ) {
+    const sm = input.straddleMonitor;
+    const status: SniperDecisionFactor["status"] = sm.isBlocked
+      ? "FAIL"
+      : sm.straddleState === "WARMING_UP"
+        ? "NOT_READY"
+        : sm.straddleState === "NEUTRAL"
+          ? "NEUTRAL"
+          : "PASS";
+    result.push({
+      key: "STRADDLE_DECAY",
+      label: "ATM Straddle chop filter",
+      status,
+      reason: sm.reason,
+    });
+  }
+
+  if (
+    typeof input?.persistenceConfirmed === "boolean" &&
+    !result.some((f) => f.key === "SIGNAL_PERSISTENCE")
+  ) {
+    result.push({
+      key: "SIGNAL_PERSISTENCE",
+      label: "Signal persistence",
+      status: input.persistenceConfirmed ? "PASS" : "WAITING",
+      reason: input.persistenceConfirmed
+        ? "Directional signal persisted across consecutive snapshots."
+        : "Confirming signal persistence (requires 2 consecutive snapshots).",
+    });
+  }
+
+  if (
+    typeof input?.entryCutoffBlocked === "boolean" &&
+    !result.some((f) => f.key === "SESSION_CUTOFF")
+  ) {
+    result.push({
+      key: "SESSION_CUTOFF",
+      label: "Session window",
+      status: input.entryCutoffBlocked ? "FAIL" : "PASS",
+      reason: input.entryCutoffBlocked
+        ? "Closed after 15:10 IST — new entries blocked."
+        : "Within active entry window (before 15:10 IST).",
+    });
+  }
+
+  return result;
+}
+
+function formatBlockingReason(
+  baseReason: string,
+  input?: SniperDecisionInput
+): string {
+  const baseLower = baseReason.toLowerCase();
+  const additions: string[] = [];
+  const dv = input?.dualVwapConfirmation;
+  if (
+    dv &&
+    dv.status !== "PASS" &&
+    !baseLower.includes("missing spot") &&
+    !baseLower.includes("missing option vwap")
+  ) {
+    if (dv.missingLeg === "SPOT") {
+      additions.push(`Missing Spot confirmation (${dv.spotReason})`);
+    } else if (dv.missingLeg === "OPTION") {
+      additions.push(`Missing Option VWAP confirmation (${dv.optionReason})`);
+    } else {
+      additions.push(`Missing Spot (${dv.spotReason}) and Option VWAP (${dv.optionReason})`);
+    }
+  }
+
+  const sm = input?.straddleMonitor;
+  if (
+    sm?.isBlocked &&
+    !baseLower.includes("straddle is decaying") &&
+    !baseLower.includes("straddle decaying")
+  ) {
+    additions.push(`ATM Straddle DECAYING (${sm.reason})`);
+  }
+
+  if (
+    input?.persistenceConfirmed === false &&
+    !baseLower.includes("persistence")
+  ) {
+    additions.push("Signal persistence confirming (requires 2 consecutive snapshots)");
+  }
+
+  if (
+    input?.entryCutoffBlocked &&
+    !baseLower.includes("15:10 ist") &&
+    !baseLower.includes("late-session cutoff")
+  ) {
+    additions.push("Late-session entry cutoff active (after 15:10 IST)");
+  }
+
+  if (additions.length === 0) {
+    return baseReason;
+  }
+
+  return `${baseReason} | Blocked: ${additions.join("; ")}`;
 }
 
 function waitResult(
@@ -134,8 +273,8 @@ function waitResult(
 
     triggerType: trigger?.triggerType ?? "NONE",
 
-    reason,
-    factors,
+    reason: formatBlockingReason(reason, input),
+    factors: enrichFactors(factors, input),
 
     agreement: agreement ?? null,
     quality: quality ?? null,
@@ -143,6 +282,8 @@ function waitResult(
     liquidity: liquidity,
     executionPlan,
     optionExecutionPlan,
+    dualVwapConfirmation: input?.dualVwapConfirmation ?? null,
+    straddleMonitor: input?.straddleMonitor ?? null,
   };
 }
 
@@ -499,6 +640,51 @@ export function calculateSniperDecision(
 
   /*
    * ---------------------------------------------------------
+   * 6B. DUAL-VWAP & ATM STRADDLE DECAY GATES
+   * ---------------------------------------------------------
+   */
+
+  if (
+    input.dualVwapConfirmation &&
+    input.dualVwapConfirmation.status !== "PASS"
+  ) {
+    return waitResult(
+      direction,
+      "WAIT — Dual-VWAP confirmation is incomplete.",
+      factors,
+      input
+    );
+  }
+
+  if (input.straddleMonitor?.isBlocked) {
+    return waitResult(
+      direction,
+      "WAIT — ATM Straddle is DECAYING (chop filter active).",
+      factors,
+      input
+    );
+  }
+
+  if (input.entryCutoffBlocked) {
+    return waitResult(
+      direction,
+      "WAIT — late-session cutoff after 15:10 IST (new entries blocked).",
+      factors,
+      input
+    );
+  }
+
+  if (input.persistenceConfirmed === false) {
+    return waitResult(
+      direction,
+      "WAIT — confirming signal persistence (requires 2 consecutive snapshots).",
+      factors,
+      input
+    );
+  }
+
+  /*
+   * ---------------------------------------------------------
    * 7. FINAL TRADE READY
    * ---------------------------------------------------------
    */
@@ -542,7 +728,7 @@ export function calculateSniperDecision(
           ? "TRADE READY — qualified SHORT setup with confirmed entry trigger."
           : "TRADE READY — confirmed setup.",
 
-    factors,
+    factors: enrichFactors(factors, input),
 
     agreement: input.agreement ?? null,
     quality: input.quality ?? null,
@@ -550,5 +736,7 @@ export function calculateSniperDecision(
     liquidity: input.agreement?.liquidity ?? null,
     executionPlan,
     optionExecutionPlan: input.optionExecutionPlan ?? null,
+    dualVwapConfirmation: input.dualVwapConfirmation ?? null,
+    straddleMonitor: input.straddleMonitor ?? null,
   };
 }

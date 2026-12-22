@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type {
   SnapshotMessage,
+  TickMessage,
   OiRow,
   MarketSignal,
+  DualVwapConfirmation,
+  StraddleMonitor,
+  RecommendedContract,
 } from "../types";
+import { WS_URL } from "../config";
 
 type ConnectionStatus =
   | "connecting"
@@ -16,9 +21,22 @@ export type SpotPriceSample = {
   price: number;
 };
 
-const WS_URL =
-  import.meta.env.VITE_WS_URL ??
-  "ws://127.0.0.1:8000/ws/oi";
+const DEBUG_WS_LOGS =
+  import.meta.env.VITE_DEBUG_LOGS === "true";
+
+function wsDebugLog(...args: unknown[]) {
+  if (DEBUG_WS_LOGS) {
+    // eslint-disable-next-line no-console
+    console.log(...args);
+  }
+}
+
+function wsDebugWarn(...args: unknown[]) {
+  if (DEBUG_WS_LOGS) {
+    // eslint-disable-next-line no-console
+    console.warn(...args);
+  }
+}
 
 const RECONNECT_DELAY_MS = 2000;
 const MAX_PRICE_HISTORY = 1200;
@@ -122,11 +140,23 @@ export function useOiSocket() {
   const [marketSignal, setMarketSignal] =
     useState<MarketSignal | null>(null);
 
+  const [dualVwapConfirmation, setDualVwapConfirmation] =
+    useState<DualVwapConfirmation | null>(null);
+
+  const [straddleMonitor, setStraddleMonitor] =
+    useState<StraddleMonitor | null>(null);
+
+  const [recommendedContract, setRecommendedContract] =
+    useState<RecommendedContract | null>(null);
+
   // ============================================================
   // LIVE NIFTY PRICE
   // ============================================================
 
   const [spotPrice, setSpotPrice] =
+    useState<number | null>(null);
+
+  const [spotTimestamp, setSpotTimestamp] =
     useState<number | null>(null);
 
   const [previousSpotPrice, setPreviousSpotPrice] =
@@ -137,6 +167,12 @@ export function useOiSocket() {
 
   const [lastUpdate, setLastUpdate] =
     useState<number | null>(null);
+
+  const [lastReceivedAtSec, setLastReceivedAtSec] =
+    useState<number | null>(null);
+
+  const [snapshotSeq, setSnapshotSeq] =
+    useState<number>(0);
 
   const [status, setStatus] =
     useState<ConnectionStatus>(
@@ -173,6 +209,12 @@ export function useOiSocket() {
    */
   const tickCountRef =
     useRef(0);
+
+  /**
+   * Client-side monotonic receipt timestamp (ms) for stale detection.
+   */
+  const lastReceivedAtMsRef =
+    useRef<number>(0);
 
   /**
    * Prevent processing the same backend
@@ -224,7 +266,7 @@ export function useOiSocket() {
 
       setStatus("connecting");
 
-      console.log(
+      wsDebugLog(
         "[OI WS] Connecting:",
         WS_URL
       );
@@ -248,8 +290,9 @@ export function useOiSocket() {
         }
 
         setStatus("open");
+        lastHistorySignatureRef.current = "";
 
-        console.log(
+        wsDebugLog(
           "[OI WS] CONNECTED:",
           WS_URL
         );
@@ -273,19 +316,84 @@ export function useOiSocket() {
             typeof event.data !==
             "string"
           ) {
-            console.warn(
+            wsDebugWarn(
               "[OI WS] Ignoring non-string message."
             );
 
             return;
           }
 
-          const msg =
+          const rawMsg =
             JSON.parse(
               event.data
-            ) as SnapshotMessage;
+            ) as SnapshotMessage | TickMessage;
 
-          console.log(
+          // ======================================================
+          // FAST LIGHTWEIGHT TICK DELTA FRAME (<= 40ms)
+          // Patch spotPrice, spotTimestamp, lastUpdate, and changed
+          // row LTPs synchronously with zero engine overhead.
+          // ======================================================
+
+          if (
+            rawMsg &&
+            rawMsg.type === "tick"
+          ) {
+            const receivedMs = Date.now();
+            lastReceivedAtMsRef.current = receivedMs;
+            setLastReceivedAtSec(receivedMs / 1000);
+
+            const tickTs = isFiniteNumber(rawMsg.timestamp)
+              ? rawMsg.timestamp
+              : receivedMs / 1000;
+            setLastUpdate(tickTs);
+
+            if (
+              isFiniteNumber(rawMsg.spotTimestamp) &&
+              rawMsg.spotTimestamp > 0
+            ) {
+              setSpotTimestamp(rawMsg.spotTimestamp);
+            }
+
+            if (isFiniteNumber(rawMsg.spotPrice)) {
+              const incomingSpot = rawMsg.spotPrice;
+              const prev = previousSpotRef.current;
+              if (incomingSpot !== prev) {
+                if (prev !== null) {
+                  setPreviousSpotPrice(prev);
+                }
+                previousSpotRef.current = incomingSpot;
+                latestSpotRef.current = incomingSpot;
+                tickCountRef.current += 1;
+              }
+              setSpotPrice(incomingSpot);
+            }
+
+            const ltps = rawMsg.ltps;
+            if (ltps && typeof ltps === "object") {
+              setRows((prevRows) => {
+                let changed = false;
+                const nextRows = prevRows.map((row) => {
+                  const strikeKey = Number.isInteger(row.strike)
+                    ? String(row.strike)
+                    : String(Number(row.strike));
+                  const key = `${strikeKey}|${row.optionType}`;
+                  const nextLtp = ltps[key];
+                  if (isFiniteNumber(nextLtp) && nextLtp !== row.ltp) {
+                    changed = true;
+                    return { ...row, ltp: nextLtp };
+                  }
+                  return row;
+                });
+                return changed ? nextRows : prevRows;
+              });
+            }
+
+            return;
+          }
+
+          const msg = rawMsg as SnapshotMessage;
+
+          wsDebugLog(
             "[FRONTEND WS] PARSED SNAPSHOT",
             {
               type: msg.type,
@@ -305,7 +413,7 @@ export function useOiSocket() {
             }
           );
 
-          console.log(
+          wsDebugLog(
             "[FRONTEND WS] FIELD CHECK",
             {
               hasSpotPrice:
@@ -347,7 +455,7 @@ export function useOiSocket() {
             !msg ||
             msg.type !== "snapshot"
           ) {
-            console.warn(
+            wsDebugWarn(
               "[OI WS] Ignoring unknown message:",
               msg
             );
@@ -359,16 +467,32 @@ export function useOiSocket() {
           // SNAPSHOT TIMESTAMP
           // ======================================================
 
+          const receivedMs = Date.now();
+          lastReceivedAtMsRef.current = receivedMs;
+          setLastReceivedAtSec(receivedMs / 1000);
+
           const timestamp =
             isFiniteNumber(
               msg.timestamp
             )
               ? msg.timestamp
-              : Date.now() / 1000;
+              : receivedMs / 1000;
 
           setLastUpdate(
             timestamp
           );
+          setSnapshotSeq((seq) => seq + 1);
+
+          if (
+            isFiniteNumber(
+              msg.spotTimestamp
+            ) &&
+            msg.spotTimestamp > 0
+          ) {
+            setSpotTimestamp(
+              msg.spotTimestamp
+            );
+          }
 
           // ======================================================
           // LIVE NIFTY SPOT
@@ -408,14 +532,15 @@ export function useOiSocket() {
             );
 
             if (
-              previous !== null
+              previous !== null &&
+              previous !== incomingSpot
             ) {
               setPreviousSpotPrice(
                 previous
               );
             }
 
-            console.log(
+            wsDebugLog(
               `[OI WS] FRONTEND NIFTY TICK #${tickCountRef.current}`,
               {
                 spot: incomingSpot,
@@ -436,7 +561,7 @@ export function useOiSocket() {
               msg.data as OiRow[]
             );
           } else {
-            console.warn(
+            wsDebugWarn(
               "[OI WS] Snapshot contains no option rows."
             );
           }
@@ -468,6 +593,34 @@ export function useOiSocket() {
               msg.marketSignal
             );
           }
+
+          const incomingDualVwap =
+            msg.dualVwapConfirmation ??
+            msg.marketSignal?.dualVwapConfirmation ??
+            null;
+          if (incomingDualVwap) {
+            setDualVwapConfirmation(incomingDualVwap);
+          }
+
+          const incomingStraddle =
+            msg.straddleMonitor ??
+            msg.marketSignal?.straddleMonitor ??
+            null;
+          if (incomingStraddle) {
+            setStraddleMonitor(incomingStraddle);
+          }
+
+          const effectiveMsgBias =
+            msg.marketSignal?.dualVwapConfirmation?.effectiveBias ??
+            msg.dualVwapConfirmation?.effectiveBias ??
+            msg.marketSignal?.bias;
+          const nextRecommended =
+            effectiveMsgBias === "NEUTRAL"
+              ? null
+              : (msg.recommendedContract ??
+                msg.marketSignal?.recommendedContract ??
+                null);
+          setRecommendedContract(nextRecommended);
 
           // ======================================================
           // BACKEND PRICE HISTORY
@@ -528,7 +681,7 @@ export function useOiSocket() {
                   last.timestamp -
                   first.timestamp;
 
-                console.log(
+                wsDebugLog(
                   "[OI WS] BACKEND HISTORY:",
                   {
                     samples:
@@ -559,7 +712,7 @@ export function useOiSocket() {
             // ----------------------------------------------------
 
             if (backendHistory.length > 0) {
-              console.log(
+              wsDebugLog(
                 "========== [OI WS] HISTORY TO REACT ==========",
                 {
                   length: backendHistory.length,
@@ -572,6 +725,9 @@ export function useOiSocket() {
               );
 
               setPriceHistory(backendHistory);
+            } else if (lastHistorySignatureRef.current !== "") {
+              lastHistorySignatureRef.current = "";
+              setPriceHistory([]);
             }
             
             /**
@@ -583,7 +739,7 @@ export function useOiSocket() {
 
             
           } else {
-            console.warn(
+            wsDebugWarn(
               "[OI WS] Snapshot has no spotHistory."
             );
           }
@@ -592,7 +748,7 @@ export function useOiSocket() {
           // COMPLETE SNAPSHOT DIAGNOSTIC
           // ======================================================
 
-          console.log(
+          wsDebugLog(
             "[OI WS] SNAPSHOT PROCESSED:",
             {
               timestamp,
@@ -755,10 +911,16 @@ export function useOiSocket() {
     rows,
     atmStrike,
     marketSignal,
+    dualVwapConfirmation,
+    straddleMonitor,
+    recommendedContract,
     spotPrice,
+    spotTimestamp,
     previousSpotPrice,
     priceHistory,
     lastUpdate,
+    lastReceivedAtSec,
+    snapshotSeq,
     status,
   };
 }

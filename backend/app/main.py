@@ -4,11 +4,13 @@ import logging
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from .config import settings
 from .historical import router as historical_router
-from .market_feed import engine
+from .market_feed import engine, read_today_trade_journal
 from .data_readiness import get_readiness_message
+from .log_redaction import install_log_redaction
 from .websocket_manager import manager
 
 from .market_session import (
@@ -27,6 +29,14 @@ from .market_session import (
 logging.basicConfig(
     level=settings.LOG_LEVEL,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+install_log_redaction(
+    extra_secrets=(
+        settings.API_KEY,
+        settings.CLIENT_CODE,
+        settings.MPIN,
+        settings.TOTP_SECRET,
+    )
 )
 
 logger = logging.getLogger("oi_app.main")
@@ -248,7 +258,78 @@ async def config():
 
         "pollIntervalSeconds":
             settings.POLL_INTERVAL_SECONDS,
+
+        "straddleDecayBlockEnabled":
+            settings.STRADDLE_DECAY_BLOCK_ENABLED,
+
+        "historyRetentionSeconds":
+            settings.HISTORY_RETENTION_SECONDS,
+
+        "niftyLotSize":
+            settings.NIFTY_LOT_SIZE,
+
+        "defaultLots":
+            settings.DEFAULT_LOTS,
+
+        "maxOptionSlPct":
+            settings.MAX_OPTION_SL_PCT,
     }
+
+
+# ============================================================
+# AUTOMATED TRADE JOURNAL
+# ============================================================
+
+class TradeJournalCreateRequest(BaseModel):
+    timestamp: float | None = None
+    symbol: str
+    direction: str
+    strike_type: str = ""
+    entry: float | None = None
+    sl: float | None = None
+    t1: float | None = None
+    t2: float | None = None
+    adx: float | None = None
+    rvol: float | None = None
+    quality_score: float | None = None
+    agreement_count: int | None = None
+    spot_price: float | None = None
+    straddle_state: str = ""
+    key_takeaway: str = ""
+
+
+@app.get("/api/journal")
+async def get_trade_journal():
+    """
+    Return today's logged TRADE_READY signals from trade_journal.csv.
+    """
+    return read_today_trade_journal()
+
+
+@app.post("/api/journal")
+async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
+    """
+    Append a frontend-verified TRADE_READY signal to trade_journal.csv
+    using the engine's 300s (symbol, direction) deduplication.
+    """
+    logged = engine.record_verified_journal_entry(
+        timestamp=payload.timestamp,
+        symbol=payload.symbol,
+        direction=payload.direction,
+        strike_type=payload.strike_type,
+        entry=payload.entry,
+        sl=payload.sl,
+        t1=payload.t1,
+        t2=payload.t2,
+        adx=payload.adx,
+        rvol=payload.rvol,
+        quality_score=payload.quality_score,
+        agreement_count=payload.agreement_count,
+        spot_price=payload.spot_price,
+        straddle_state=payload.straddle_state,
+        key_takeaway=payload.key_takeaway,
+    )
+    return {"status": "ok", "logged": logged}
 
 
 # ============================================================
@@ -268,6 +349,15 @@ async def oi_websocket(
     """
 
     await manager.connect(ws)
+
+    # Send full intraday spotHistory once on initial client connect;
+    # subsequent 1.0s snapshots send only the trailing 120 samples.
+    try:
+        if engine.token_states or engine.spot_history:
+            await ws.send_json(engine._build_snapshot_payload(full_history=True))
+    except Exception:
+        await manager.disconnect(ws)
+        return
 
     try:
 

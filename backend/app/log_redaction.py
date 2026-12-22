@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from collections.abc import Iterable
+
+try:
+    import logzero
+except ImportError:  # pragma: no cover
+    logzero = None
+
+REDACTED = "[REDACTED]"
+
+_HEADER_OR_FIELD_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # HTTP headers (dict repr or raw "Key: Value" form)
+    (
+        re.compile(
+            r"""(?i)(['"]?(?:authorization|x-privatekey|x-clientlocalip|x-clientpublicip|x-macaddress)['"]?\s*:\s*)(['"])(?:\\.|(?!\2).)*\2"""
+        ),
+        rf"\1\2{REDACTED}\2",
+    ),
+    (
+        re.compile(
+            r"""(?i)((?:authorization|x-privatekey|x-clientlocalip|x-clientpublicip|x-macaddress)\s*:\s*)(?!['"])[^\s,;}\]]+(?:\s+[^\s,;}\]]+)?"""
+        ),
+        rf"\1{REDACTED}",
+    ),
+    # JSON / Python dict credential and token fields
+    (
+        re.compile(
+            r"""(?i)(['"]?(?:clientcode|client_code|clientid|client_id|password|mpin|totp|api_key|apikey|jwttoken|refreshtoken|feedtoken|access_token|refresh_token|auth_token)['"]?\s*:\s*)(['"])(?:\\.|(?!\2).)*\2"""
+        ),
+        rf"\1\2{REDACTED}\2",
+    ),
+    # Standalone Bearer tokens, JWTs, IPv4 addresses, MAC addresses
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), f"Bearer {REDACTED}"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), REDACTED),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), REDACTED),
+    (re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"), REDACTED),
+]
+
+_filter_lock = threading.Lock()
+_literal_secrets: set[str] = set()
+
+
+def register_secrets(secrets: Iterable[str | None]) -> None:
+    with _filter_lock:
+        for value in secrets:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if len(cleaned) >= 4:
+                    _literal_secrets.add(cleaned)
+
+
+def redact_text(text: str, extra_literals: Iterable[str] = ()) -> str:
+    result = text
+    for pattern, replacement in _HEADER_OR_FIELD_PATTERNS:
+        result = pattern.sub(replacement, result)
+
+    with _filter_lock:
+        literals = list(_literal_secrets)
+    for value in extra_literals:
+        if isinstance(value, str) and len(value.strip()) >= 4:
+            literals.append(value.strip())
+
+    # Replace longest literals first to avoid partial leftovers.
+    for secret in sorted(set(literals), key=len, reverse=True):
+        if secret in result:
+            result = result.replace(secret, REDACTED)
+
+    return result
+
+
+class SecretRedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = redact_text(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = None
+        except Exception:
+            # Never crash logging; drop nothing unexpectedly.
+            pass
+        return True
+
+
+_REDACT_FILTER = SecretRedactingFilter()
+
+
+def _attach_to_logger(target: logging.Logger) -> None:
+    if _REDACT_FILTER not in target.filters:
+        target.addFilter(_REDACT_FILTER)
+    for handler in target.handlers:
+        if _REDACT_FILTER not in handler.filters:
+            handler.addFilter(_REDACT_FILTER)
+
+
+def install_log_redaction(extra_secrets: Iterable[str | None] = ()) -> SecretRedactingFilter:
+    """
+    Attach the secret-redacting filter to the root logger, logzero/SmartConnect
+    logger, all currently registered named loggers, and every attached handler.
+    Safe to call repeatedly (e.g. after SmartConnect() attaches a new logfile).
+    """
+    register_secrets(extra_secrets)
+
+    _attach_to_logger(logging.getLogger())
+
+    if logzero is not None and getattr(logzero, "logger", None) is not None:
+        _attach_to_logger(logzero.logger)
+
+    _attach_to_logger(logging.getLogger("SmartApi.smartConnect"))
+
+    for obj in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(obj, logging.Logger):
+            _attach_to_logger(obj)
+
+    return _REDACT_FILTER

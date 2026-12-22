@@ -116,6 +116,8 @@ export interface SniperQualityInput {
   dangerousMarket?: boolean;
 
   reversalCooldown?: boolean;
+
+  squeezeBonus?: number;
 }
 
 export interface SniperQualityFactor {
@@ -294,10 +296,7 @@ export function calculateSniperQuality(
     };
   }
 
-  if (
-    liquidity.state === "LOW" ||
-    liquidity.state === "NOT_READY"
-  ) {
+  if (liquidity.state === "NOT_READY") {
     return {
       state: "AVOID",
       direction,
@@ -310,9 +309,7 @@ export function calculateSniperQuality(
           "Liquidity",
           0,
           10,
-          liquidity.state === "NOT_READY"
-            ? "NOT_READY"
-            : "FAIL",
+          "NOT_READY",
           liquidity.reason
         ),
       ],
@@ -320,31 +317,11 @@ export function calculateSniperQuality(
   }
 
   /*
-   * Agreement must already be armed.
-   *
-   * We intentionally do not allow a high technical score to
-   * override an upstream WATCH state.
+   * Build all 8 quality factors even when agreementState is WATCH or
+   * liquidity.state is LOW/MEDIUM so the UI surfaces live weighted setup
+   * scores (e.g., 55 -> 70 -> 85) in real time. Qualification still strictly
+   * requires SNIPER_ARMED + HIGH liquidity + score >= 75 below.
    */
-  if (agreementState !== "SNIPER_ARMED") {
-    return {
-      state: "WATCH",
-      direction,
-      score: 0,
-      triggerReady: false,
-      reason:
-        "Sniper agreement is not armed; waiting for upstream confirmation.",
-      factors: [
-        makeFactor(
-          "AGREEMENT",
-          "Sniper agreement",
-          0,
-          15,
-          "NEUTRAL",
-          `Agreement state is ${agreementState} (${agreementCount}/8).`
-        ),
-      ],
-    };
-  }
 
   /*
    * ============================================================
@@ -491,23 +468,37 @@ export function calculateSniperQuality(
     momentumMatches
   ) {
     if (impulse3mOpposes) {
-      factors.push(
-        makeFactor(
-          "MOMENTUM_5M",
-          "5M momentum & 3M impulse",
-          0,
-          10,
-          "NEUTRAL",
-          `5M momentum supports ${direction}, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`
-        )
-      );
+      if (regimeMatches && structureMatches) {
+        factors.push(
+          makeFactor(
+            "MOMENTUM_5M",
+            "5M momentum & 3M impulse",
+            8,
+            15,
+            "NEUTRAL",
+            `5M and 15M align in TRENDING regime; partial credit (8/15) during minor 3M counter-pullback (${impulse3mDir}).`
+          )
+        );
+        score += 8;
+      } else {
+        factors.push(
+          makeFactor(
+            "MOMENTUM_5M",
+            "5M momentum & 3M impulse",
+            0,
+            15,
+            "NEUTRAL",
+            `5M momentum supports ${direction}, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`
+          )
+        );
+      }
     } else {
       factors.push(
         makeFactor(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
-          10,
-          10,
+          15,
+          15,
           "PASS",
           impulse3mMatches
             ? `5M momentum and 3M impulse support ${direction}.`
@@ -515,7 +506,7 @@ export function calculateSniperQuality(
         )
       );
 
-      score += 10;
+      score += 15;
     }
   } else if (momentum5m === "NEUTRAL") {
     if (impulse3mMatches && structureMatches) {
@@ -523,21 +514,21 @@ export function calculateSniperQuality(
         makeFactor(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
-          10,
-          10,
+          15,
+          15,
           "PASS",
           `Early 3M impulse supports ${direction}.`
         )
       );
 
-      score += 10;
+      score += 15;
     } else if (impulse3mMatches && !structureMatches) {
       factors.push(
         makeFactor(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
           0,
-          10,
+          15,
           "NEUTRAL",
           "3M impulse cannot override opposing 15M structure."
         )
@@ -548,7 +539,7 @@ export function calculateSniperQuality(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
           0,
-          10,
+          15,
           "FAIL",
           `3M impulse opposes ${direction}.`
         )
@@ -559,7 +550,7 @@ export function calculateSniperQuality(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
           0,
-          10,
+          15,
           "NEUTRAL",
           "5M momentum and 3M impulse are neutral."
         )
@@ -571,7 +562,7 @@ export function calculateSniperQuality(
         "MOMENTUM_5M",
         "5M momentum & 3M impulse",
         0,
-        10,
+        15,
         "FAIL",
         `5M momentum opposes ${direction}.`
       )
@@ -625,7 +616,7 @@ export function calculateSniperQuality(
   const volRatio = volumeRatio ?? null;
 
   const volumeIsGood =
-    (typeof volRatio === "number" && Number.isFinite(volRatio) && volRatio >= 1.05) ||
+    (typeof volRatio === "number" && Number.isFinite(volRatio) && volRatio >= 1.0) ||
     (volRatio === null && volumeConfirmed === true);
 
   if (volumeIsGood) {
@@ -798,14 +789,14 @@ export function calculateSniperQuality(
       makeFactor(
         "BREAKOUT_RETEST",
         "Breakout / retest",
-        5,
-        5,
+        10,
+        10,
         "PASS",
         `Breakout/retest confirms ${direction}.`
       )
     );
 
-    score += 5;
+    score += 10;
   } else if (
     breakoutRetestConfirmed === true &&
     (breakoutRetest === "BULLISH" ||
@@ -820,7 +811,7 @@ export function calculateSniperQuality(
         "BREAKOUT_RETEST",
         "Breakout / retest",
         0,
-        5,
+        10,
         "FAIL",
         `Breakout/retest confirmation opposes ${direction}.`
       )
@@ -831,7 +822,7 @@ export function calculateSniperQuality(
         "BREAKOUT_RETEST",
         "Breakout / retest",
         0,
-        5,
+        10,
         "NEUTRAL",
         "No confirmed breakout/retest entry."
       )
@@ -844,7 +835,37 @@ export function calculateSniperQuality(
    * ============================================================
    */
 
-  score = Math.max(0, Math.min(100, score));
+  const squeezeBonus =
+    typeof input.squeezeBonus === "number" &&
+    Number.isFinite(input.squeezeBonus) &&
+    input.squeezeBonus > 0
+      ? input.squeezeBonus
+      : 0;
+  score = Math.max(0, Math.min(100, score + squeezeBonus));
+
+  if (liquidity.state === "LOW") {
+    factors.push(
+      makeFactor(
+        "LIQUIDITY",
+        "Liquidity",
+        0,
+        10,
+        "FAIL",
+        liquidity.reason
+      )
+    );
+    return {
+      state: "AVOID",
+      direction,
+      score,
+      triggerReady: false,
+      reason: `Liquidity veto: ${liquidity.reason}`,
+      factors,
+    };
+  }
+
+  const isCleanTrendDrift =
+    regimeMatches && structureMatches && momentumMatches;
 
   const hasBlockingFailure = factors.some(
     (factor) =>
@@ -855,7 +876,7 @@ export function calculateSniperQuality(
         factor.key === "MOMENTUM_5M" ||
         factor.key === "ATM_VWAP" ||
         factor.key === "FOUR_LEG_STABILITY" ||
-        factor.key === "BREAKOUT_RETEST"
+        (factor.key === "BREAKOUT_RETEST" && !isCleanTrendDrift)
       )
   );
 
@@ -869,16 +890,17 @@ export function calculateSniperQuality(
    * 1. Armed upstream agreement
    * 2. No blocking technical opposition
    * 3. Directional OI + price confirmation
-   * 4. Score >= 80
+   * 4. Score >= 75
    * 5. Strong liquidity
    */
   const qualifies =
     agreementState === "SNIPER_ARMED" &&
     agreementCount >= 7 &&
+    marketRegime !== "SIDEWAYS" &&
     !hasBlockingFailure &&
     oiConfirmedForQualification &&
     liquidity.state === "HIGH" &&
-    score >= 80;
+    score >= 75;
 
   if (qualifies) {
     return {
@@ -901,9 +923,21 @@ export function calculateSniperQuality(
    */
   const watchReasons: string[] = [];
 
+  if (agreementState !== "SNIPER_ARMED" && agreementCount >= 7) {
+    watchReasons.push(
+      `sniper agreement is ${agreementState} (critical confirmation incomplete)`
+    );
+  }
+
   if (agreementCount < 7) {
     watchReasons.push(
       `agreement only ${agreementCount}/8`
+    );
+  }
+
+  if (marketRegime === "SIDEWAYS") {
+    watchReasons.push(
+      "market regime is SIDEWAYS"
     );
   }
 
@@ -925,9 +959,9 @@ export function calculateSniperQuality(
     );
   }
 
-  if (score < 80) {
+  if (score < 75) {
     watchReasons.push(
-      `quality score ${score}/100 is below 80`
+      `quality score ${score}/100 is below 75`
     );
   }
 

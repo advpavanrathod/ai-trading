@@ -110,7 +110,7 @@ export interface SniperTriggerResult {
 }
 
 const MIN_RR = 1.5;
-const MAX_EXTENSION_ATR = 1.25;
+const MAX_EXTENSION_ATR = 1.75;
 
 function isFinitePositive(value: number | null | undefined): value is number {
     return (

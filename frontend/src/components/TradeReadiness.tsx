@@ -11,7 +11,15 @@ type MarketState =
   | "MIXED"
   | "WAIT";
 
-type Readiness = "WAIT" | "WATCH" | "READY";
+type Readiness = "WAIT" | "WATCH" | "ALIGNED_GATED" | "READY";
+
+interface TradeReadinessOptions {
+  sniperReady?: boolean;
+  marketClosed?: boolean;
+  dualVwapPass?: boolean;
+  straddleBlocked?: boolean;
+  entryCutoffBlocked?: boolean;
+}
 
 interface TradeReadinessResult {
   readiness: Readiness;
@@ -419,8 +427,16 @@ function calculateTradeReadiness(
   marketState: MarketState,
   confidence: number,
   atmStrike: number | null,
-  priceAction: PriceActionResult
+  priceAction: PriceActionResult,
+  options: TradeReadinessOptions = {}
 ): TradeReadinessResult {
+  const {
+    sniperReady = true,
+    marketClosed = false,
+    dualVwapPass = true,
+    straddleBlocked = false,
+    entryCutoffBlocked = false,
+  } = options;
   const oneMin = calculateTimeframeBias(
     rows,
     "oneMin",
@@ -527,6 +543,33 @@ function calculateTradeReadiness(
   =========================================================
   */
 
+  if (marketClosed) {
+    return {
+      readiness: "WAIT",
+      reason: "WAIT — Market is closed.",
+      confidence,
+
+      oneMinBias: oneMin.bias,
+      fiveMinBias: fiveMin.bias,
+
+      ceBullish: chain.ceBullish,
+      ceBearish: chain.ceBearish,
+
+      peBullish: chain.peBullish,
+      peBearish: chain.peBearish,
+
+      timeframeAgreement,
+      optionChainAgreement:
+        chain.agreement,
+      atmAgreement,
+
+      priceActionConfirmed,
+
+      weightedScore,
+      activeContracts,
+    };
+  }
+
   if (
     overallBias === "NEUTRAL" ||
     confidence < 35
@@ -618,10 +661,51 @@ function calculateTradeReadiness(
     activeContracts >= 4 &&
     priceActionConfirmed
   ) {
+    if (!sniperReady) {
+      const gates: string[] = [];
+      if (entryCutoffBlocked) {
+        gates.push("15:10 IST cutoff");
+      }
+      if (straddleBlocked) {
+        gates.push("ATM Straddle DECAYING");
+      }
+      if (!dualVwapPass) {
+        gates.push("Dual-VWAP confirmation");
+      }
+      if (gates.length === 0) {
+        gates.push("Sniper Trigger / Persistence");
+      }
+      return {
+        readiness: "ALIGNED_GATED",
+        reason: `OI & Price Action aligned (${confidence}%), but gated by ${gates.join(", ")}.`,
+
+        confidence,
+
+        oneMinBias: oneMin.bias,
+        fiveMinBias: fiveMin.bias,
+
+        ceBullish: chain.ceBullish,
+        ceBearish: chain.ceBearish,
+
+        peBullish: chain.peBullish,
+        peBearish: chain.peBearish,
+
+        timeframeAgreement,
+        optionChainAgreement:
+          chain.agreement,
+        atmAgreement,
+
+        priceActionConfirmed,
+
+        weightedScore,
+        activeContracts,
+      };
+    }
+
     return {
       readiness: "READY",
       reason:
-        "Strong directional alignment across 1M, 5M, CE/PE, ATM and price action.",
+        "Strong directional alignment across 1M, 5M, CE/PE, ATM, price action, and Sniper gates.",
 
       confidence,
 
@@ -729,6 +813,12 @@ function ReadinessBadge({
       color: "#fff3cd",
     },
 
+    ALIGNED_GATED: {
+      label: "🟡 ALIGNED · GATED",
+      background: "rgba(245, 159, 0, 0.20)",
+      color: "#fcc419",
+    },
+
     READY: {
       label: "🟢 READY",
       background: "#0f5132",
@@ -794,6 +884,11 @@ export function TradeReadiness({
   atmStrike,
   priceAction,
   snapshotLabel,
+  sniperReady = true,
+  marketClosed = false,
+  dualVwapPass = true,
+  straddleBlocked = false,
+  entryCutoffBlocked = false,
 }: {
   rows: OiRow[];
   overallBias: Bias;
@@ -802,6 +897,11 @@ export function TradeReadiness({
   atmStrike: number | null;
   priceAction: PriceActionResult;
   snapshotLabel: string;
+  sniperReady?: boolean;
+  marketClosed?: boolean;
+  dualVwapPass?: boolean;
+  straddleBlocked?: boolean;
+  entryCutoffBlocked?: boolean;
 }) {
   const result =
   calculateTradeReadiness(
@@ -810,14 +910,21 @@ export function TradeReadiness({
     marketState,
     confidence,
     atmStrike,
-    priceAction
+    priceAction,
+    {
+      sniperReady,
+      marketClosed,
+      dualVwapPass,
+      straddleBlocked,
+      entryCutoffBlocked,
+    }
   );
 
   return (
     <div
       style={{
-        marginBottom: 16,
-        padding: 18,
+        marginBottom: 0,
+        padding: "12px 14px",
         borderRadius: 10,
         border: "1px solid #343a40",
         backgroundColor: "#17191c",
@@ -884,16 +991,16 @@ export function TradeReadiness({
         <Check
           label={`1M ${result.oneMinBias}`}
           value={
-            result.oneMinBias ===
-            overallBias
+            overallBias !== "NEUTRAL" &&
+            result.oneMinBias === overallBias
           }
         />
 
         <Check
           label={`5M ${result.fiveMinBias}`}
           value={
-            result.fiveMinBias ===
-            overallBias
+            overallBias !== "NEUTRAL" &&
+            result.fiveMinBias === overallBias
           }
         />
 

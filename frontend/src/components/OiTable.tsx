@@ -1,9 +1,12 @@
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   OiRow,
   WindowChange,
   OiEvent,
   OiEventType,
   OiEventStrength,
+  KeyTakeaway,
+  RecommendedContract,
 } from "../types";
 
 import { SignalBadge } from "./SignalBadge";
@@ -33,6 +36,26 @@ import { SignalBadge } from "./SignalBadge";
  *
  * Backend remains the source of truth.
  */
+
+/* ============================================================
+   COMPACT NUMBER FORMATTING
+   ============================================================ */
+
+function formatCompactNumber(
+  value: number,
+  signed = false
+): string {
+  const abs = Math.abs(value);
+  const sign = signed && value > 0 ? "+" : value < 0 ? "-" : "";
+
+  if (abs >= 1_000_000) {
+    return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}${(abs / 1_000).toFixed(1)}K`;
+  }
+  return `${sign}${abs.toLocaleString()}`;
+}
 
 /* ============================================================
    NIFTY BIAS CALCULATION
@@ -172,45 +195,71 @@ function BiasBadge({
 
 function ChangeCell({
   change,
+  marketClosed = false,
 }: {
   change: WindowChange;
+  marketClosed?: boolean;
 }) {
+  const isWarmingOrMissing =
+    change.signal === "PENDING" ||
+    change.signal === "NONE" ||
+    change.oiChange === null ||
+    (change.signal === "NEUTRAL" && change.oiChange === 0);
   return (
     <td
       style={{
-        padding: "8px 12px",
+        padding: "7px 6px",
         verticalAlign: "top",
+        whiteSpace: "nowrap",
       }}
     >
       <div
         style={{
           display: "flex",
           flexDirection: "column",
-          gap: 4,
+          gap: 3,
         }}
       >
-        <SignalBadge
-          signal={change.signal}
-        />
+        {marketClosed && isWarmingOrMissing ? (
+          <span
+            style={{
+              display: "inline-block",
+              padding: "2px 6px",
+              borderRadius: 4,
+              fontSize: 10,
+              fontWeight: 700,
+              color: "#94a3b8",
+              backgroundColor: "rgba(148, 163, 184, 0.12)",
+              border: "1px solid rgba(148, 163, 184, 0.3)",
+            }}
+          >
+            CLOSED
+          </span>
+        ) : (
+          <SignalBadge
+            signal={change.signal}
+          />
+        )}
 
         <span
+          title={
+            change.oiChange !== null
+              ? change.oiChange.toLocaleString()
+              : undefined
+          }
           style={{
-            fontSize: 12,
+            fontSize: 11,
             color: "#adb5bd",
           }}
         >
           {change.oiChange !== null
-            ? `ΔOI ${
-                change.oiChange >= 0
-                  ? "+"
-                  : ""
-              }${change.oiChange.toLocaleString()}`
+            ? `ΔOI ${formatCompactNumber(change.oiChange, true)}`
             : "—"}
         </span>
 
         <span
           style={{
-            fontSize: 12,
+            fontSize: 11,
             color: "#868e96",
           }}
         >
@@ -231,19 +280,166 @@ function VwapCell({ row }: { row: OiRow }) {
   const vwap = row.vwap10m;
 
   if (vwap === null || vwap === undefined || vwap <= 0) {
-    return <td style={{ padding: "10px 12px", color: "#868e96", fontSize: 12 }}>Warming up…</td>;
+    return <td style={{ padding: "8px 6px", color: "#868e96", fontSize: 11, whiteSpace: "nowrap" }}>Warming…</td>;
   }
 
   const difference = row.ltp - vwap;
   const above = difference > 0;
 
   return (
-    <td style={{ padding: "10px 12px", fontSize: 12, whiteSpace: "nowrap" }}>
+    <td style={{ padding: "8px 6px", fontSize: 12, whiteSpace: "nowrap" }}>
       <div style={{ fontWeight: 700, color: "#e9ecef" }}>{vwap.toFixed(2)}</div>
-      <div style={{ color: above ? "#75b798" : "#ea868f" }}>
+      <div style={{ fontSize: 11, color: above ? "#75b798" : "#ea868f" }}>
         {above ? "▲" : "▼"} {difference >= 0 ? "+" : ""}{difference.toFixed(2)}
       </div>
     </td>
+  );
+}
+
+function DeltaOiCell({
+  value,
+  warmingWhenNull = false,
+}: {
+  value: number | null | undefined;
+  warmingWhenNull?: boolean;
+}) {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    if (warmingWhenNull) {
+      return (
+        <td style={{ padding: "8px 6px", whiteSpace: "nowrap" }}>
+          <span
+            style={{
+              display: "inline-block",
+              padding: "2px 6px",
+              borderRadius: 4,
+              fontSize: 10,
+              fontWeight: 700,
+              backgroundColor: "rgba(245, 159, 0, 0.14)",
+              color: "#f59f00",
+              border: "1px solid rgba(245, 159, 0, 0.35)",
+            }}
+          >
+            WARMING
+          </span>
+        </td>
+      );
+    }
+
+    return (
+      <td style={{ padding: "8px 6px", color: "#868e96", fontSize: 12 }}>
+        —
+      </td>
+    );
+  }
+
+  const isPositive = value > 0;
+  const isNegative = value < 0;
+  const color = isPositive
+    ? "#75b798"
+    : isNegative
+      ? "#ea868f"
+      : "#adb5bd";
+  const bg = isPositive
+    ? "rgba(32, 201, 151, 0.12)"
+    : isNegative
+      ? "rgba(224, 49, 49, 0.12)"
+      : "transparent";
+
+  return (
+    <td
+      title={value.toLocaleString()}
+      style={{ padding: "8px 6px", whiteSpace: "nowrap" }}
+    >
+      <span
+        style={{
+          display: "inline-block",
+          padding: isPositive || isNegative ? "2px 6px" : "0",
+          borderRadius: 4,
+          fontSize: 11,
+          fontWeight: 700,
+          color,
+          backgroundColor: bg,
+        }}
+      >
+        {formatCompactNumber(value, true)}
+      </span>
+    </td>
+  );
+}
+
+function KeyTakeawayBadge({
+  takeaway,
+}: {
+  takeaway?: KeyTakeaway | null;
+}) {
+  const label = takeaway?.label ?? "NEUTRAL";
+  const sentiment = takeaway?.sentiment ?? "NEUTRAL";
+  const isSqueeze = Boolean(takeaway?.squeeze_active);
+  const reason = takeaway?.reason ?? "Balanced or warming up option flow.";
+
+  const styleMap: Record<
+    string,
+    { bg: string; fg: string; border: string }
+  > = {
+    BULLISH: {
+      bg: "#0f5132",
+      fg: "#d1e7dd",
+      border: "#20c997",
+    },
+    BEARISH: {
+      bg: "#842029",
+      fg: "#f8d7da",
+      border: "#e03131",
+    },
+    SOFT_BULLISH: {
+      bg: "rgba(32, 201, 151, 0.15)",
+      fg: "#75b798",
+      border: "rgba(32, 201, 151, 0.45)",
+    },
+    SOFT_BEARISH: {
+      bg: "rgba(224, 49, 49, 0.15)",
+      fg: "#ea868f",
+      border: "rgba(224, 49, 49, 0.45)",
+    },
+    CHOP: {
+      bg: "#343a40",
+      fg: "#ced4da",
+      border: "#6c757d",
+    },
+    UNWINDING: {
+      bg: "rgba(245, 159, 0, 0.16)",
+      fg: "#f59f00",
+      border: "rgba(245, 159, 0, 0.45)",
+    },
+    NEUTRAL: {
+      bg: "#212529",
+      fg: "#868e96",
+      border: "#343a40",
+    },
+  };
+
+  const palette = styleMap[sentiment] ?? styleMap.NEUTRAL;
+  const border = isSqueeze ? "#fcc419" : palette.border;
+
+  return (
+    <span
+      title={reason}
+      style={{
+        display: "inline-block",
+        padding: "4px 9px",
+        borderRadius: 5,
+        fontSize: 11,
+        fontWeight: 800,
+        letterSpacing: 0.3,
+        backgroundColor: palette.bg,
+        color: isSqueeze ? "#fff3bf" : palette.fg,
+        border: `1px solid ${border}`,
+        boxShadow: isSqueeze ? "0 0 8px rgba(252, 196, 25, 0.35)" : undefined,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {isSqueeze ? `⚡ ${label}` : label}
+    </span>
   );
 }
 
@@ -326,9 +522,11 @@ function getStrengthColor(
 function EventBadge({
   event,
   row,
+  focusMode = false,
 }: {
   event: OiEvent;
   row?: OiRow;
+  focusMode?: boolean;
 }) {
   const eventColor =
     getEventColor(event.event);
@@ -341,8 +539,8 @@ function EventBadge({
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: 5,
-        minWidth: 260,
+        gap: 4,
+        minWidth: 185,
       }}
     >
       {/* ------------------------------------------------------
@@ -471,14 +669,16 @@ function EventBadge({
 
           {/* OI */}
 
-          <span>
+          <span
+            title={
+              event.oiChange !== null
+                ? event.oiChange.toLocaleString()
+                : undefined
+            }
+          >
             ΔOI{" "}
             {event.oiChange !== null
-              ? `${
-                  event.oiChange >= 0
-                    ? "+"
-                    : ""
-                }${event.oiChange.toLocaleString()}`
+              ? formatCompactNumber(event.oiChange, true)
               : "—"}
           </span>
 
@@ -541,18 +741,20 @@ function EventBadge({
          EVENT REASON
          ------------------------------------------------------ */}
 
-      <span
-        style={{
-          fontSize: 11,
-          lineHeight: 1.4,
-          color:
-            event.event === "NONE"
-              ? "#868e96"
-              : "#ced4da",
-        }}
-      >
-        {event.reason}
-      </span>
+      {!focusMode && (
+        <span
+          style={{
+            fontSize: 11,
+            lineHeight: 1.4,
+            color:
+              event.event === "NONE"
+                ? "#868e96"
+                : "#ced4da",
+          }}
+        >
+          {event.reason}
+        </span>
+      )}
     </div>
   );
 }
@@ -563,49 +765,195 @@ function EventBadge({
 
 export function OiTable({
   rows,
+  recommendedContract = null,
+  spotPrice = null,
+  atmStrike = null,
+  focusMode = false,
+  marketClosed = false,
 }: {
   rows: OiRow[];
+  recommendedContract?: RecommendedContract | null;
+  spotPrice?: number | null;
+  atmStrike?: number | null;
+  focusMode?: boolean;
+  marketClosed?: boolean;
 }) {
-  // ============================================================
-  // STEP 33.9-C
-  // CONTROLLED EXPLOSIVE EVENT TEST
-  //
-  // true  = temporary visual test
-  // false = real backend OI event
-  //
-  // IMPORTANT:
-  // This is ONLY for frontend validation.
-  // ============================================================
+  const [strikeFilter, setStrikeFilter] = useState<"ATM_3" | "ALL">("ATM_3");
+  const targetRowRef = useRef<HTMLTableRowElement | null>(null);
 
-  /* ----------------------------------------------------------
-     SORT OPTION CHAIN
-     ---------------------------------------------------------- */
+  useEffect(() => {
+    const el = targetRowRef.current;
+    if (!el || typeof el.getBoundingClientRect !== "function") {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const nearEdge = rect.bottom > window.innerHeight - 60 || rect.top < 80;
+    if (nearEdge) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [recommendedContract?.strike, recommendedContract?.option_type]);
 
-  const sorted = [...rows].sort(
-    (a, b) => {
+  const hasValidSpot =
+    spotPrice !== null &&
+    spotPrice !== undefined &&
+    Number.isFinite(spotPrice) &&
+    spotPrice > 0;
+
+  const targetAtm = hasValidSpot
+    ? (atmStrike ?? Math.round((spotPrice as number) / 50) * 50)
+    : null;
+
+  const effectiveFilter = hasValidSpot ? strikeFilter : "ALL";
+
+  const { sorted, totalStrikes, visibleStrikes } = useMemo(() => {
+    const uniqueStrikes = Array.from(new Set(rows.map((r) => r.strike)));
+    let allowedStrikes: Set<number> | null = null;
+
+    if (effectiveFilter === "ATM_3" && targetAtm !== null) {
+      const nearest = [...uniqueStrikes]
+        .sort((a, b) => {
+          const diff = Math.abs(a - targetAtm) - Math.abs(b - targetAtm);
+          return diff !== 0 ? diff : a - b;
+        })
+        .slice(0, 7);
+      allowedStrikes = new Set(nearest);
+    }
+
+    const filteredRows = allowedStrikes
+      ? rows.filter((r) => allowedStrikes!.has(r.strike))
+      : rows;
+
+    const sortedRows = [...filteredRows].sort((a, b) => {
       if (a.strike !== b.strike) {
         return b.strike - a.strike;
       }
 
-      return a.optionType === "CE"
-        ? -1
-        : 1;
-    }
-  );
+      return a.optionType === "CE" ? -1 : 1;
+    });
+
+    const visibleStrikeCount = allowedStrikes
+      ? allowedStrikes.size
+      : uniqueStrikes.length;
+
+    return {
+      sorted: sortedRows,
+      totalStrikes: uniqueStrikes.length,
+      visibleStrikes: visibleStrikeCount,
+    };
+  }, [rows, effectiveFilter, targetAtm]);
+
+  const safeVisibleStrikes = Number.isFinite(visibleStrikes) ? visibleStrikes : 0;
+  const safeTotalStrikes = Number.isFinite(totalStrikes) ? totalStrikes : 0;
 
   return (
-    <div
-      style={{
-        width: "100%",
-        overflowX: "auto",
-      }}
-    >
-      <table
+    <div style={{ width: "100%" }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 12,
+          flexWrap: "wrap",
+          padding: "10px 14px",
+          backgroundColor: "#17191c",
+          borderBottom: "1px solid #2b2f33",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <span
+            style={{
+              fontSize: 12,
+              fontWeight: 800,
+              letterSpacing: 0.8,
+              color: "#e9ecef",
+            }}
+          >
+            LIVE OPTION CHAIN
+          </span>
+
+          <span style={{ fontSize: 11, color: "#adb5bd" }}>
+            Showing <strong style={{ color: "#e9ecef" }}>{safeVisibleStrikes}</strong> of{" "}
+            <strong style={{ color: "#e9ecef" }}>{safeTotalStrikes}</strong> strikes (
+            <strong style={{ color: "#e9ecef" }}>{sorted.length}</strong> legs)
+            {targetAtm !== null ? ` · ATM ${targetAtm}` : ""}
+          </span>
+        </div>
+
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            padding: 2,
+            borderRadius: 999,
+            backgroundColor: "#1e293b",
+            border: "1px solid #334155",
+            gap: 2,
+          }}
+        >
+          <button
+            type="button"
+            disabled={!hasValidSpot}
+            onClick={() => setStrikeFilter("ATM_3")}
+            title={
+              hasValidSpot
+                ? "Show 7 nearest strikes around ATM (ATM ± 3)"
+                : "Waiting for valid spot price"
+            }
+            style={{
+              padding: "4px 10px",
+              borderRadius: 999,
+              border: "none",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: hasValidSpot ? "pointer" : "not-allowed",
+              opacity: hasValidSpot ? 1 : 0.5,
+              backgroundColor:
+                effectiveFilter === "ATM_3"
+                  ? "rgba(59, 130, 246, 0.25)"
+                  : "transparent",
+              color: effectiveFilter === "ATM_3" ? "#e2e8f0" : "#94a3b8",
+            }}
+          >
+            ATM ± 3
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setStrikeFilter("ALL")}
+            title="Show all loaded option strikes"
+            style={{
+              padding: "4px 10px",
+              borderRadius: 999,
+              border: "none",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: "pointer",
+              backgroundColor:
+                effectiveFilter === "ALL"
+                  ? "rgba(59, 130, 246, 0.25)"
+                  : "transparent",
+              color: effectiveFilter === "ALL" ? "#e2e8f0" : "#94a3b8",
+            }}
+          >
+            All Strikes
+          </button>
+        </div>
+      </div>
+
+      <div
         style={{
           width: "100%",
-          minWidth: 1580,
+          overflowX: "auto",
+        }}
+      >
+      <table
+        className="tabular-nums"
+        style={{
+          width: "100%",
+          minWidth: focusMode ? 630 : 1200,
           borderCollapse: "collapse",
           color: "#e9ecef",
+          fontSize: 12,
         }}
       >
         {/* ====================================================
@@ -618,11 +966,19 @@ export function OiTable({
               borderBottom:
                 "1px solid #495057",
               textAlign: "left",
+              backgroundColor: "#1a1d21",
             }}
           >
             <th
               style={{
-                padding: "9px 12px",
+                position: "sticky",
+                left: 0,
+                zIndex: 3,
+                width: 64,
+                minWidth: 64,
+                padding: "8px 6px",
+                backgroundColor: "#1a1d21",
+                whiteSpace: "nowrap",
               }}
             >
               Strike
@@ -630,7 +986,15 @@ export function OiTable({
 
             <th
               style={{
-                padding: "9px 12px",
+                position: "sticky",
+                left: 64,
+                zIndex: 3,
+                width: 44,
+                minWidth: 44,
+                padding: "8px 6px",
+                backgroundColor: "#1a1d21",
+                borderRight: "1px solid #2b2f33",
+                whiteSpace: "nowrap",
               }}
             >
               Type
@@ -638,7 +1002,8 @@ export function OiTable({
 
             <th
               style={{
-                padding: "9px 12px",
+                padding: "8px 6px",
+                whiteSpace: "nowrap",
               }}
             >
               LTP
@@ -646,67 +1011,124 @@ export function OiTable({
 
             <th
               style={{
-                padding: "9px 12px",
+                padding: "8px 6px",
+                whiteSpace: "nowrap",
               }}
             >
               10M VWAP
             </th>
 
+            {!focusMode && (
+              <th
+                style={{
+                  padding: "8px 6px",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                OI
+              </th>
+            )}
+
             <th
               style={{
-                padding: "9px 12px",
+                padding: "8px 6px",
+                whiteSpace: "nowrap",
               }}
             >
-              OI
+              Day ΔOI
             </th>
 
             <th
               style={{
-                padding: "9px 12px",
+                padding: "8px 6px",
+                whiteSpace: "nowrap",
               }}
             >
-              Volume
+              15M ΔOI
             </th>
+
+            {!focusMode && (
+              <th
+                style={{
+                  minWidth: 84,
+                  paddingTop: 8,
+                  paddingBottom: 8,
+                  paddingLeft: 6,
+                  paddingRight: 14,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Volume
+              </th>
+            )}
+
+            {!focusMode && (
+              <th
+                style={{
+                  padding: "8px 6px",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Instant
+              </th>
+            )}
+
+            {!focusMode && (
+              <th
+                style={{
+                  padding: "8px 6px",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                1 min
+              </th>
+            )}
 
             <th
               style={{
-                padding: "9px 12px",
-              }}
-            >
-              Instant
-            </th>
-
-            <th
-              style={{
-                padding: "9px 12px",
-              }}
-            >
-              1 min
-            </th>
-
-            <th
-              style={{
-                padding: "9px 12px",
+                padding: "8px 6px",
+                whiteSpace: "nowrap",
               }}
             >
               5 min
             </th>
 
-            <th
-              style={{
-                padding: "9px 12px",
-                minWidth: 320,
-              }}
-            >
-              OI Event
-            </th>
+            {!focusMode && (
+              <th
+                style={{
+                  padding: "8px 6px",
+                  minWidth: 190,
+                }}
+              >
+                OI Event
+              </th>
+            )}
+
+            {!focusMode && (
+              <th
+                style={{
+                  padding: "8px 8px",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                NIFTY Bias
+              </th>
+            )}
 
             <th
               style={{
-                padding: "9px 12px",
+                position: "sticky",
+                right: 0,
+                zIndex: 3,
+                padding: "8px 8px",
+                backgroundColor: "#1a1d21",
+                backgroundClip: "padding-box",
+                borderLeft: "1px solid #2b2f33",
+                boxShadow: "-6px 0 12px rgba(0, 0, 0, 0.35)",
+                whiteSpace: "nowrap",
               }}
             >
-              NIFTY Bias
+              Key Takeaway
             </th>
           </tr>
         </thead>
@@ -735,45 +1157,137 @@ export function OiTable({
               displayEvent.strength ===
               "STRONG";
 
+            const isRecommended =
+              recommendedContract !== null &&
+              recommendedContract !== undefined &&
+              row.strike === recommendedContract.strike &&
+              row.optionType === recommendedContract.option_type;
+
+            const isAtmStrike =
+              atmStrike !== null &&
+              atmStrike !== undefined &&
+              row.strike === atmStrike;
+
+            const rowBg = isRecommended
+              ? "rgba(32, 201, 151, 0.13)"
+              : isExplosive
+                ? "rgba(220, 53, 69, 0.10)"
+                : isStrong
+                  ? "rgba(253, 126, 20, 0.07)"
+                  : isAtmStrike
+                    ? "rgba(59, 130, 246, 0.14)"
+                    : "transparent";
+
+            // Opaque composite over #1a1d21 so scrolled cells don't bleed under sticky columns
+            const stickyBg = isRecommended
+              ? "#1b342f"
+              : isExplosive
+                ? "#2e2026"
+                : isStrong
+                  ? "#2a2420"
+                  : isAtmStrike
+                    ? "#212c3d"
+                    : "#1a1d21";
+
             return (
               <tr
                 key={row.token}
+                ref={isRecommended ? targetRowRef : undefined}
                 style={{
                   borderBottom:
-                    "1px solid #2b2f33",
+                    row.optionType === "PE"
+                      ? "2px solid #495057"
+                      : "1px solid #2b2f33",
+                  boxShadow: isRecommended
+                    ? "inset 3px 0 0 #20c997, inset 0 1px 0 rgba(32, 201, 151, 0.45), inset 0 -1px 0 rgba(32, 201, 151, 0.45)"
+                    : undefined,
 
                   /* ------------------------------------------
                      STEP 33.9
                      EVENT SEVERITY HIGHLIGHT
                      ------------------------------------------ */
 
-                  backgroundColor:
-                    isExplosive
-                      ? "rgba(220, 53, 69, 0.10)"
-                      : isStrong
-                        ? "rgba(253, 126, 20, 0.07)"
-                        : "transparent",
+                  backgroundColor: rowBg,
 
                   transition:
                     "background-color 0.2s ease",
                 }}
               >
-                {/* STRIKE */}
+                {/* STRIKE (STICKY LEFT) */}
 
                 <td
                   style={{
-                    padding: "10px 12px",
+                    position: "sticky",
+                    left: 0,
+                    zIndex: 2,
+                    width: 64,
+                    minWidth: 64,
+                    padding: "8px 6px",
                     fontWeight: 700,
+                    whiteSpace: "nowrap",
+                    backgroundColor: stickyBg,
+                    borderLeft: isRecommended
+                      ? "3px solid #20c997"
+                      : isAtmStrike
+                        ? "2px solid #3b82f6"
+                        : "3px solid transparent",
                   }}
                 >
-                  {row.strike}
+                  <div>{row.strike}</div>
+                  {isAtmStrike && (
+                    <div style={{ marginTop: 2 }}>
+                      <span
+                        title="Active At-The-Money strike"
+                        style={{
+                          display: "inline-block",
+                          padding: "1px 5px",
+                          borderRadius: 4,
+                          fontSize: 9,
+                          fontWeight: 800,
+                          letterSpacing: 0.4,
+                          backgroundColor: "rgba(116, 192, 252, 0.14)",
+                          color: "#74c0fc",
+                          border: "1px solid rgba(116, 192, 252, 0.38)",
+                        }}
+                      >
+                        ATM
+                      </span>
+                    </div>
+                  )}
+                  {isRecommended && (
+                    <div style={{ marginTop: 3 }}>
+                      <span
+                        title={recommendedContract?.selection_reason ?? "Selected contract"}
+                        style={{
+                          display: "inline-block",
+                          padding: "1px 5px",
+                          borderRadius: 4,
+                          fontSize: 9,
+                          fontWeight: 800,
+                          backgroundColor: "rgba(32, 201, 151, 0.2)",
+                          color: "#20c997",
+                          border: "1px solid rgba(32, 201, 151, 0.5)",
+                        }}
+                      >
+                        TARGET
+                      </span>
+                    </div>
+                  )}
                 </td>
 
-                {/* OPTION TYPE */}
+                {/* OPTION TYPE (STICKY LEFT) */}
 
                 <td
                   style={{
-                    padding: "10px 12px",
+                    position: "sticky",
+                    left: 64,
+                    zIndex: 2,
+                    width: 44,
+                    minWidth: 44,
+                    padding: "8px 6px",
+                    backgroundColor: stickyBg,
+                    borderRight: "1px solid #2b2f33",
+                    whiteSpace: "nowrap",
                   }}
                 >
                   <span
@@ -794,7 +1308,8 @@ export function OiTable({
 
                 <td
                   style={{
-                    padding: "10px 12px",
+                    padding: "8px 6px",
+                    whiteSpace: "nowrap",
                   }}
                 >
                   {row.ltp.toFixed(2)}
@@ -804,42 +1319,70 @@ export function OiTable({
 
                 {/* OI */}
 
-                <td
-                  style={{
-                    padding: "10px 12px",
-                  }}
-                >
-                  {row.oi.toLocaleString()}
-                </td>
+                {!focusMode && (
+                  <td
+                    title={row.oi.toLocaleString()}
+                    style={{
+                      padding: "8px 6px",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {formatCompactNumber(row.oi)}
+                  </td>
+                )}
+
+                {/* DAY DELTA OI */}
+
+                <DeltaOiCell value={row.day_delta_oi} />
+
+                {/* 15M DELTA OI */}
+
+                <DeltaOiCell
+                  value={row.delta_oi_15m}
+                  warmingWhenNull
+                />
 
                 {/* VOLUME */}
 
-                <td
-                  style={{
-                    padding: "10px 12px",
-                    color: "#adb5bd",
-                    fontSize: 12,
-                  }}
-                >
-                  {row.volume.toLocaleString()}
-                </td>
+                {!focusMode && (
+                  <td
+                    title={row.volume.toLocaleString()}
+                    style={{
+                      minWidth: 84,
+                      paddingTop: 8,
+                      paddingBottom: 8,
+                      paddingLeft: 6,
+                      paddingRight: 14,
+                      color: "#adb5bd",
+                      fontSize: 12,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {formatCompactNumber(row.volume)}
+                  </td>
+                )}
 
                 {/* INSTANT */}
 
-                <ChangeCell
-                  change={row.instant}
-                />
+                {!focusMode && (
+                  <ChangeCell
+                    change={row.instant}
+                  />
+                )}
 
                 {/* 1 MIN */}
 
-                <ChangeCell
-                  change={row.oneMin}
-                />
+                {!focusMode && (
+                  <ChangeCell
+                    change={row.oneMin}
+                  />
+                )}
 
                 {/* 5 MIN */}
 
                 <ChangeCell
                   change={row.fiveMin}
+                  marketClosed={marketClosed}
                 />
 
                 {/* =================================================
@@ -847,35 +1390,64 @@ export function OiTable({
                     ADVANCED OI EVENT
                     ================================================= */}
 
-                <td
-                  style={{
-                    padding: "10px 12px",
-                    verticalAlign: "top",
-                  }}
-                >
-                  <EventBadge
-                    event={displayEvent}
-                    row={row}
-                  />
-                </td>
+                {!focusMode && (
+                  <td
+                    style={{
+                      padding: "8px 8px",
+                      verticalAlign: "top",
+                    }}
+                  >
+                    <EventBadge
+                      event={displayEvent}
+                      row={row}
+                      focusMode={focusMode}
+                    />
+                  </td>
+                )}
 
                 {/* =================================================
                     NIFTY BIAS
                     ================================================= */}
 
+                {!focusMode && (
+                  <td
+                    style={{
+                      padding: "8px 8px",
+                      verticalAlign: "top",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    <BiasBadge
+                      optionType={
+                        row.optionType
+                      }
+                      signal={
+                        displayEvent.event
+                      }
+                    />
+                  </td>
+                )}
+
+                {/* =================================================
+                    KEY TAKEAWAY (STICKY RIGHT)
+                    ================================================= */}
+
                 <td
                   style={{
-                    padding: "10px 12px",
+                    position: "sticky",
+                    right: 0,
+                    zIndex: 2,
+                    padding: "8px 8px",
                     verticalAlign: "top",
+                    backgroundColor: stickyBg,
+                    backgroundClip: "padding-box",
+                    borderLeft: "1px solid #2b2f33",
+                    boxShadow: "-6px 0 12px rgba(0, 0, 0, 0.35)",
+                    whiteSpace: "nowrap",
                   }}
                 >
-                  <BiasBadge
-                    optionType={
-                      row.optionType
-                    }
-                    signal={
-                      displayEvent.event
-                    }
+                  <KeyTakeawayBadge
+                    takeaway={row.key_takeaway}
                   />
                 </td>
               </tr>
@@ -889,7 +1461,7 @@ export function OiTable({
           {sorted.length === 0 && (
             <tr>
               <td
-                colSpan={11}
+                colSpan={focusMode ? 8 : 14}
                 style={{
                   padding: 24,
                   textAlign: "center",
@@ -903,6 +1475,7 @@ export function OiTable({
           )}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

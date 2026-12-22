@@ -197,19 +197,27 @@ PE
 ============================================================
 */
 
+function getCompanionStrike(
+  atmStrike: number,
+  targetBias: "BULLISH" | "BEARISH" | "NEUTRAL" = "NEUTRAL"
+): number {
+  return targetBias === "BEARISH" ? atmStrike + 100 : atmStrike - 100;
+}
+
 function getCoreLegs(
   rows: OiRow[],
-  atmStrike: number
+  atmStrike: number,
+  targetBias: "BULLISH" | "BEARISH" | "NEUTRAL" = "NEUTRAL"
 ): OiRow[] {
-  const lowerStrike = atmStrike - 100;
+  const companionStrike = getCompanionStrike(atmStrike, targetBias);
 
   const targets = [
     {
-      strike: lowerStrike,
+      strike: companionStrike,
       optionType: "CE" as const,
     },
     {
-      strike: lowerStrike,
+      strike: companionStrike,
       optionType: "PE" as const,
     },
     {
@@ -262,13 +270,15 @@ MAIN TRANSITION ENGINE
 export function calculateFourLegTransition(
   rows: OiRow[],
   previousRows: OiRow[],
-  atmStrike: number
+  atmStrike: number,
+  targetBias: "BULLISH" | "BEARISH" | "NEUTRAL" = "NEUTRAL"
 ): FourLegTransitionResult {
-  const lowerStrike = atmStrike - 100;
+  const lowerStrike = getCompanionStrike(atmStrike, targetBias);
 
   const currentLegs = getCoreLegs(
     rows,
-    atmStrike
+    atmStrike,
+    targetBias
   );
 
   /*

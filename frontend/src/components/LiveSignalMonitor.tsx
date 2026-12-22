@@ -643,11 +643,11 @@ export default function LiveSignalMonitor({
   const stale =
     !websocketConnected ||
     (freshnessSeconds !== null &&
-      freshnessSeconds > 5);
+      freshnessSeconds > 15);
 
   const frozen =
     lastFrontendChange !== null &&
-    Date.now() - lastFrontendChange > 5_000 &&
+    Date.now() - lastFrontendChange > 15_000 &&
     spotPrice !== null &&
     websocketConnected;
 
@@ -790,7 +790,7 @@ export default function LiveSignalMonitor({
     stale || frozen
       ? "bad"
       : freshnessSeconds !== null &&
-          freshnessSeconds > 2
+          freshnessSeconds > 7
         ? "warning"
         : "good";
 

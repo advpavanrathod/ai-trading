@@ -177,23 +177,41 @@ export function getVolatilityState(atr: number | null): VolatilityState {
   return "NORMAL";
 }
 
-export function calculateDynamicThresholds(atr: number | null): DynamicThresholds {
+export function calculateDynamicThresholds(
+  atr: number | null,
+  spotPrice?: number | null
+): DynamicThresholds {
+  const hasSpot = typeof spotPrice === "number" && Number.isFinite(spotPrice) && spotPrice > 0;
+  const spotOneMin = hasSpot
+    ? Math.max(PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE, Number((spotPrice * 0.00016).toFixed(1)))
+    : PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE;
+  const spotThreeMin = hasSpot
+    ? Math.max(PRICE_ACTION_CONFIG.THREE_MIN_MIN_MOVE, Number((spotPrice * 0.00024).toFixed(1)))
+    : PRICE_ACTION_CONFIG.THREE_MIN_MIN_MOVE;
+  const spotFiveMin = hasSpot
+    ? Math.max(PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE, Number((spotPrice * 0.00036).toFixed(1)))
+    : PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE;
+  const spotFifteenMin = hasSpot
+    ? Math.max(PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE, Number((spotPrice * 0.00072).toFixed(1)))
+    : PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE;
+
   if (atr === null || !Number.isFinite(atr) || atr <= 0) {
     return {
-      oneMin: PRICE_ACTION_CONFIG.ONE_MIN_MIN_MOVE,
-      threeMin: PRICE_ACTION_CONFIG.THREE_MIN_MIN_MOVE,
-      fiveMin: PRICE_ACTION_CONFIG.FIVE_MIN_MIN_MOVE,
-      fifteenMin: PRICE_ACTION_CONFIG.FIFTEEN_MIN_MIN_MOVE,
+      oneMin: spotOneMin,
+      threeMin: spotThreeMin,
+      fiveMin: spotFiveMin,
+      fifteenMin: spotFifteenMin,
     };
   }
 
   const clamp = (val: number, min: number, max: number) => Math.min(Math.max(val, min), max);
+  const spotScale = hasSpot && spotPrice > 25_000 ? spotPrice / 25_000 : 1.0;
 
   return {
-    oneMin: Number(clamp(atr * 0.4, 2.5, 10.0).toFixed(1)),
-    threeMin: Number(clamp(atr * 0.6, 4.0, 15.0).toFixed(1)),
-    fiveMin: Number(clamp(atr * 0.9, 6.0, 22.5).toFixed(1)),
-    fifteenMin: Number(clamp(atr * 1.8, 12.0, 45.0).toFixed(1)),
+    oneMin: Number(clamp(atr * 0.4, 2.5 * spotScale, 10.0 * spotScale).toFixed(1)),
+    threeMin: Number(clamp(atr * 0.6, 4.0 * spotScale, 15.0 * spotScale).toFixed(1)),
+    fiveMin: Number(clamp(atr * 0.9, 6.0 * spotScale, 22.5 * spotScale).toFixed(1)),
+    fifteenMin: Number(clamp(atr * 1.8, 12.0 * spotScale, 45.0 * spotScale).toFixed(1)),
   };
 }
 
@@ -331,12 +349,20 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   const completedBars = allBars.filter((b) => b.timestamp < currentMinuteBucket);
   const atr = calculateATR14(completedBars);
   const volatilityState = getVolatilityState(atr);
-  const thresholds = calculateDynamicThresholds(atr);
+  const thresholds = calculateDynamicThresholds(atr, currentPrice);
 
   const oneMinute = referenceAtOrBefore(validHistory, timestamp - 60);
   const threeMinute = referenceAtOrBefore(validHistory, timestamp - 3 * 60);
   const fiveMinute = referenceAtOrBefore(validHistory, timestamp - 5 * 60);
-  const fifteenMinute = referenceAtOrBefore(validHistory, timestamp - 15 * 60);
+  let fifteenMinute = referenceAtOrBefore(validHistory, timestamp - 15 * 60);
+  if (
+    !fifteenMinute &&
+    validHistory.length >= 2 &&
+    timestamp - validHistory[0].timestamp >= 870
+  ) {
+    // Match backend calculate_spot_regime 870s (14m30s) minimum span
+    fifteenMinute = validHistory[0];
+  }
 
   const oneMinChange = oneMinute ? currentPrice - oneMinute.price : null;
   const threeMinChange = threeMinute ? currentPrice - threeMinute.price : null;
@@ -384,11 +410,29 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
   const breakout = breakoutRetest.direction === "BULLISH" && breakoutRetest.state !== "NO_BREAKOUT";
   const breakdown = breakoutRetest.direction === "BEARISH" && breakoutRetest.state !== "NO_BREAKOUT";
   const efficiency = rangeSize === 0 ? 0 : Math.abs(fifteenMinChange) / rangeSize;
-  const marketRegime: PriceActionMarketRegime =
+
+  // Kaufman Efficiency Ratio (KER) over 1-minute bars in the 15M window
+  const windowBars = allBars.filter((b) => b.timestamp >= timestamp - PRICE_ACTION_CONFIG.RANGE_WINDOW_MINUTES * 60 && b.timestamp <= timestamp);
+  let sum1MinAbsChanges = 0;
+  for (let i = 1; i < windowBars.length; i++) {
+    sum1MinAbsChanges += Math.abs(windowBars[i].close - windowBars[i - 1].close);
+  }
+  const kaufmanEfficiencyRatio = sum1MinAbsChanges > 0 ? Math.abs(fifteenMinChange) / sum1MinAbsChanges : 0;
+
+  const momentum5mAlignedWith15m =
+    ((fifteenMinChange > 0 && fiveMinChange > 0) || (fifteenMinChange < 0 && fiveMinChange < 0)) &&
+    Math.abs(fiveMinChange) >= thresholds.fiveMin;
+
+  const pullbackProtectedTrend = rangeSize >= 35 && momentum5mAlignedWith15m;
+  const rawChop =
     rangeSize < PRICE_ACTION_CONFIG.MIN_MEANINGFUL_RANGE ||
-      efficiency < PRICE_ACTION_CONFIG.ABSOLUTE_CHOP_EFFICIENCY ||
-      (rangeSize <= PRICE_ACTION_CONFIG.CHOP_RANGE_POINTS && efficiency < PRICE_ACTION_CONFIG.MAX_CHOP_EFFICIENCY)
-      ? "SIDEWAYS" : "TRENDING";
+    efficiency < PRICE_ACTION_CONFIG.ABSOLUTE_CHOP_EFFICIENCY ||
+    (rangeSize <= PRICE_ACTION_CONFIG.CHOP_RANGE_POINTS && efficiency < PRICE_ACTION_CONFIG.MAX_CHOP_EFFICIENCY);
+
+  const marketRegime: PriceActionMarketRegime =
+    rawChop && !pullbackProtectedTrend && !(rangeSize >= PRICE_ACTION_CONFIG.MIN_MEANINGFUL_RANGE && kaufmanEfficiencyRatio >= 0.4)
+      ? "SIDEWAYS"
+      : "TRENDING";
 
   const fifteenMinDirection: PriceActionBias =
     fifteenMinChange >= thresholds.fifteenMin ? "BULLISH" :

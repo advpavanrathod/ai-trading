@@ -79,14 +79,20 @@ def _calculate_writer_oi(data):
             data[i]["oi_signal"] = "NONE"
             continue
 
-        price_change = data[i]["close"] - data[i - 1]["close"]
-        oi_change = data[i]["oi"] - data[i - 1]["oi"]
-
-        previous_oi = data[i - 1]["oi"]
-
-        if previous_oi != 0:
-            oi_change_pct = (oi_change / previous_oi) * 100
+        curr_close = data[i].get("close")
+        prev_close = data[i - 1].get("close")
+        if curr_close is not None and prev_close is not None:
+            price_change = curr_close - prev_close
         else:
+            price_change = 0
+
+        curr_oi = data[i].get("oi")
+        prev_oi = data[i - 1].get("oi")
+        if curr_oi is not None and prev_oi is not None:
+            oi_change = curr_oi - prev_oi
+            oi_change_pct = (oi_change / prev_oi) * 100 if prev_oi != 0 else 0
+        else:
+            oi_change = 0
             oi_change_pct = 0
 
         data[i]["price_change"] = round(price_change, 2)
@@ -136,10 +142,11 @@ async def get_history(
     if engine.smart_api is None:
         raise HTTPException(503, "Backend is not logged in to SmartAPI yet, try again shortly.")
 
-    expiry_str = expiry or settings.EXPIRY_STR
+    default_expiry = settings.EXPIRY_STR.strip().upper()
+    expiry_str = expiry.strip().upper() if expiry and expiry.strip() else default_expiry
     loop = asyncio.get_event_loop()
 
-    if expiry_str == settings.EXPIRY_STR and engine.strikes_map:
+    if expiry_str == default_expiry and engine.strikes_map:
         strikes_map = engine.strikes_map
     else:
         try:

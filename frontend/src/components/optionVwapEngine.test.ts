@@ -25,6 +25,18 @@ const conflict = calculateAtmVwapConfirmation([
   row("CE", 102, 100),
   row("PE", 102, 100),
 ], 24200);
-assert(conflict.status === "WATCH", "expected conflicting option VWAP readings to wait");
+assert(conflict.status === "WATCH", "expected conflicting option VWAP readings without bias to wait");
+
+const targetBullish = calculateAtmVwapConfirmation([
+  row("CE", 100.12, 100),
+  row("PE", 102, 100),
+], 24200, "BULLISH");
+assert(targetBullish.status === "CONFIRMED" && targetBullish.bias === "BULLISH", "expected target CE (+0.12%) to confirm BULLISH even when PE is also above VWAP");
+
+const targetBearishBelowThreshold = calculateAtmVwapConfirmation([
+  row("CE", 98, 100),
+  row("PE", 100.05, 100),
+], 24200, "BEARISH");
+assert(targetBearishBelowThreshold.status === "WATCH", "expected PE +0.05% (< 0.10%) to stay WATCH");
 
 console.log("Option VWAP confirmation tests passed");

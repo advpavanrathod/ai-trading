@@ -114,17 +114,26 @@ export function evaluateDataFreshness(
     status = "AGING";
   }
 
+  const staleSource =
+    spotFreshness === "STALE" && optionFreshness === "STALE"
+      ? "Spot & Option"
+      : spotFreshness === "STALE"
+        ? "Spot"
+        : optionFreshness === "STALE"
+          ? "Packet"
+          : null;
+  const reportedAge = Math.max(packetAge, spotAge);
   const isActionable = status === "FRESH" || status === "AGING";
   const reason =
     status === "FRESH"
       ? `Data stream is FRESH (age: ${packetAge.toFixed(1)}s).`
       : status === "AGING"
-        ? `Data stream is AGING (age: ${packetAge.toFixed(1)}s; trade caution advised).`
-        : `Data stream is STALE (age: ${packetAge.toFixed(1)}s; live signals paused).`;
+        ? `Data stream is AGING (age: ${reportedAge.toFixed(1)}s; trade caution advised).`
+        : `${staleSource ?? "Data"} stream is STALE (age: ${reportedAge.toFixed(1)}s; live signals paused).`;
 
   return {
     status,
-    ageSeconds: Number(packetAge.toFixed(1)),
+    ageSeconds: Number(reportedAge.toFixed(1)),
     spotFreshness,
     optionFreshness,
     isActionable,

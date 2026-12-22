@@ -213,7 +213,7 @@ export const SNIPER_AGREEMENT_CONFIG = {
 
   MAX_VERTICAL_VOLUME_RATIO: 4.5,
 
-  MIN_VOLUME_RATIO: 1.05,
+  MIN_VOLUME_RATIO: 1.0,
 
   /**
    * These four legs are mandatory directional gates.
@@ -445,11 +445,19 @@ function buildLegs(
   if (momentum5m.status === "PASS") {
     // 5M momentum aligns with the proposed direction
     if (impulse3m.status === "FAIL") {
-      // 3M counter-impulse opposes 5M momentum -> conflict blocks momentum confirmation
-      momentumStatus = "NEUTRAL";
-      momentumDirection = null;
-      momentumPoints = 0;
-      momentumReason = `5M momentum agrees, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`;
+      if (regime.status === "PASS" && structure.status === "PASS") {
+        // Minor 3M counter-pullback inside aligned 15M + 5M trend -> partial credit
+        momentumStatus = "NEUTRAL";
+        momentumDirection = input.direction;
+        momentumPoints = 8;
+        momentumReason = `5M and 15M align in TRENDING regime; partial credit (8/15) during minor 3M counter-pullback (${impulse3mDir}).`;
+      } else {
+        // 3M counter-impulse opposes 5M momentum -> conflict blocks momentum confirmation
+        momentumStatus = "NEUTRAL";
+        momentumDirection = null;
+        momentumPoints = 0;
+        momentumReason = `5M momentum agrees, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`;
+      }
     } else if (impulse3m.status === "PASS") {
       // Both 5M momentum and 3M impulse agree -> strong aligned momentum
       momentumStatus = "PASS";
@@ -603,7 +611,9 @@ function buildLegs(
 
   const vwapStatus: LegStatus =
     input.atmVwapConfirmed === false
-      ? "FAIL"
+      ? vwap.status === "FAIL"
+        ? "FAIL"
+        : "NEUTRAL"
       : vwap.status;
 
   /**
@@ -667,10 +677,23 @@ function buildLegs(
     input.direction
   );
 
+  const isCleanTrendDrift =
+    regime.status === "PASS" &&
+    structure.status === "PASS" &&
+    momentum5m.status === "PASS";
+
   const retestStatus: LegStatus =
-    input.breakoutRetestConfirmed === false
-      ? "FAIL"
-      : retest.status;
+    input.breakoutRetest === "FAILED"
+      ? isCleanTrendDrift
+        ? "NEUTRAL"
+        : "FAIL"
+      : input.breakoutRetestConfirmed === false
+        ? retest.status === "FAIL" && !isCleanTrendDrift
+          ? "FAIL"
+          : "NEUTRAL"
+        : retest.status === "FAIL" && isCleanTrendDrift
+          ? "NEUTRAL"
+          : retest.status;
 
   /**
    * --------------------------------------------------------

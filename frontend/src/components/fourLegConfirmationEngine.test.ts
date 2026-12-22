@@ -245,6 +245,68 @@ console.log(
   "✅ FOUR-LEG BEARISH TEST PASSED"
 );
 
+// Test 2: BEARISH targetBias uses ATM and ATM + 100
+const bearishSymmetryRows: OiRow[] = [
+  makeRow(24300, "CE", "SHORT_BUILDUP", "SHORT_BUILDUP"),
+  makeRow(24300, "PE", "LONG_BUILDUP", "LONG_BUILDUP"),
+  makeRow(24400, "CE", "SHORT_BUILDUP", "SHORT_BUILDUP"),
+  makeRow(24400, "PE", "LONG_BUILDUP", "LONG_BUILDUP"),
+];
+const bearishSymmetryResult = calculateFourLegConfirmation(
+  bearishSymmetryRows,
+  24300,
+  "BEARISH"
+);
+if (
+  bearishSymmetryResult.lowerStrike !== 24400 ||
+  bearishSymmetryResult.direction !== "BEARISH"
+) {
+  throw new Error(
+    `TEST FAILED: Expected BEARISH with companion 24400, got ${bearishSymmetryResult.direction} (${bearishSymmetryResult.lowerStrike})`
+  );
+}
+console.log("✅ BEARISH ATM+100 SYMMETRY TEST PASSED");
+
+// Test 3: 1M single neutral flicker resilience (3/4 1M + 0 opposing, 4/4 5M -> confirms)
+const flickerBullishRows: OiRow[] = [
+  makeRow(24200, "CE", "LONG_BUILDUP", "LONG_BUILDUP"),
+  makeRow(24200, "PE", "NEUTRAL", "SHORT_BUILDUP"),
+  makeRow(24300, "CE", "LONG_BUILDUP", "LONG_BUILDUP"),
+  makeRow(24300, "PE", "SHORT_BUILDUP", "SHORT_BUILDUP"),
+];
+const flickerBullishResult = calculateFourLegConfirmation(
+  flickerBullishRows,
+  24300,
+  "BULLISH"
+);
+if (
+  flickerBullishResult.direction !== "BULLISH" ||
+  flickerBullishResult.oneMin.confirmedLegs !== 3
+) {
+  throw new Error(
+    `TEST FAILED: Expected BULLISH with 3/4 1M tolerance, got ${flickerBullishResult.direction} (${flickerBullishResult.oneMin.confirmedLegs}/4)`
+  );
+}
+
+// Opposing 1M leg must still block confirmation (MIXED)
+const opposing1mRows: OiRow[] = [
+  makeRow(24200, "CE", "LONG_BUILDUP", "LONG_BUILDUP"),
+  makeRow(24200, "PE", "LONG_BUILDUP", "SHORT_BUILDUP"),
+  makeRow(24300, "CE", "LONG_BUILDUP", "LONG_BUILDUP"),
+  makeRow(24300, "PE", "SHORT_BUILDUP", "SHORT_BUILDUP"),
+];
+const opposing1mResult = calculateFourLegConfirmation(
+  opposing1mRows,
+  24300,
+  "BULLISH"
+);
+if (opposing1mResult.direction !== "MIXED") {
+  throw new Error(
+    `TEST FAILED: Expected MIXED when 1M leg opposes, got ${opposing1mResult.direction}`
+  );
+}
+console.log("✅ FOUR-LEG 1M FLICKER RESILIENCE TESTS PASSED");
+
 console.log(
   "============================================================\n"
 );

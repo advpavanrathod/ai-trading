@@ -1,0 +1,81 @@
+body {
+  margin: 0;
+  background-color: #121417;
+  color: #e9ecef;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.sticky-top-bar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background-color: rgba(18, 20, 23, 0.95);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid #2b2f33;
+  padding: 8px 20px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #343a40 transparent;
+}
+
+.sticky-top-bar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-main {
+  padding: 10px 16px 18px;
+}
+
+.cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.cockpit-left,
+.cockpit-right {
+  min-width: 0;
+}
+
+.cockpit-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.decision-factors-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+@media (min-width: 1024px) {
+  .cockpit-grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+
+  .cockpit-left {
+    grid-column: span 5 / span 5;
+    position: sticky;
+    top: var(--topbar-height, 56px);
+    max-height: calc(100vh - var(--topbar-height, 56px) - 16px);
+    overflow-y: auto;
+    padding-right: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: #343a40 transparent;
+  }
+
+  .cockpit-right {
+    grid-column: span 7 / span 7;
+  }
+}

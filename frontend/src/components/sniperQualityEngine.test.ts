@@ -81,16 +81,20 @@ describe("sniperQualityEngine", () => {
     expect(result.triggerReady).toBe(true);
   });
 
-  it("does not qualify when sniper agreement is only WATCH", () => {
+  it("does not qualify when sniper agreement is only WATCH, but exposes developing score", () => {
     const result = calculateSniperQuality(
       baseInput({
         agreementState: "WATCH",
-        agreementCount: 7,
+        agreementCount: 6,
+        volumeRatio: 0.8,
+        breakoutRetest: "NONE",
+        breakoutRetestConfirmed: false,
       })
     );
 
     expect(result.state).toBe("WATCH");
     expect(result.triggerReady).toBe(false);
+    expect(result.score).toBe(80);
   });
 
   it("hard-vetoes AVOID agreement state", () => {
@@ -213,16 +217,25 @@ describe("sniperQualityEngine", () => {
     expect(result.triggerReady).toBe(false);
   });
 
-  it("does not qualify when breakout-retest confirmation opposes the trade", () => {
-    const result = calculateSniperQuality(
+  it("does not block a clean aligned trend when breakout-retest opposes, but blocks when sideways", () => {
+    const driftResult = calculateSniperQuality(
       baseInput({
         breakoutRetest: "BEARISH",
         breakoutRetestConfirmed: true,
       })
     );
+    expect(driftResult.state).toBe("QUALIFIED");
+    expect(driftResult.triggerReady).toBe(true);
 
-    expect(result.state).toBe("WATCH");
-    expect(result.triggerReady).toBe(false);
+    const sidewaysResult = calculateSniperQuality(
+      baseInput({
+        marketRegime: "SIDEWAYS",
+        breakoutRetest: "BEARISH",
+        breakoutRetestConfirmed: true,
+      })
+    );
+    expect(sidewaysResult.state).toBe("WATCH");
+    expect(sidewaysResult.triggerReady).toBe(false);
   });
 
   it("does not qualify a sideways market", () => {
@@ -315,16 +328,19 @@ describe("sniperQualityEngine", () => {
     const volumeFactor = result.factors.find((f) => f.key === "VOLUME");
 
     expect(momentumFactor?.status).toBe("PASS");
-    expect(momentumFactor?.points).toBe(10);
+    expect(momentumFactor?.points).toBe(15);
+    expect(momentumFactor?.maxPoints).toBe(15);
     expect(momentumFactor?.reason).toContain("5M momentum and 3M impulse support LONG");
     expect(volumeFactor?.status).toBe("PASS");
     expect(volumeFactor?.points).toBe(10);
     expect(volumeFactor?.reason).toContain("1.40x average");
   });
 
-  it("drops momentum quality score to 0 when 3M counter-impulse opposes", () => {
+  it("awards partial momentum quality score (8/15) on minor 3M pullback inside aligned 15M+5M TRENDING regime", () => {
     const result = calculateSniperQuality(
       baseInput({
+        marketRegime: "TRENDING_UP",
+        structure15m: "BULLISH",
         momentum5m: "BULLISH",
         impulse3m: "BEARISH",
       })
@@ -332,8 +348,20 @@ describe("sniperQualityEngine", () => {
 
     const momentumFactor = result.factors.find((f) => f.key === "MOMENTUM_5M");
     expect(momentumFactor?.status).toBe("NEUTRAL");
-    expect(momentumFactor?.points).toBe(0);
-    expect(momentumFactor?.reason).toContain("counter-impulse conflict");
+    expect(momentumFactor?.points).toBe(8);
+    expect(momentumFactor?.reason).toContain("partial credit (8/15)");
+
+    const unaligned = calculateSniperQuality(
+      baseInput({
+        marketRegime: "SIDEWAYS",
+        momentum5m: "BULLISH",
+        impulse3m: "BEARISH",
+      })
+    );
+    const unalignedFactor = unaligned.factors.find((f) => f.key === "MOMENTUM_5M");
+    expect(unalignedFactor?.status).toBe("NEUTRAL");
+    expect(unalignedFactor?.points).toBe(0);
+    expect(unalignedFactor?.reason).toContain("counter-impulse conflict");
   });
 
   it("gives 0 volume score when relative volume is below normal (<1.05)", () => {
@@ -348,5 +376,13 @@ describe("sniperQualityEngine", () => {
     expect(volumeFactor?.status).toBe("NEUTRAL");
     expect(volumeFactor?.points).toBe(0);
     expect(volumeFactor?.reason).toContain("Relative volume is below normal");
+  });
+
+  it("sums factor maxPoints to exactly 100 and qualifies cleanly at 100/100", () => {
+    const result = calculateSniperQuality(baseInput());
+    const maxSum = result.factors.reduce((sum, f) => sum + f.maxPoints, 0);
+    expect(maxSum).toBe(100);
+    expect(result.score).toBe(100);
+    expect(result.state).toBe("QUALIFIED");
   });
 });
