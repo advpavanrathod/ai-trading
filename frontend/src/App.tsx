@@ -2581,6 +2581,28 @@ export default function App() {
         ? { bg: "rgba(224, 49, 49, 0.18)", fg: "#ff8787", border: "rgba(224, 49, 49, 0.45)" }
         : { bg: "rgba(134, 142, 150, 0.15)", fg: "#adb5bd", border: "#495057" };
 
+  const changePcr = useMemo(() => {
+    let peDeltaOi = 0;
+    let ceDeltaOi = 0;
+    for (const row of rows) {
+      const delta = row.day_delta_oi;
+      if (typeof delta !== "number" || !Number.isFinite(delta)) continue;
+      if (row.optionType === "PE") peDeltaOi += delta;
+      else if (row.optionType === "CE") ceDeltaOi += delta;
+    }
+    const ratio = ceDeltaOi > 0 && peDeltaOi >= 0 ? peDeltaOi / ceDeltaOi : null;
+    return { peDeltaOi, ceDeltaOi, ratio };
+  }, [rows]);
+
+  const pcrTone =
+    changePcr.ratio !== null && changePcr.ratio >= 1.1
+      ? { bg: "rgba(32, 201, 151, 0.16)", fg: "#20c997", border: "rgba(32, 201, 151, 0.45)" }
+      : changePcr.ratio !== null && changePcr.ratio <= 0.8
+        ? { bg: "rgba(224, 49, 49, 0.18)", fg: "#ff8787", border: "rgba(224, 49, 49, 0.45)" }
+        : { bg: "rgba(134, 142, 150, 0.15)", fg: "#adb5bd", border: "#495057" };
+
+  const pcrTooltip = `Intraday Change PCR (currently received strikes, not full exchange chain) | PE ΔOI: ${Math.round(changePcr.peDeltaOi).toLocaleString()} | CE ΔOI: ${Math.round(changePcr.ceDeltaOi).toLocaleString()}`;
+
 
   //  const sniperDirection =
   // overall.bias === "BULLISH"
@@ -2856,6 +2878,25 @@ export default function App() {
               ) : effectiveStraddleMonitor?.combinedAtmPremium != null ? (
                 <span>(₹{effectiveStraddleMonitor.combinedAtmPremium.toFixed(1)})</span>
               ) : null}
+            </div>
+
+            {/* Intraday Change PCR Pill */}
+            <div
+              title={pcrTooltip}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "3px 10px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 800,
+                backgroundColor: pcrTone.bg,
+                color: pcrTone.fg,
+                border: `1px solid ${pcrTone.border}`,
+              }}
+            >
+              <span>PCR: {changePcr.ratio !== null ? changePcr.ratio.toFixed(2) : "--"}</span>
             </div>
           </div>
 
