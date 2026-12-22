@@ -521,17 +521,21 @@ export function SniperDecisionPanel({
             marketClosed
               ? "CLOSED"
               : dataFreshness
-                ? `${dataFreshness.status} (${dataFreshness.ageSeconds}s)`
+                ? Number.isFinite(dataFreshness.ageSeconds)
+                  ? `${dataFreshness.status} (${dataFreshness.ageSeconds}s)`
+                  : "WAITING"
                 : "FRESH"
           }
           valueColor={
             marketClosed
               ? "#94a3b8"
-              : dataFreshness?.status === "FRESH"
-                ? "#20c997"
-                : dataFreshness?.status === "AGING"
-                  ? "#f59f00"
-                  : "#e03131"
+              : dataFreshness && !Number.isFinite(dataFreshness.ageSeconds)
+                ? "#adb5bd"
+                : dataFreshness?.status === "FRESH"
+                  ? "#20c997"
+                  : dataFreshness?.status === "AGING"
+                    ? "#f59f00"
+                    : "#e03131"
           }
         />
 

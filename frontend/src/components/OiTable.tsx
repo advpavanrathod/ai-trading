@@ -299,9 +299,11 @@ function VwapCell({ row }: { row: OiRow }) {
 function DeltaOiCell({
   value,
   warmingWhenNull = false,
+  maxAbsValue,
 }: {
   value: number | null | undefined;
   warmingWhenNull?: boolean;
+  maxAbsValue?: number;
 }) {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     if (warmingWhenNull) {
@@ -344,14 +346,47 @@ function DeltaOiCell({
     : isNegative
       ? "rgba(224, 49, 49, 0.12)"
       : "transparent";
+  const showBar =
+    typeof maxAbsValue === "number" &&
+    Number.isFinite(maxAbsValue) &&
+    maxAbsValue > 0 &&
+    value !== 0;
+  const barWidthPct = showBar
+    ? Math.min(100, (Math.abs(value) / maxAbsValue) * 100)
+    : 0;
+  const barColor = isPositive
+    ? "rgba(32, 201, 151, 0.18)"
+    : "rgba(220, 53, 69, 0.18)";
 
   return (
     <td
       title={value.toLocaleString()}
-      style={{ padding: "8px 6px", whiteSpace: "nowrap" }}
+      style={{
+        position: "relative",
+        overflow: "hidden",
+        padding: "8px 6px",
+        whiteSpace: "nowrap",
+      }}
     >
+      {showBar && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: `${barWidthPct}%`,
+            backgroundColor: barColor,
+            pointerEvents: "none",
+            zIndex: 0,
+          }}
+        />
+      )}
       <span
         style={{
+          position: "relative",
+          zIndex: 1,
           display: "inline-block",
           padding: isPositive || isNegative ? "2px 6px" : "0",
           borderRadius: 4,
@@ -805,7 +840,7 @@ export function OiTable({
 
   const effectiveFilter = hasValidSpot ? strikeFilter : "ALL";
 
-  const { sorted, totalStrikes, visibleStrikes } = useMemo(() => {
+  const { sorted, totalStrikes, visibleStrikes, maxAbsDayOiChange } = useMemo(() => {
     const uniqueStrikes = Array.from(new Set(rows.map((r) => r.strike)));
     let allowedStrikes: Set<number> | null = null;
 
@@ -835,10 +870,20 @@ export function OiTable({
       ? allowedStrikes.size
       : uniqueStrikes.length;
 
+    let maxAbs = 0;
+    for (const r of sortedRows) {
+      const v = r.day_delta_oi;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        const abs = Math.abs(v);
+        if (abs > maxAbs) maxAbs = abs;
+      }
+    }
+
     return {
       sorted: sortedRows,
       totalStrikes: uniqueStrikes.length,
       visibleStrikes: visibleStrikeCount,
+      maxAbsDayOiChange: maxAbs,
     };
   }, [rows, effectiveFilter, targetAtm]);
 
@@ -1333,7 +1378,10 @@ export function OiTable({
 
                 {/* DAY DELTA OI */}
 
-                <DeltaOiCell value={row.day_delta_oi} />
+                <DeltaOiCell
+                  value={row.day_delta_oi}
+                  maxAbsValue={maxAbsDayOiChange}
+                />
 
                 {/* 15M DELTA OI */}
 
