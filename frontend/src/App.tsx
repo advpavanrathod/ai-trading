@@ -63,6 +63,7 @@ import SniperDecisionPanel from "./components/SniperDecisionPanel";
 import { useOiSocket } from "./hooks/useOiSocket";
 import { resolveSniperDirection } from "./components/sniperDirection";
 import { getCriticalOptionTimestampSec } from "./components/optionFreshness";
+import { calculateMaxPain } from "./components/maxPain";
 import { OiTable } from "./components/OiTable";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { MarketSignalDiagnostic } from "./components/MarketSignalDiagnostic";
@@ -2603,6 +2604,19 @@ export default function App() {
 
   const pcrTooltip = `Intraday Change PCR (currently received strikes, not full exchange chain) | PE ΔOI: ${Math.round(changePcr.peDeltaOi).toLocaleString()} | CE ΔOI: ${Math.round(changePcr.ceDeltaOi).toLocaleString()}`;
 
+  const maxPainStrike = useMemo(() => calculateMaxPain(rows), [rows]);
+
+  const maxPainTooltip =
+    maxPainStrike === null
+      ? "Max Pain: waiting for valid OI across tracked strikes (ATM ± N, not full exchange chain)"
+      : spotPrice !== null && Number.isFinite(spotPrice)
+        ? (() => {
+            const diff = maxPainStrike - spotPrice;
+            const sign = diff > 0 ? "+" : "";
+            return `Max Pain: ${maxPainStrike} (${sign}${diff.toFixed(1)} pts vs Spot) | Scope: All tracked strikes (not full chain)`;
+          })()
+        : `Max Pain: ${maxPainStrike} | Scope: All tracked strikes (not full chain)`;
+
 
   //  const sniperDirection =
   // overall.bias === "BULLISH"
@@ -2898,6 +2912,25 @@ export default function App() {
             >
               <span>PCR: {changePcr.ratio !== null ? changePcr.ratio.toFixed(2) : "--"}</span>
             </div>
+
+            {/* Max Pain Pill */}
+            <div
+              title={maxPainTooltip}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                padding: "2px 7px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 800,
+                backgroundColor: "rgba(134, 142, 150, 0.15)",
+                color: "#ced4da",
+                border: "1px solid #495057",
+              }}
+            >
+              <span>MP: {maxPainStrike !== null ? maxPainStrike : "--"}</span>
+            </div>
           </div>
 
           {/* Right: Today's Signals, Sound Alert & Focus Mode Controls */}
@@ -2927,7 +2960,7 @@ export default function App() {
                 border: `1px solid ${journalOpen ? "#3b82f6" : "#334155"}`,
               }}
             >
-              📋 Today's Signals ({journalEntries.length})
+              📋 Signals ({journalEntries.length})
             </button>
 
             <button
