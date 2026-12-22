@@ -100,7 +100,7 @@ async def on_shutdown():
         "Stopping NIFTY OI Live Feed engine..."
     )
 
-    engine.stop()
+    await engine.stop_async(timeout=3.0)
 
     logger.info(
         "NIFTY OI Live Feed engine stopped."

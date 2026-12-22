@@ -571,6 +571,9 @@ class OiFeedEngine:
         self.websocket_subscribed_tokens = set()
 
         self.websocket_loop = None
+        self._ws_thread: threading.Thread | None = None
+        self._run_task: asyncio.Task | None = None
+        self._backfill_task: asyncio.Task | None = None
         self._ws_reconnect_backoff = 2.0
         self._next_ws_reconnect_ts = 0.0
 
@@ -2572,6 +2575,8 @@ class OiFeedEngine:
 
         self.websocket_loop = loop
 
+        ws = self.websocket
+
         def connect_websocket():
 
             try:
@@ -2580,7 +2585,7 @@ class OiFeedEngine:
                     "STARTING SmartWebSocketV2.connect()"
                 )
 
-                self.websocket.connect()
+                ws.connect()
 
             except Exception:
 
@@ -2590,14 +2595,16 @@ class OiFeedEngine:
                     "SmartWebSocketV2 connection failed."
                 )
 
-        loop.run_in_executor(
-            None,
-            connect_websocket,
+        thread = threading.Thread(
+            target=connect_websocket,
+            name="smartapi-ws",
+            daemon=True,
         )
+        self._ws_thread = thread
+        thread.start()
 
         logger.info(
-            "SmartWebSocketV2 background "
-            "connection task started."
+            "SmartWebSocketV2 daemon thread started."
         )
 
 
@@ -3309,12 +3316,14 @@ class OiFeedEngine:
         self._save_session_cache()
         self.last_cache_save_ts = time.time()
 
-        asyncio.create_task(
-            self._run_backfill_background()
+        self._backfill_task = asyncio.create_task(
+            self._run_backfill_background(),
+            name="oi-backfill",
         )
 
-        asyncio.create_task(
-            self._run()
+        self._run_task = asyncio.create_task(
+            self._run(),
+            name="oi-feed-loop",
         )
 
         logger.info(
@@ -3337,7 +3346,6 @@ class OiFeedEngine:
             if self._fast_tick_timer is not None:
                 self._fast_tick_timer.cancel()
                 self._fast_tick_timer = None
-        self._save_session_cache()
 
         try:
 
@@ -3352,10 +3360,39 @@ class OiFeedEngine:
             )
 
         self.websocket_connected = False
+        self._save_session_cache()
 
         logger.info(
             "NIFTY OI Live Feed engine stopped."
         )
+
+    async def stop_async(self, timeout: float = 3.0) -> None:
+        """
+        Stop loops, close the SmartWebSocketV2 connection immediately, and
+        cancel background asyncio tasks with a short timeout so uvicorn exits
+        cleanly without waiting on the default executor.
+        """
+        self.stop()
+
+        tasks = [
+            task
+            for task in (self._run_task, self._backfill_task)
+            if task is not None and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+
+        if tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=timeout,
+                )
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+
+        self._run_task = None
+        self._backfill_task = None
 
 
 # ============================================================
