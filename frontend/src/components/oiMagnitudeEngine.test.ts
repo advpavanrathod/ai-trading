@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateContractOiMetrics,
   calculateAtmOiAgreement,
@@ -44,6 +45,8 @@ function makeRow(
   };
 }
 
+describe("oiMagnitudeEngine", () => {
+  it("passes all 20 Step 42 continuous OI magnitude & accel tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 42 CONTINUOUS OI MAGNITUDE & ACCEL UNIT TESTS");
 console.log("============================================================");
@@ -241,3 +244,6 @@ console.log("✅ TEST 20 PASSED: Insufficient OI Prevents False Confirmation");
 console.log("============================================================");
 console.log("✅ ALL 20 STEP 42 CONTINUOUS OI MAGNITUDE & ACCEL TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

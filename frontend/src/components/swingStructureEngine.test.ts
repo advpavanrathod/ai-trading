@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateSwingStructure,
   buildFiveMinuteBars,
@@ -22,6 +23,8 @@ function makePriceSamples(bars: { o: number; h: number; l: number; c: number }[]
   return samples;
 }
 
+describe("swingStructureEngine", () => {
+  it("passes all 21 Step 47D swing structure engine tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 47D 5M SWING STRUCTURE ENGINE UNIT TESTS");
 console.log("============================================================");
@@ -406,3 +409,6 @@ console.log("✅ TEST 21 PASSED: Actual Swing Price Integrity Verified (Never Cl
 console.log("============================================================");
 console.log("✅ ALL 21 STEP 47D SWING STRUCTURE ENGINE TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

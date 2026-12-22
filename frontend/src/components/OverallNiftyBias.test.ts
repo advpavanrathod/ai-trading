@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import { calculateOverallNiftyBias } from "./OverallNiftyBias";
 import type { OiEvent, OiRow, OiSignal } from "../types";
 
@@ -37,20 +38,20 @@ function row(
   };
 }
 
-// A CE short buildup and a PE long buildup have different option-premium
-// labels but both imply a bearish move in the underlying NIFTY.
-const bearishRows: OiRow[] = [24000, 24050, 24100, 24150, 24200, 24250, 24300]
-  .flatMap((strike) => [
-    row(strike, "CE", "SHORT_BUILDUP"),
-    row(strike, "PE", "LONG_BUILDUP"),
-  ]);
+describe("OverallNiftyBias", () => {
+  it("maps CE short buildup and PE long buildup to bearish underlying bias", () => {
+    const bearishRows: OiRow[] = [24000, 24050, 24100, 24150, 24200, 24250, 24300]
+      .flatMap((strike) => [
+        row(strike, "CE", "SHORT_BUILDUP"),
+        row(strike, "PE", "LONG_BUILDUP"),
+      ]);
 
-const result = calculateOverallNiftyBias(bearishRows, 24150);
+    const result = calculateOverallNiftyBias(bearishRows, 24150);
 
-assert(result.bias === "BEARISH", "expected bearish underlying bias");
-assert(result.confidence === 100, "expected full directional confidence");
-assert(result.score === -24, `expected score -24, got ${result.score}`);
-assert(result.maxScore === 24, `expected max score 24, got ${result.maxScore}`);
-assert(result.activeContracts === 28, `expected 28 active signals, got ${result.activeContracts}`);
-
-console.log("Overall NIFTY bias option-to-underlying mapping test passed");
+    assert(result.bias === "BEARISH", "expected bearish underlying bias");
+    assert(result.confidence === 100, "expected full directional confidence");
+    assert(result.score === -24, `expected score -24, got ${result.score}`);
+    assert(result.maxScore === 24, `expected max score 24, got ${result.maxScore}`);
+    assert(result.activeContracts === 28, `expected 28 active signals, got ${result.activeContracts}`);
+  });
+});

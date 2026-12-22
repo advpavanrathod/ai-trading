@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   evaluateDataFreshness,
   updateSignalPersistence,
@@ -10,6 +11,8 @@ function assert(condition: unknown, message: string): asserts condition {
 
 const baseTime = 1_700_000_000;
 
+describe("signalPersistenceEngine", () => {
+  it("passes all 20 Step 43 signal freshness & persistence tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 43 SIGNAL FRESHNESS & PERSISTENCE UNIT TESTS");
 console.log("============================================================");
@@ -248,3 +251,6 @@ console.log("✅ TEST 20 PASSED: No Artificial Confirmation Inflation");
 console.log("============================================================");
 console.log("✅ ALL 20 STEP 43 SIGNAL FRESHNESS & PERSISTENCE TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

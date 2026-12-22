@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateFourLegConfirmation,
 } from "./fourLegConfirmationEngine";
@@ -72,6 +73,8 @@ Both 1M and 5M are bearish.
 ============================================================
 */
 
+describe("fourLegConfirmationEngine", () => {
+  it("confirms bearish four-leg alignment, ATM+100 symmetry, and 1M flicker resilience", () => {
 const bearishRows: OiRow[] = [
 
   makeRow(
@@ -310,3 +313,5 @@ console.log("✅ FOUR-LEG 1M FLICKER RESILIENCE TESTS PASSED");
 console.log(
   "============================================================\n"
 );
+  });
+});

@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import { calculateOptionExecutionPlan } from "./optionExecutionEngine";
 import type { SniperExecutionResult } from "./sniperExecutionEngine";
 import type { OiRow } from "../types";
@@ -72,6 +73,8 @@ function makeOptionRow(
   };
 }
 
+describe("optionExecutionEngine", () => {
+  it("passes all 20 Step 47C option-buyer execution tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 47C OPTION-BUYER EXECUTION ENGINE TESTS");
 console.log("============================================================");
@@ -382,3 +385,6 @@ console.log("✅ TEST 20 PASSED: Same-Snapshot Determinism Verified");
 console.log("============================================================");
 console.log("✅ ALL 20 STEP 47C OPTION-BUYER EXECUTION TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

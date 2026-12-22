@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateExecutionPlan,
 } from "./sniperExecutionEngine";
@@ -80,6 +81,8 @@ function makeMockSwingStructure(
   };
 }
 
+describe("sniperExecutionEngine", () => {
+  it("passes all Step 44 & 47D-B sniper execution integration tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 44 & 47D-B SNIPER EXECUTION & SWING INTEGRATION TESTS");
 console.log("============================================================");
@@ -276,3 +279,6 @@ console.log("✅ TEST 12 PASSED: Actual Swing Price Integrity (Never Clamped)");
 console.log("============================================================");
 console.log("✅ ALL STEP 44 & 47D-B SNIPER EXECUTION INTEGRATION TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

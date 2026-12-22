@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import { calculateFourLegPremiumDelta } from "./fourLegPremiumEngine";
 import { calculateFourLegConfirmation } from "./fourLegConfirmationEngine";
 import type { OiRow } from "../types";
@@ -48,6 +49,8 @@ function makeContract(
   };
 }
 
+describe("fourLegPremiumEngine", () => {
+  it("passes all 21 Step 46 four-leg premium & symmetry tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 46 FOUR-LEG NET PREMIUM DELTA & SYMMETRY TESTS");
 console.log("============================================================");
@@ -321,3 +324,6 @@ console.log("✅ TEST 21 PASSED: Bearish ATM+100 Premium Symmetry Verified");
 console.log("============================================================");
 console.log("✅ ALL 21 STEP 46 FOUR-LEG PREMIUM & SYMMETRY TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

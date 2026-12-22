@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculatePriceActionConfirmation,
   calculateTimeframeAlignment,
@@ -17,6 +18,8 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
+describe("priceActionEngine", () => {
+  it("passes all price action & Step 40 dynamic volatility / ATR checks", () => {
 // ------------------------------------------------------------
 // TEST 1: Direct calculateTimeframeAlignment unit logic
 // ------------------------------------------------------------
@@ -213,5 +216,5 @@ const noiseResult = calculatePriceActionConfirmation({
 assert(noiseResult.volatilityState === "HIGH", "expected HIGH volatility state");
 assert(noiseResult.thresholds?.oneMin && noiseResult.thresholds.oneMin >= 8.0, "expected 1M threshold >= 8.0");
 assert(noiseResult.oneMinDirection === "NEUTRAL", "expected +5 pt move under high volatility to be treated as NEUTRAL noise");
-
-console.log("✅ PRICE ACTION STEP 40 DYNAMIC VOLATILITY & ATR TESTS PASSED");
+  });
+});

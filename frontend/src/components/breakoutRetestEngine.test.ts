@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateBreakoutRetest,
 } from "./breakoutRetestEngine";
@@ -16,6 +17,8 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
+describe("breakoutRetestEngine", () => {
+  it("passes all 16 Step 41 breakout retest tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 41 BREAKOUT RETEST STATE MACHINE UNIT TESTS");
 console.log("============================================================");
@@ -261,3 +264,6 @@ console.log("✅ TEST 16 PASSED: Direction Consistency & Conflict Handling");
 console.log("============================================================");
 console.log("✅ ALL 16 STEP 41 BREAKOUT RETEST TESTS PASSED");
 console.log("============================================================");
+
+  });
+});

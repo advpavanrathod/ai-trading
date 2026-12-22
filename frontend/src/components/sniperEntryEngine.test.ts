@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateSniperEntry,
   getNextSniperEntryState,
@@ -82,6 +83,8 @@ function makeFourLeg(direction: "BULLISH" | "BEARISH" = "BULLISH"): FourLegConfi
   };
 }
 
+describe("sniperEntryEngine", () => {
+  it("passes all 15 Step 38 sniper entry tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 38 SNIPER ENTRY ENGINE UNIT TESTS");
 console.log("============================================================");
@@ -379,3 +382,6 @@ console.log("✅ TEST 15 PASSED: Breakdown Confirmation Trigger");
 console.log("\n============================================================");
 console.log("✅ ALL 15 STEP 38 SNIPER ENTRY TESTS PASSED");
 console.log("============================================================\n");
+
+  });
+});

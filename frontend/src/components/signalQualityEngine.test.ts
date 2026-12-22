@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateSignalQuality,
   type SignalQualityInput,
@@ -60,6 +61,8 @@ function makeFourLeg(direction: "BULLISH" | "BEARISH" = "BULLISH"): FourLegConfi
   };
 }
 
+describe("signalQualityEngine", () => {
+  it("passes all 15 Step 37 signal quality tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 37 SIGNAL QUALITY ENGINE UNIT TESTS");
 console.log("============================================================");
@@ -371,3 +374,6 @@ console.log("✅ TEST 15 PASSED: Grade Boundary Conditions (A+, A, B, C, WAIT)")
 console.log("\n============================================================");
 console.log("✅ ALL 15 STEP 37 SIGNAL QUALITY TESTS PASSED");
 console.log("============================================================\n");
+
+  });
+});

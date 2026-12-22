@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   calculateSwingStructure,
 } from "./swingStructureEngine";
@@ -132,6 +133,8 @@ const triggerPass: SniperTriggerResult = {
   factors: [],
 };
 
+describe("swingStructureIntegration", () => {
+  it("passes all Step 47D-B end-to-end integration tests", () => {
 console.log("============================================================");
 console.log("PAVAN AI — STEP 47D-B END-TO-END INTEGRATION TESTS");
 console.log("============================================================");
@@ -297,3 +300,6 @@ console.log("✅ TEST 8 PASSED: Actual Swing Price Integrity (Never Clamped)");
 console.log("============================================================");
 console.log("✅ ALL STEP 47D-B END-TO-END INTEGRATION TESTS PASSED");
 console.log("============================================================");
+
+  });
+});
