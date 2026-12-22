@@ -12,7 +12,7 @@ body {
   background-color: rgba(18, 20, 23, 0.95);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid #2b2f33;
-  padding: 8px 20px;
+  padding: 6px 12px;
   overflow-x: auto;
   scrollbar-width: thin;
   scrollbar-color: #343a40 transparent;
@@ -22,7 +22,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: nowrap;
   white-space: nowrap;
 }

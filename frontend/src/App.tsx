@@ -2643,11 +2643,11 @@ export default function App() {
             style={{
               display: "flex",
               alignItems: "center",
-              gap: 12,
+              gap: 6,
               flexWrap: "nowrap",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <span
                 style={{
                   fontSize: 15,
@@ -2673,7 +2673,7 @@ export default function App() {
               <span
                 title={marketSession?.description ?? "Checking market session..."}
                 style={{
-                  padding: "2px 8px",
+                  padding: "2px 6px",
                   borderRadius: 999,
                   fontSize: 10,
                   fontWeight: 800,
@@ -2710,8 +2710,8 @@ export default function App() {
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 6,
-                padding: "3px 10px",
+                gap: 4,
+                padding: "2px 7px",
                 borderRadius: 6,
                 backgroundColor: "#1a1d21",
                 border: "1px solid #2b2f33",
@@ -2735,8 +2735,8 @@ export default function App() {
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 6,
-                padding: "4px 10px",
+                gap: 4,
+                padding: "2px 8px",
                 borderRadius: 999,
                 fontSize: 12,
                 fontWeight: 800,
@@ -2783,8 +2783,8 @@ export default function App() {
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 8,
-                padding: "3px 10px",
+                gap: 5,
+                padding: "2px 7px",
                 borderRadius: 6,
                 backgroundColor:
                   sniperDecision.state === "TRADE_READY" && effectiveRecommendedContract
@@ -2854,8 +2854,8 @@ export default function App() {
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 6,
-                padding: "3px 10px",
+                gap: 4,
+                padding: "2px 7px",
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 800,
@@ -2886,8 +2886,8 @@ export default function App() {
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 6,
-                padding: "3px 10px",
+                gap: 4,
+                padding: "2px 7px",
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 800,
@@ -2901,7 +2901,7 @@ export default function App() {
           </div>
 
           {/* Right: Today's Signals, Sound Alert & Focus Mode Controls */}
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "nowrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "nowrap", flexShrink: 0 }}>
             <button
               type="button"
               onClick={() => {
@@ -2915,7 +2915,7 @@ export default function App() {
               }}
               title="View today's automatically logged SNIPER READY signals (GET /api/journal)"
               style={{
-                padding: "5px 10px",
+                padding: "4px 8px",
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 700,
@@ -2938,7 +2938,7 @@ export default function App() {
               }}
               title="Toggle two-tone audio alert when SNIPER READY flips to YES during live market hours"
               style={{
-                padding: "5px 10px",
+                padding: "4px 8px",
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 700,
@@ -2971,7 +2971,7 @@ export default function App() {
                   setFocusMode(true);
                 }}
                 style={{
-                  padding: "4px 10px",
+                  padding: "3px 8px",
                   borderRadius: 999,
                   border: "none",
                   fontSize: 11,
@@ -2991,7 +2991,7 @@ export default function App() {
                   setFocusMode(false);
                 }}
                 style={{
-                  padding: "4px 10px",
+                  padding: "3px 8px",
                   borderRadius: 999,
                   border: "none",
                   fontSize: 11,
