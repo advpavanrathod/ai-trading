@@ -276,11 +276,21 @@ function ChangeCell({
   );
 }
 
-function VwapCell({ row }: { row: OiRow }) {
+function VwapCell({
+  row,
+  marketClosed = false,
+}: {
+  row: OiRow;
+  marketClosed?: boolean;
+}) {
   const vwap = row.vwap10m;
 
   if (vwap === null || vwap === undefined || vwap <= 0) {
-    return <td style={{ padding: "8px 6px", color: "#868e96", fontSize: 11, whiteSpace: "nowrap" }}>Warming…</td>;
+    return (
+      <td style={{ padding: "8px 6px", color: "#868e96", fontSize: 11, whiteSpace: "nowrap" }}>
+        {marketClosed ? "—" : "Warming…"}
+      </td>
+    );
   }
 
   const difference = row.ltp - vwap;
@@ -992,7 +1002,7 @@ export function OiTable({
         }}
       >
       <table
-        className="tabular-nums"
+        className="tabular-nums oi-table"
         style={{
           width: "100%",
           minWidth: focusMode ? 630 : 1200,
@@ -1018,7 +1028,7 @@ export function OiTable({
               style={{
                 position: "sticky",
                 left: 0,
-                zIndex: 3,
+                zIndex: 5,
                 width: 64,
                 minWidth: 64,
                 padding: "8px 6px",
@@ -1033,7 +1043,7 @@ export function OiTable({
               style={{
                 position: "sticky",
                 left: 64,
-                zIndex: 3,
+                zIndex: 5,
                 width: 44,
                 minWidth: 44,
                 padding: "8px 6px",
@@ -1360,7 +1370,7 @@ export function OiTable({
                   {row.ltp.toFixed(2)}
                 </td>
 
-                <VwapCell row={row} />
+                <VwapCell row={row} marketClosed={marketClosed} />
 
                 {/* OI */}
 

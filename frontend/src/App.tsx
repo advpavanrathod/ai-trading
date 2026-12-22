@@ -2910,7 +2910,7 @@ export default function App() {
                 border: `1px solid ${pcrTone.border}`,
               }}
             >
-              <span>PCR: {changePcr.ratio !== null ? changePcr.ratio.toFixed(2) : "--"}</span>
+              <span className="tabular-nums">PCR: {changePcr.ratio !== null ? changePcr.ratio.toFixed(2) : "--"}</span>
             </div>
 
             {/* Max Pain Pill */}
@@ -2929,7 +2929,7 @@ export default function App() {
                 border: "1px solid #495057",
               }}
             >
-              <span>MP: {maxPainStrike !== null ? maxPainStrike : "--"}</span>
+              <span className="tabular-nums">MP: {maxPainStrike !== null ? maxPainStrike : "--"}</span>
             </div>
           </div>
 
