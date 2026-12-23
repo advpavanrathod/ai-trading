@@ -381,7 +381,16 @@ export default function App() {
   // ==========================================================
 
   const [focusMode, setFocusMode] = useState<boolean>(true);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      const stored = window.localStorage.getItem("oi_sound_enabled");
+      if (stored === "false") return false;
+      if (stored === "true") return true;
+    } catch {
+      // Ignore storage access errors
+    }
+    return true;
+  });
   const [journalOpen, setJournalOpen] = useState<boolean>(false);
   const [journalEntries, setJournalEntries] = useState<TradeJournalEntry[]>([]);
   const [journalLoading, setJournalLoading] = useState<boolean>(false);
@@ -419,6 +428,7 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const lastChimeAtRef = useRef<number>(0);
   const prevSniperReadyRef = useRef<boolean>(false);
+  const hasSeenLiveSnapshotRef = useRef<boolean>(false);
   const lastPostedJournalRef = useRef<{ key: string; tsMs: number } | null>(null);
   const topBarRef = useRef<HTMLDivElement | null>(null);
 
@@ -438,67 +448,157 @@ export default function App() {
     return () => ro.disconnect();
   }, []);
 
-  const unlockAudioContext = () => {
+  const unlockAudioContext = useCallback((): AudioContext | null => {
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioCtx();
-      }
-      if (audioCtxRef.current.state === "suspended") {
-        void audioCtxRef.current.resume();
-      }
-    } catch {
-      // Ignore Web Audio unlock errors
-    }
-  };
-
-  const playReadyChime = () => {
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-
-      if (!audioCtxRef.current) {
+      if (!AudioCtx) return null;
+      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
         audioCtxRef.current = new AudioCtx();
       }
       const ctx = audioCtxRef.current;
       if (ctx.state === "suspended") {
-        void ctx.resume();
+        void ctx.resume().catch(() => {
+          // Ignore autoplay rejection during passive unlock
+        });
+      }
+      return ctx;
+    } catch {
+      // Ignore Web Audio unlock errors
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const cleanupListeners = () => {
+      window.removeEventListener("pointerdown", handleFirstGesture);
+      window.removeEventListener("keydown", handleFirstGesture);
+    };
+
+    const handleFirstGesture = () => {
+      const ctx = unlockAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "running") {
+        cleanupListeners();
+      } else if (ctx.state === "suspended") {
+        void ctx.resume()
+          .then(() => {
+            if (ctx.state === "running") {
+              cleanupListeners();
+            }
+          })
+          .catch(() => {
+            // Keep listeners active for a subsequent user gesture
+          });
+      }
+    };
+
+    window.addEventListener("pointerdown", handleFirstGesture, { passive: true });
+    window.addEventListener("keydown", handleFirstGesture, { passive: true });
+
+    return cleanupListeners;
+  }, [unlockAudioContext]);
+
+  useEffect(() => {
+    return () => {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      if (ctx && ctx.state !== "closed") {
+        void ctx.close().catch(() => {
+          // Ignore close errors on unmount
+        });
+      }
+    };
+  }, []);
+
+  const playReadyChime = useCallback(
+    async (stampCooldown = true): Promise<boolean> => {
+      try {
+        const ctx = unlockAudioContext();
+        if (!ctx) return false;
+
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+
+        if (ctx.state !== "running") {
+          console.warn(
+            `[AUDIO] Ready chime blocked by browser autoplay policy (AudioContext state: ${ctx.state}).`
+          );
+          return false;
+        }
+
+        if (stampCooldown) {
+          lastChimeAtRef.current = Date.now();
+        }
+
+        const now = ctx.currentTime;
+
+        const osc1 = ctx.createOscillator();
+        const gain1 = ctx.createGain();
+        osc1.type = "sine";
+        osc1.frequency.setValueAtTime(523.25, now);
+        gain1.gain.setValueAtTime(0.001, now);
+        gain1.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
+        gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc1.connect(gain1);
+        gain1.connect(ctx.destination);
+        osc1.start(now);
+        osc1.stop(now + 0.23);
+
+        const osc2 = ctx.createOscillator();
+        const gain2 = ctx.createGain();
+        osc2.type = "sine";
+        osc2.frequency.setValueAtTime(783.99, now + 0.16);
+        gain2.gain.setValueAtTime(0.001, now + 0.16);
+        gain2.gain.exponentialRampToValueAtTime(0.2, now + 0.19);
+        gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+        osc2.connect(gain2);
+        gain2.connect(ctx.destination);
+        osc2.start(now + 0.16);
+        osc2.stop(now + 0.46);
+        return true;
+      } catch (err) {
+        console.warn("[AUDIO] Failed to play ready chime:", err);
+        return false;
+      }
+    },
+    [unlockAudioContext]
+  );
+
+  const playToggleConfirmChime = useCallback(async () => {
+    try {
+      const ctx = unlockAudioContext();
+      if (!ctx) return;
+
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
+      if (ctx.state !== "running") {
+        console.warn(
+          `[AUDIO] Confirmation chime blocked (AudioContext state: ${ctx.state}).`
+        );
+        return;
       }
 
       const now = ctx.currentTime;
-
-      const osc1 = ctx.createOscillator();
-      const gain1 = ctx.createGain();
-      osc1.type = "sine";
-      osc1.frequency.setValueAtTime(523.25, now);
-      gain1.gain.setValueAtTime(0.001, now);
-      gain1.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
-      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-      osc1.connect(gain1);
-      gain1.connect(ctx.destination);
-      osc1.start(now);
-      osc1.stop(now + 0.23);
-
-      const osc2 = ctx.createOscillator();
-      const gain2 = ctx.createGain();
-      osc2.type = "sine";
-      osc2.frequency.setValueAtTime(783.99, now + 0.16);
-      gain2.gain.setValueAtTime(0.001, now + 0.16);
-      gain2.gain.exponentialRampToValueAtTime(0.2, now + 0.19);
-      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-      osc2.connect(gain2);
-      gain2.connect(ctx.destination);
-      osc2.start(now + 0.16);
-      osc2.stop(now + 0.46);
-    } catch {
-      // Ignore browser autoplay / Web Audio errors safely
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(659.25, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.15);
+    } catch (err) {
+      console.warn("[AUDIO] Failed to play confirmation chime:", err);
     }
-  };
+  }, [unlockAudioContext]);
 
   // ==========================================================
   // NIFTY SPOT PRICE DIRECTION
@@ -2507,6 +2607,12 @@ export default function App() {
       (sniperDecision.direction === "SHORT" && effectiveRecommendedContract.option_type !== "PE"));
 
   useEffect(() => {
+    if (isMarketLive && snapshotSeq > 0 && !hasSeenLiveSnapshotRef.current) {
+      hasSeenLiveSnapshotRef.current = true;
+      prevSniperReadyRef.current = isSniperReadyNow;
+      return;
+    }
+
     const wasReady = prevSniperReadyRef.current;
     prevSniperReadyRef.current = isSniperReadyNow;
 
@@ -2576,14 +2682,15 @@ export default function App() {
     if (!wasReady && isSniperReadyNow && isMarketLive && soundEnabled) {
       const now = Date.now();
       if (now - lastChimeAtRef.current >= 60_000) {
-        lastChimeAtRef.current = now;
-        playReadyChime();
+        void playReadyChime(true);
       }
     }
   }, [
     isSniperReadyNow,
     isMarketLive,
     soundEnabled,
+    snapshotSeq,
+    playReadyChime,
     effectiveRecommendedContract,
     sniperDecision.state,
     sniperDecision.direction,
@@ -2986,9 +3093,20 @@ export default function App() {
 
             <button
               type="button"
+              aria-pressed={soundEnabled}
+              aria-label={soundEnabled ? "Disable audio alerts" : "Enable audio alerts"}
               onClick={() => {
+                const next = !soundEnabled;
                 unlockAudioContext();
-                setSoundEnabled((prev) => !prev);
+                setSoundEnabled(next);
+                try {
+                  window.localStorage.setItem("oi_sound_enabled", String(next));
+                } catch {
+                  // Ignore storage access errors
+                }
+                if (next) {
+                  void playToggleConfirmChime();
+                }
               }}
               title="Toggle two-tone audio alert when SNIPER READY flips to YES during live market hours"
               style={{
