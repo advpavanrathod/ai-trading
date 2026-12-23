@@ -228,6 +228,7 @@ class TokenState:
     day_open_date: str | None = None
     peak_day_oi: float | None = None
     last_ws_tick_ts: float = 0.0
+    first_drop_ts: float = 0.0
 
     def record_day_open_oi(
         self,
@@ -693,46 +694,78 @@ class OiFeedEngine:
     ) -> bool:
         if state.history:
             latest = state.history[-1]
+            now_mono = time.monotonic()
             if snap.ts < latest.ts:
-                logger.debug(
-                    "Dropping out-of-order snapshot for %s %s: ts=%.2f < latest_ts=%.2f",
+                if state.first_drop_ts <= 0.0:
+                    state.first_drop_ts = now_mono
+                if (now_mono - state.first_drop_ts) < 30.0:
+                    logger.debug(
+                        "Dropping out-of-order snapshot for %s %s: ts=%.2f < latest_ts=%.2f",
+                        state.strike,
+                        state.option_type,
+                        snap.ts,
+                        latest.ts,
+                    )
+                    return False
+                logger.warning(
+                    "Recovering frozen token %s %s after %.1fs of out-of-order timestamps "
+                    "(new_ts=%.2f, old_latest_ts=%.2f).",
                     state.strike,
                     state.option_type,
+                    now_mono - state.first_drop_ts,
                     snap.ts,
                     latest.ts,
-                )
-                return False
-            snap_dt = datetime.fromtimestamp(snap.ts, tz=IST)
-            latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
-            if (
-                latest_dt.date() == snap_dt.date()
-                and latest_dt.time() < LIVE_START
-                and snap_dt.time() >= LIVE_START
-            ):
-                logger.info(
-                    "Resetting pre-09:15 cached history for %s %s on first live tick (ts=%.2f, vol=%.0f).",
-                    state.strike,
-                    state.option_type,
-                    snap.ts,
-                    snap.volume,
                 )
                 state.history.clear()
-            elif (
-                snap_dt.date() == latest_dt.date()
-                and latest.volume > 0.0
-                and snap.volume < latest.volume * 0.99
-            ):
-                logger.warning(
-                    "Dropping backward-volume snapshot for %s %s: "
-                    "vol=%.0f < 0.99 * latest=%.0f (ts=%.2f, latest_ts=%.2f)",
-                    state.strike,
-                    state.option_type,
-                    snap.volume,
-                    latest.volume,
-                    snap.ts,
-                    latest.ts,
-                )
-                return False
+                state.first_drop_ts = 0.0
+            else:
+                snap_dt = datetime.fromtimestamp(snap.ts, tz=IST)
+                latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
+                if (
+                    latest_dt.date() == snap_dt.date()
+                    and latest_dt.time() < LIVE_START
+                    and snap_dt.time() >= LIVE_START
+                ):
+                    logger.info(
+                        "Resetting pre-09:15 cached history for %s %s on first live tick (ts=%.2f, vol=%.0f).",
+                        state.strike,
+                        state.option_type,
+                        snap.ts,
+                        snap.volume,
+                    )
+                    state.history.clear()
+                    state.first_drop_ts = 0.0
+                elif (
+                    snap_dt.date() == latest_dt.date()
+                    and latest.volume > 0.0
+                    and snap.volume < latest.volume * 0.99
+                ):
+                    if state.first_drop_ts <= 0.0:
+                        state.first_drop_ts = now_mono
+                    if (now_mono - state.first_drop_ts) < 30.0:
+                        logger.warning(
+                            "Dropping backward-volume snapshot for %s %s: "
+                            "vol=%.0f < 0.99 * latest=%.0f (ts=%.2f, latest_ts=%.2f)",
+                            state.strike,
+                            state.option_type,
+                            snap.volume,
+                            latest.volume,
+                            snap.ts,
+                            latest.ts,
+                        )
+                        return False
+                    logger.warning(
+                        "Recovering frozen token %s %s after %.1fs of backward volume "
+                        "(new_vol=%.0f, old_latest_vol=%.0f).",
+                        state.strike,
+                        state.option_type,
+                        now_mono - state.first_drop_ts,
+                        snap.volume,
+                        latest.volume,
+                    )
+                    state.history.clear()
+                    state.first_drop_ts = 0.0
+        state.first_drop_ts = 0.0
         state.add(
             snap,
             settings.HISTORY_RETENTION_SECONDS,

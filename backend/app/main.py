@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,6 +16,7 @@ from .log_redaction import install_log_redaction
 from .websocket_manager import manager
 
 from .market_session import (
+    IST,
     get_market_session,
     get_market_session_label,
     get_market_session_description,
@@ -30,6 +33,12 @@ logging.basicConfig(
     level=settings.LOG_LEVEL,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+_log_dir = Path(__file__).resolve().parent.parent / "logs" / datetime.now(tz=IST).date().isoformat()
+_log_dir.mkdir(parents=True, exist_ok=True)
+_file_handler = logging.FileHandler(_log_dir / "app.log", encoding="utf-8")
+_file_handler.setLevel(logging.WARNING)
+_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+logging.getLogger("oi_app").addHandler(_file_handler)
 install_log_redaction(
     extra_secrets=(
         settings.API_KEY,
