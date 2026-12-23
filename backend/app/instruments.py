@@ -1,24 +1,101 @@
+from datetime import datetime
+import json
 import logging
+from pathlib import Path
 
 import requests
 
 from .config import settings
+from .market_session import IST
 
 logger = logging.getLogger("oi_app.instruments")
+
+CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
+
+
+def _strikes_cache_path(normalized_expiry: str) -> Path:
+    return CACHE_DIR / f"nifty_strikes_{normalized_expiry}.json"
+
+
+def _load_cached_strikes(cache_path: Path) -> tuple[str | None, dict]:
+    if not cache_path.exists():
+        return None, {}
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        raw_strikes = payload.get("strikes") if isinstance(payload, dict) else None
+        if not isinstance(raw_strikes, dict) or not raw_strikes:
+            return None, {}
+        strikes = {float(k): v for k, v in raw_strikes.items()}
+        cached_date = payload.get("date_ist")
+        return (str(cached_date) if cached_date else None), strikes
+    except Exception as exc:
+        logger.warning("Failed to read strikes cache %s: %s", cache_path, exc)
+        return None, {}
+
+
+def _save_cached_strikes(
+    cache_path: Path,
+    date_ist: str,
+    normalized_expiry: str,
+    strikes: dict,
+) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "date_ist": date_ist,
+            "expiry": normalized_expiry,
+            "strikes": {str(k): v for k, v in strikes.items()},
+        }
+        tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_path.replace(cache_path)
+    except Exception as exc:
+        logger.warning("Failed to save strikes cache %s: %s", cache_path, exc)
 
 
 def load_nifty_option_tokens(expiry_str: str) -> dict:
     """
     Download instrument master and return a mapping of option strikes -> tokens.
 
+    Uses a daily disk cache under backend/cache/nifty_strikes_{expiry}.json:
+    - If today's (IST) cache exists and is non-empty, returns it immediately.
+    - If the fresh download fails/times out and an earlier-day cache exists,
+      falls back to that cached mapping.
+
     Returns:
       { strike(float): {"CE": {"token": str, "lotsize": int},
                          "PE": {"token": str, "lotsize": int}} }
     """
     normalized_expiry = expiry_str.strip().upper()
-    resp = requests.get(settings.INSTRUMENT_MASTER_URL, timeout=15)
-    resp.raise_for_status()
-    data = resp.json()
+    today_ist = datetime.now(tz=IST).date().isoformat()
+    cache_path = _strikes_cache_path(normalized_expiry)
+    cached_date, cached_strikes = _load_cached_strikes(cache_path)
+
+    if cached_date == today_ist and cached_strikes:
+        logger.info(
+            "Loaded %d strikes for expiry=%s from daily cache (%s)",
+            len(cached_strikes),
+            normalized_expiry,
+            cache_path.name,
+        )
+        return cached_strikes
+
+    try:
+        resp = requests.get(settings.INSTRUMENT_MASTER_URL, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        if cached_strikes:
+            logger.warning(
+                "Instrument master download failed (%s); falling back to cached %d strikes "
+                "for expiry=%s from %s.",
+                exc,
+                len(cached_strikes),
+                normalized_expiry,
+                cached_date or "unknown date",
+            )
+            return cached_strikes
+        raise
 
     strikes = {}
     for inst in data:
@@ -33,8 +110,17 @@ def load_nifty_option_tokens(expiry_str: str) -> dict:
             }
 
     if not strikes:
+        if cached_strikes:
+            logger.warning(
+                "No NIFTY options parsed for expiry=%s; falling back to cached %d strikes from %s.",
+                normalized_expiry,
+                len(cached_strikes),
+                cached_date or "unknown date",
+            )
+            return cached_strikes
         raise ValueError(f"No NIFTY options found for expiry={normalized_expiry!r}.")
 
+    _save_cached_strikes(cache_path, today_ist, normalized_expiry, strikes)
     logger.info("Loaded %d strikes for expiry=%s", len(strikes), normalized_expiry)
     return strikes
 
