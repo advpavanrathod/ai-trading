@@ -2843,12 +2843,13 @@ class OiFeedEngine:
         if spot_rest_needed:
             try:
 
-                spot = (
-                    await loop.run_in_executor(
+                spot = await asyncio.wait_for(
+                    loop.run_in_executor(
                         None,
                         get_current_nifty_price,
                         self.smart_api,
-                    )
+                    ),
+                    timeout=4.0,
                 )
 
                 fresh_spot = float(spot)
@@ -3065,12 +3066,13 @@ class OiFeedEngine:
 
             try:
 
-                spot = (
-                    await loop.run_in_executor(
+                spot = await asyncio.wait_for(
+                    loop.run_in_executor(
                         None,
                         get_current_nifty_price,
                         self.smart_api,
-                    )
+                    ),
+                    timeout=4.0,
                 )
 
                 fresh_spot = float(spot)
@@ -3509,11 +3511,27 @@ class OiFeedEngine:
 
         await self._ensure_login()
 
-        self.strikes_map = (
-            load_nifty_option_tokens(
-                settings.EXPIRY_STR
+        try:
+            self.strikes_map = await asyncio.wait_for(
+                asyncio.to_thread(
+                    load_nifty_option_tokens,
+                    settings.EXPIRY_STR,
+                ),
+                timeout=20.0,
             )
-        )
+        except asyncio.TimeoutError:
+            logger.error(
+                "load_nifty_option_tokens timed out after 20.0s for expiry=%s; continuing startup with empty strikes_map.",
+                settings.EXPIRY_STR,
+            )
+            self.strikes_map = {}
+        except Exception as exc:
+            logger.error(
+                "Failed to load NIFTY option tokens for expiry=%s: %s",
+                settings.EXPIRY_STR,
+                exc,
+            )
+            self.strikes_map = {}
 
         await self._recompute_strikes(
             force=True
