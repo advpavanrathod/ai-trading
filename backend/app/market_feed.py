@@ -2653,6 +2653,39 @@ class OiFeedEngine:
     # START SMART WEBSOCKET
     # ========================================================
 
+    def _recreate_websocket(self) -> bool:
+        """
+        Safely close any existing SmartWebSocketV2 and replace it with a fresh
+        instance (resetting current_retry_attempt == 0) so reconnects never get
+        stuck on 'max retry attempts reached'.
+        """
+        old_ws = self.websocket
+        if old_ws is not None:
+            try:
+                old_ws.close_connection()
+            except Exception:
+                logger.warning(
+                    "Failed to close previous SmartWebSocketV2 during reconnect.",
+                    exc_info=True,
+                )
+
+        if self.smart_api is None:
+            self.websocket = None
+            return False
+
+        new_ws = SmartWebSocketV2(
+            self.smart_api.access_token,
+            settings.API_KEY,
+            settings.CLIENT_CODE,
+            self.smart_api.feed_token,
+        )
+        new_ws.on_data = self._handle_websocket_data
+        new_ws.on_open = self._on_websocket_open
+        new_ws.on_error = self._on_websocket_error
+        new_ws.on_close = self._on_websocket_close
+        self.websocket = new_ws
+        return True
+
     async def _start_websocket(self):
 
         if self.websocket is None:
@@ -3100,11 +3133,50 @@ class OiFeedEngine:
 
         except asyncio.TimeoutError:
 
-            logger.warning(
-                "getMarketData timed out after 4.0s; skipping REST option batch for this cycle."
-            )
+            with self._state_lock:
+                atm_tokens = (
+                    [
+                        t
+                        for t, s in self.token_states.items()
+                        if self.current_atm is not None
+                        and float(s.strike) == float(self.current_atm)
+                    ]
+                    if self.current_atm is not None
+                    else []
+                )
 
-            return
+            if not atm_tokens:
+                logger.warning(
+                    "getMarketData timed out after 4.0s; skipping REST option batch for this cycle."
+                )
+                return
+
+            logger.warning(
+                "getMarketData timed out after 4.0s; trying lightweight 2-token ATM fallback (%d tokens).",
+                len(atm_tokens),
+            )
+            try:
+                resp = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        lambda: self.smart_api.getMarketData(
+                            mode="FULL",
+                            exchangeTokens={"NFO": atm_tokens},
+                        ),
+                    ),
+                    timeout=3.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "ATM fallback getMarketData also timed out after 3.0s; skipping cycle."
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "ATM fallback getMarketData failed: %s",
+                    exc,
+                )
+                return
 
         except Exception as exc:
 
@@ -3336,7 +3408,7 @@ class OiFeedEngine:
                         "attempting reconnect (next backoff=%.1fs).",
                         self._ws_reconnect_backoff,
                     )
-                    if self.websocket is not None:
+                    if self._recreate_websocket():
                         await self._start_websocket()
                     else:
                         await self._ensure_login()
@@ -3365,27 +3437,7 @@ class OiFeedEngine:
                     self._ws_lag_started_mono = 0.0
                     self.websocket_connected = False
                     self._next_ws_reconnect_ts = now_mono + 30.0
-                    old_ws = self.websocket
-                    if old_ws is not None:
-                        try:
-                            old_ws.close_connection()
-                        except Exception:
-                            logger.warning(
-                                "Failed to close lagged SmartWebSocketV2 during forced reconnect.",
-                                exc_info=True,
-                            )
-                    if self.smart_api is not None:
-                        new_ws = SmartWebSocketV2(
-                            self.smart_api.access_token,
-                            settings.API_KEY,
-                            settings.CLIENT_CODE,
-                            self.smart_api.feed_token,
-                        )
-                        new_ws.on_data = self._handle_websocket_data
-                        new_ws.on_open = self._on_websocket_open
-                        new_ws.on_error = self._on_websocket_error
-                        new_ws.on_close = self._on_websocket_close
-                        self.websocket = new_ws
+                    if self._recreate_websocket():
                         await self._start_websocket()
                     else:
                         await self._ensure_login()
