@@ -2663,6 +2663,11 @@ class OiFeedEngine:
         if old_ws is not None:
             try:
                 old_ws.close_connection()
+            except AttributeError as exc:
+                logger.debug(
+                    "Previous SmartWebSocketV2 already closed during reconnect (%s).",
+                    exc,
+                )
             except Exception:
                 logger.warning(
                     "Failed to close previous SmartWebSocketV2 during reconnect.",
