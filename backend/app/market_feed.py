@@ -579,7 +579,9 @@ class OiFeedEngine:
         self._run_task: asyncio.Task | None = None
         self._backfill_task: asyncio.Task | None = None
         self._strikes_load_task: asyncio.Task | None = None
-        self._ws_reconnect_backoff = 2.0
+        self._ws_generation: int = 0
+        self._ws_instance = None
+        self._ws_reconnect_backoff = 10.0
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
@@ -2186,6 +2188,8 @@ class OiFeedEngine:
 
         Receives every live market-data tick.
         """
+        if not self._is_active_ws(ws):
+            return
 
         try:
 
@@ -2498,6 +2502,53 @@ class OiFeedEngine:
             )
 
 
+    def _is_active_ws(self, ws) -> bool:
+        current = self.websocket
+        if current is None:
+            return False
+        if ws is current:
+            return True
+        current_wsapp = getattr(current, "wsapp", None)
+        return current_wsapp is not None and ws is current_wsapp
+
+    def _retire_websocket(self, old_ws, context: str = "reconnect") -> None:
+        if old_ws is None:
+            return
+        noop = lambda *_args, **_kwargs: None
+        try:
+            old_ws.MAX_RETRY_ATTEMPT = 0
+            old_ws.max_retry_attempt = 0
+            old_ws.current_retry_attempt = 999
+            old_ws.RESUBSCRIBE_FLAG = False
+            old_ws.on_data = noop
+            old_ws.on_open = noop
+            old_ws.on_error = noop
+            old_ws.on_close = noop
+            wsapp = getattr(old_ws, "wsapp", None)
+            if wsapp is not None:
+                wsapp.on_open = None
+                wsapp.on_error = None
+                wsapp.on_close = None
+                wsapp.on_data = None
+                wsapp.on_ping = None
+                wsapp.on_pong = None
+        except Exception:
+            pass
+        try:
+            old_ws.close_connection()
+        except AttributeError as exc:
+            logger.debug(
+                "Previous SmartWebSocketV2 already closed during %s (%s).",
+                context,
+                exc,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to close previous SmartWebSocketV2 during %s.",
+                context,
+                exc_info=True,
+            )
+
     # ========================================================
     # WEBSOCKET OPEN
     # ========================================================
@@ -2506,9 +2557,11 @@ class OiFeedEngine:
         self,
         ws,
     ):
+        if not self._is_active_ws(ws):
+            return
 
         self.websocket_connected = True
-        self._ws_reconnect_backoff = 2.0
+        self._ws_reconnect_backoff = 10.0
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
@@ -2529,8 +2582,18 @@ class OiFeedEngine:
         ws,
         error,
     ):
+        if ws is not None and not isinstance(ws, str) and not self._is_active_ws(ws):
+            return
 
         self.websocket_connected = False
+
+        err_text = str(error).lower()
+        if "429" in err_text or "connection limit" in err_text:
+            self._ws_reconnect_backoff = max(self._ws_reconnect_backoff, 30.0)
+            self._next_ws_reconnect_ts = max(
+                self._next_ws_reconnect_ts,
+                time.monotonic() + 30.0,
+            )
 
         logger.error(
             "SmartWebSocketV2 error: %s",
@@ -2545,7 +2608,10 @@ class OiFeedEngine:
     def _on_websocket_close(
         self,
         ws,
+        *_args,
     ):
+        if not self._is_active_ws(ws):
+            return
 
         self.websocket_connected = False
 
@@ -2656,27 +2722,16 @@ class OiFeedEngine:
 
     def _recreate_websocket(self) -> bool:
         """
-        Safely close any existing SmartWebSocketV2 and replace it with a fresh
-        instance (resetting current_retry_attempt == 0) so reconnects never get
-        stuck on 'max retry attempts reached'.
+        Safely retire any existing SmartWebSocketV2 and replace it with a fresh
+        instance (auto-retry disabled so OiFeedEngine owns reconnects cleanly).
         """
+        self._ws_generation += 1
         old_ws = self.websocket
-        if old_ws is not None:
-            try:
-                old_ws.close_connection()
-            except AttributeError as exc:
-                logger.debug(
-                    "Previous SmartWebSocketV2 already closed during reconnect (%s).",
-                    exc,
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to close previous SmartWebSocketV2 during reconnect.",
-                    exc_info=True,
-                )
+        self._retire_websocket(old_ws, context="reconnect")
 
         if self.smart_api is None:
             self.websocket = None
+            self._ws_instance = None
             return False
 
         new_ws = SmartWebSocketV2(
@@ -2684,12 +2739,14 @@ class OiFeedEngine:
             settings.API_KEY,
             settings.CLIENT_CODE,
             self.smart_api.feed_token,
+            max_retry_attempt=0,
         )
         new_ws.on_data = self._handle_websocket_data
         new_ws.on_open = self._on_websocket_open
         new_ws.on_error = self._on_websocket_error
         new_ws.on_close = self._on_websocket_close
         self.websocket = new_ws
+        self._ws_instance = new_ws
         return True
 
     async def _start_websocket(self):
@@ -2705,20 +2762,24 @@ class OiFeedEngine:
         self.websocket_loop = loop
 
         ws = self.websocket
+        gen = self._ws_generation
 
         def connect_websocket():
 
             try:
+                if gen != self._ws_generation or ws is not self.websocket:
+                    return
 
                 logger.info(
-                    "STARTING SmartWebSocketV2.connect()"
+                    "STARTING SmartWebSocketV2.connect() (gen=%d)",
+                    gen,
                 )
 
                 ws.connect()
 
             except Exception:
-
-                self.websocket_connected = False
+                if gen == self._ws_generation and ws is self.websocket:
+                    self.websocket_connected = False
 
                 logger.exception(
                     "SmartWebSocketV2 connection failed."
@@ -2758,16 +2819,9 @@ class OiFeedEngine:
             "Broker authentication completed."
         )
 
-        # Cleanly close any previous SmartWebSocketV2 before replacing it.
-        old_ws = self.websocket
-        if old_ws is not None:
-            try:
-                old_ws.close_connection()
-            except Exception:
-                logger.warning(
-                    "Failed to close previous SmartWebSocketV2 during re-login.",
-                    exc_info=True,
-                )
+        # Cleanly retire any previous SmartWebSocketV2 before replacing it.
+        self._ws_generation += 1
+        self._retire_websocket(self.websocket, context="re-login")
 
         # ----------------------------------------------------
         # CREATE SMART WEBSOCKET V2
@@ -2779,8 +2833,10 @@ class OiFeedEngine:
                 settings.API_KEY,
                 settings.CLIENT_CODE,
                 self.smart_api.feed_token,
+                max_retry_attempt=0,
             )
         )
+        self._ws_instance = self.websocket
 
         self.websocket_connected = False
 
@@ -3401,7 +3457,7 @@ class OiFeedEngine:
                 await self._ensure_login()
 
             # ------------------------------------------------
-            # Automatic WebSocket reconnect with backoff (2s -> 30s)
+            # Automatic WebSocket reconnect with backoff (10s -> 30s)
             # ------------------------------------------------
 
             if (
@@ -3411,9 +3467,9 @@ class OiFeedEngine:
             ):
                 now_reconnect = time.monotonic()
                 if now_reconnect >= self._next_ws_reconnect_ts:
-                    backoff = self._ws_reconnect_backoff
+                    backoff = max(10.0, self._ws_reconnect_backoff)
                     self._next_ws_reconnect_ts = now_reconnect + backoff
-                    self._ws_reconnect_backoff = min(30.0, backoff * 2.0)
+                    self._ws_reconnect_backoff = min(30.0, max(10.0, backoff * 1.5))
                     logger.warning(
                         "SmartWebSocketV2 disconnected during market session; "
                         "attempting reconnect (next backoff=%.1fs).",
