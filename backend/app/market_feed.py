@@ -229,6 +229,9 @@ class TokenState:
     peak_day_oi: float | None = None
     last_ws_tick_ts: float = 0.0
     first_drop_ts: float = 0.0
+    last_volume_source: str = ""
+    last_vol_warn_ts: float = 0.0
+    last_ts_lag_warn_ts: float = 0.0
 
     def record_day_open_oi(
         self,
@@ -577,6 +580,8 @@ class OiFeedEngine:
         self._backfill_task: asyncio.Task | None = None
         self._ws_reconnect_backoff = 2.0
         self._next_ws_reconnect_ts = 0.0
+        self._ws_lag_started_mono = 0.0
+        self._last_fresh_ws_mono = 0.0
 
         # ----------------------------------------------------
         # DIAGNOSTICS
@@ -691,7 +696,9 @@ class OiFeedEngine:
         self,
         state: TokenState,
         snap: Snapshot,
+        source: str = "unknown",
     ) -> bool:
+        effective_source = source
         if state.history:
             latest = state.history[-1]
             now_mono = time.monotonic()
@@ -700,18 +707,20 @@ class OiFeedEngine:
                     state.first_drop_ts = now_mono
                 if (now_mono - state.first_drop_ts) < 30.0:
                     logger.debug(
-                        "Dropping out-of-order snapshot for %s %s: ts=%.2f < latest_ts=%.2f",
+                        "Dropping out-of-order snapshot for %s %s (source=%s): ts=%.2f < latest_ts=%.2f",
                         state.strike,
                         state.option_type,
+                        source,
                         snap.ts,
                         latest.ts,
                     )
                     return False
                 logger.warning(
-                    "Recovering frozen token %s %s after %.1fs of out-of-order timestamps "
+                    "Recovering frozen token %s %s (source=%s) after %.1fs of out-of-order timestamps "
                     "(new_ts=%.2f, old_latest_ts=%.2f).",
                     state.strike,
                     state.option_type,
+                    source,
                     now_mono - state.first_drop_ts,
                     snap.ts,
                     latest.ts,
@@ -740,32 +749,58 @@ class OiFeedEngine:
                     and latest.volume > 0.0
                     and snap.volume < latest.volume * 0.99
                 ):
-                    if state.first_drop_ts <= 0.0:
-                        state.first_drop_ts = now_mono
-                    if (now_mono - state.first_drop_ts) < 30.0:
+                    if source == "ws" and state.last_volume_source == "rest":
+                        if (now_mono - state.last_vol_warn_ts) >= 60.0:
+                            state.last_vol_warn_ts = now_mono
+                            logger.warning(
+                                "Clamping backward WS volume for %s %s (source=%s): "
+                                "ws_vol=%.0f < 0.99 * rest_latest=%.0f (clamped to %.0f; ts=%.2f, latest_ts=%.2f)",
+                                state.strike,
+                                state.option_type,
+                                source,
+                                snap.volume,
+                                latest.volume,
+                                latest.volume,
+                                snap.ts,
+                                latest.ts,
+                            )
+                        snap = Snapshot(
+                            ts=snap.ts,
+                            ltp=snap.ltp,
+                            oi=snap.oi,
+                            volume=latest.volume,
+                        )
+                        effective_source = "rest"
+                    else:
+                        if state.first_drop_ts <= 0.0:
+                            state.first_drop_ts = now_mono
+                        if (now_mono - state.first_drop_ts) < 30.0:
+                            logger.warning(
+                                "Dropping backward-volume snapshot for %s %s (source=%s): "
+                                "vol=%.0f < 0.99 * latest=%.0f (ts=%.2f, latest_ts=%.2f)",
+                                state.strike,
+                                state.option_type,
+                                source,
+                                snap.volume,
+                                latest.volume,
+                                snap.ts,
+                                latest.ts,
+                            )
+                            return False
                         logger.warning(
-                            "Dropping backward-volume snapshot for %s %s: "
-                            "vol=%.0f < 0.99 * latest=%.0f (ts=%.2f, latest_ts=%.2f)",
+                            "Recovering frozen token %s %s (source=%s) after %.1fs of backward volume "
+                            "(new_vol=%.0f, old_latest_vol=%.0f).",
                             state.strike,
                             state.option_type,
+                            source,
+                            now_mono - state.first_drop_ts,
                             snap.volume,
                             latest.volume,
-                            snap.ts,
-                            latest.ts,
                         )
-                        return False
-                    logger.warning(
-                        "Recovering frozen token %s %s after %.1fs of backward volume "
-                        "(new_vol=%.0f, old_latest_vol=%.0f).",
-                        state.strike,
-                        state.option_type,
-                        now_mono - state.first_drop_ts,
-                        snap.volume,
-                        latest.volume,
-                    )
-                    state.history.clear()
-                    state.first_drop_ts = 0.0
+                        state.history.clear()
+                        state.first_drop_ts = 0.0
         state.first_drop_ts = 0.0
+        state.last_volume_source = effective_source
         state.add(
             snap,
             settings.HISTORY_RETENTION_SECONDS,
@@ -2380,8 +2415,25 @@ class OiFeedEngine:
                         / 1000.0
                     )
                     now_wall = time.time()
-                    if not math.isfinite(timestamp) or timestamp <= 0.0 or abs(now_wall - timestamp) > 60.0:
+                    if not math.isfinite(timestamp) or timestamp <= 0.0:
                         timestamp = now_wall
+                    elif abs(now_wall - timestamp) > 60.0:
+                        now_mono = time.monotonic()
+                        if self._ws_lag_started_mono <= 0.0:
+                            self._ws_lag_started_mono = now_mono
+                        if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
+                            state.last_ts_lag_warn_ts = now_mono
+                            logger.warning(
+                                "Dropping lagged WS tick for %s %s (token=%s): "
+                                "ws_ts=%.2f wall=%.2f delta=%.1fs.",
+                                state.strike,
+                                state.option_type,
+                                token,
+                                timestamp,
+                                now_wall,
+                                now_wall - timestamp,
+                            )
+                        return
                 except (
                     TypeError,
                     ValueError,
@@ -2405,6 +2457,7 @@ class OiFeedEngine:
                         oi=oi,
                         volume=volume,
                     ),
+                    source="ws",
                 )
 
                 if not accepted:
@@ -2414,6 +2467,8 @@ class OiFeedEngine:
                 ws_now = time.time()
                 state.last_ws_tick_ts = ws_now
                 self.last_ws_option_tick_ts = ws_now
+                self._ws_lag_started_mono = 0.0
+                self._last_fresh_ws_mono = time.monotonic()
                 self.option_tick_count += 1
                 opt_tick_num = self.option_tick_count
 
@@ -2454,6 +2509,8 @@ class OiFeedEngine:
         self.websocket_connected = True
         self._ws_reconnect_backoff = 2.0
         self._next_ws_reconnect_ts = 0.0
+        self._ws_lag_started_mono = 0.0
+        self._last_fresh_ws_mono = 0.0
 
         logger.info(
             "NFO/NSE SmartWebSocketV2 connected."
@@ -3028,8 +3085,8 @@ class OiFeedEngine:
 
         try:
 
-            resp = (
-                await loop.run_in_executor(
+            resp = await asyncio.wait_for(
+                loop.run_in_executor(
                     None,
                     lambda: self.smart_api.getMarketData(
                         mode="FULL",
@@ -3037,8 +3094,17 @@ class OiFeedEngine:
                             "NFO": tokens
                         },
                     ),
-                )
+                ),
+                timeout=4.0,
             )
+
+        except asyncio.TimeoutError:
+
+            logger.warning(
+                "getMarketData timed out after 4.0s; skipping REST option batch for this cycle."
+            )
+
+            return
 
         except Exception as exc:
 
@@ -3167,6 +3233,7 @@ class OiFeedEngine:
                         oi=oi,
                         volume=volume,
                     ),
+                    source="rest",
                 )
 
         with self._state_lock:
@@ -3270,6 +3337,55 @@ class OiFeedEngine:
                         self._ws_reconnect_backoff,
                     )
                     if self.websocket is not None:
+                        await self._start_websocket()
+                    else:
+                        await self._ensure_login()
+            elif (
+                self.websocket_connected
+                and not self._stop.is_set()
+                and not is_market_closed()
+                and self._ws_lag_started_mono > 0.0
+            ):
+                now_mono = time.monotonic()
+                lag_duration = now_mono - self._ws_lag_started_mono
+                since_fresh = (
+                    now_mono - self._last_fresh_ws_mono
+                    if self._last_fresh_ws_mono > 0.0
+                    else lag_duration
+                )
+                if (
+                    lag_duration >= 25.0
+                    and since_fresh >= 25.0
+                    and now_mono >= self._next_ws_reconnect_ts
+                ):
+                    logger.warning(
+                        "WebSocket ticks lagged >60s for %.1fs with no fresh tick; forcing reconnect.",
+                        lag_duration,
+                    )
+                    self._ws_lag_started_mono = 0.0
+                    self.websocket_connected = False
+                    self._next_ws_reconnect_ts = now_mono + 30.0
+                    old_ws = self.websocket
+                    if old_ws is not None:
+                        try:
+                            old_ws.close_connection()
+                        except Exception:
+                            logger.warning(
+                                "Failed to close lagged SmartWebSocketV2 during forced reconnect.",
+                                exc_info=True,
+                            )
+                    if self.smart_api is not None:
+                        new_ws = SmartWebSocketV2(
+                            self.smart_api.access_token,
+                            settings.API_KEY,
+                            settings.CLIENT_CODE,
+                            self.smart_api.feed_token,
+                        )
+                        new_ws.on_data = self._handle_websocket_data
+                        new_ws.on_open = self._on_websocket_open
+                        new_ws.on_error = self._on_websocket_error
+                        new_ws.on_close = self._on_websocket_close
+                        self.websocket = new_ws
                         await self._start_websocket()
                     else:
                         await self._ensure_login()
