@@ -589,7 +589,6 @@ class OiFeedEngine:
         self._strikes_load_task: asyncio.Task | None = None
         self._next_strikes_load_ts: float = 0.0
         self._ws_generation: int = 0
-        self._ws_instance = None
         self._ws_reconnect_backoff = 10.0
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
@@ -2789,7 +2788,6 @@ class OiFeedEngine:
 
         if self.smart_api is None:
             self.websocket = None
-            self._ws_instance = None
             return False
 
         new_ws = SmartWebSocketV2(
@@ -2804,7 +2802,6 @@ class OiFeedEngine:
         new_ws.on_error = self._on_websocket_error
         new_ws.on_close = self._on_websocket_close
         self.websocket = new_ws
-        self._ws_instance = new_ws
         return True
 
     async def _start_websocket(self):
@@ -2894,7 +2891,6 @@ class OiFeedEngine:
                 max_retry_attempt=0,
             )
         )
-        self._ws_instance = self.websocket
 
         self.websocket_connected = False
 

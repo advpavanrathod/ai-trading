@@ -39,6 +39,8 @@ function wsDebugWarn(...args: unknown[]) {
 }
 
 const RECONNECT_DELAY_MS = 2000;
+const WS_IDLE_CHECK_INTERVAL_MS = 10_000;
+const WS_IDLE_TIMEOUT_MS = 45_000;
 const MAX_PRICE_HISTORY = 1200;
 
 /**
@@ -130,7 +132,7 @@ function normalizeSpotHistory(
   );
 }
 
-export function useOiSocket() {
+export function useOiSocket(isMarketLive = false) {
   const [rows, setRows] =
     useState<OiRow[]>([]);
 
@@ -290,6 +292,7 @@ export function useOiSocket() {
         }
 
         setStatus("open");
+        lastReceivedAtMsRef.current = Date.now();
         lastHistorySignatureRef.current = "";
 
         wsDebugLog(
@@ -902,6 +905,41 @@ export function useOiSocket() {
       }
     };
   }, []);
+
+  // ============================================================
+  // CLIENT-SIDE WS IDLE WATCHDOG
+  // ============================================================
+
+  useEffect(() => {
+    if (status !== "open" || !isMarketLive) {
+      return;
+    }
+
+    const watchedSinceMs = Date.now();
+
+    const intervalId = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      const referenceMs = Math.max(
+        lastReceivedAtMsRef.current,
+        watchedSinceMs
+      );
+      const idleMs = Date.now() - referenceMs;
+      if (idleMs >= WS_IDLE_TIMEOUT_MS) {
+        console.warn(
+          `[OI WS] Idle watchdog: no message for ${Math.round(idleMs / 1000)}s during live market hours; forcing reconnect.`
+        );
+        ws.close();
+      }
+    }, WS_IDLE_CHECK_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [status, isMarketLive]);
 
   // ============================================================
   // RETURN

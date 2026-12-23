@@ -195,6 +195,93 @@ const MARKET_SESSION_COLORS: Record<
 export default function App() {
 
   // ==========================================================
+  // MARKET SESSION STATE
+  // ==========================================================
+
+  const [
+    marketSession,
+    setMarketSession,
+  ] = useState<MarketSessionInfo | null>(
+    null
+  );
+
+  // ==========================================================
+  // MARKET SESSION API
+  //
+  // IMPORTANT:
+  //
+  // WebSocket "open" means:
+  //     Feed connection is open.
+  //
+  // Market session "LIVE" means:
+  //     NSE market is actually live.
+  //
+  // These are intentionally kept separate.
+  // ==========================================================
+
+  useEffect(() => {
+
+    let cancelled = false;
+
+    const fetchMarketSession =
+      async () => {
+
+        try {
+
+          const response =
+            await fetch(
+              `${API_BASE_URL}/api/session`
+            );
+
+          if (!response.ok) {
+            throw new Error(
+              `Session request failed: ${response.status}`
+            );
+          }
+
+          const data =
+            (await response.json()) as MarketSessionInfo;
+
+          if (!cancelled) {
+            setMarketSession(data);
+          }
+
+        } catch (error) {
+
+          console.error(
+            "Failed to fetch market session:",
+            error
+          );
+
+        }
+      };
+
+
+    // Initial session check
+    fetchMarketSession();
+
+
+    // Refresh every 30 seconds
+    const timer =
+      window.setInterval(
+        fetchMarketSession,
+        30_000
+      );
+
+
+    return () => {
+
+      cancelled = true;
+
+      window.clearInterval(
+        timer
+      );
+
+    };
+
+  }, []);
+
+  // ==========================================================
   // OI WEBSOCKET DATA
   // ==========================================================
 
@@ -213,7 +300,7 @@ export default function App() {
     lastReceivedAtSec,
     snapshotSeq,
     status,
-  } = useOiSocket();
+  } = useOiSocket(Boolean(marketSession?.isLive));
 
   // Advance engine recalculation epoch on full snapshot updates
   // or at most once every 500ms so 40ms `tick` frames only update
@@ -406,95 +493,6 @@ export default function App() {
       // Ignore browser autoplay / Web Audio errors safely
     }
   };
-
-  // ==========================================================
-  // MARKET SESSION STATE
-  // ==========================================================
-
-  const [
-    marketSession,
-    setMarketSession,
-  ] = useState<MarketSessionInfo | null>(
-    null
-  );
-
-
-  // ==========================================================
-  // MARKET SESSION API
-  //
-  // IMPORTANT:
-  //
-  // WebSocket "open" means:
-  //     Feed connection is open.
-  //
-  // Market session "LIVE" means:
-  //     NSE market is actually live.
-  //
-  // These are intentionally kept separate.
-  // ==========================================================
-
-  useEffect(() => {
-
-    let cancelled = false;
-
-    const fetchMarketSession =
-      async () => {
-
-        try {
-
-          const response =
-            await fetch(
-              `${API_BASE_URL}/api/session`
-            );
-
-          if (!response.ok) {
-            throw new Error(
-              `Session request failed: ${response.status}`
-            );
-          }
-
-          const data =
-            (await response.json()) as MarketSessionInfo;
-
-          if (!cancelled) {
-            setMarketSession(data);
-          }
-
-        } catch (error) {
-
-          console.error(
-            "Failed to fetch market session:",
-            error
-          );
-
-        }
-      };
-
-
-    // Initial session check
-    fetchMarketSession();
-
-
-    // Refresh every 30 seconds
-    const timer =
-      window.setInterval(
-        fetchMarketSession,
-        30_000
-      );
-
-
-    return () => {
-
-      cancelled = true;
-
-      window.clearInterval(
-        timer
-      );
-
-    };
-
-  }, []);
-
 
   // ==========================================================
   // NIFTY SPOT PRICE DIRECTION
@@ -2550,9 +2548,19 @@ export default function App() {
               key_takeaway: effectiveRecommendedContract.key_takeaway?.label ?? "",
             }),
           })
-            .then(() => fetchTodayJournal())
-            .catch(() => {
-              // Ignore transient journal POST failures without breaking UI
+            .then(async (resp) => {
+              if (!resp.ok) {
+                const body = await resp.text().catch(() => "");
+                console.warn(
+                  `[JOURNAL] POST /api/journal failed (HTTP ${resp.status}):`,
+                  body || resp.statusText
+                );
+                return;
+              }
+              await fetchTodayJournal();
+            })
+            .catch((err) => {
+              console.warn("[JOURNAL] POST /api/journal error:", err);
             });
         } else {
           void fetchTodayJournal();
