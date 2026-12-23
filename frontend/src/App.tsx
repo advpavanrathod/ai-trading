@@ -205,6 +205,12 @@ export default function App() {
     null
   );
 
+  const isMarketClosedOrPost =
+    Boolean(marketSession?.isClosed) ||
+    marketSession?.session === "CLOSED" ||
+    marketSession?.session === "POST_MARKET";
+  const isPreOpen = marketSession?.session === "PRE_OPEN";
+
   // ==========================================================
   // MARKET SESSION API
   //
@@ -1289,7 +1295,7 @@ export default function App() {
     }
   );
   useEffect(() => {
-    if (dataFreshness.status !== "STALE") return;
+    if (isMarketClosedOrPost || isPreOpen || dataFreshness.status !== "STALE") return;
     const nowSec = Date.now() / 1000;
     console.warn("[DATA FRESHNESS] STALE", {
       clientTimeSec: currentEvalTime,
@@ -1316,6 +1322,8 @@ export default function App() {
     effectiveSpotTimestampSec,
     spotTimestamp,
     latestSpotTimestampSec,
+    isMarketClosedOrPost,
+    isPreOpen,
   ]);
 
   // ==========================================================
@@ -1686,7 +1694,7 @@ export default function App() {
   const hasHardInvalidation =
     !dataFreshness.isActionable ||
     !sniperDataReady ||
-    (marketSession !== null && marketSession.session === "CLOSED") ||
+    isMarketClosedOrPost ||
     priceAction.cooldownRemainingSeconds > 0 ||
     (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
 
@@ -2359,11 +2367,6 @@ export default function App() {
   const isSniperReadyNow =
     Boolean(sniperDecision.triggerReady) || sniperDecision.state === "TRADE_READY";
   const isMarketLive = Boolean(marketSession?.isLive);
-  const isMarketClosedOrPost =
-    Boolean(marketSession?.isClosed) ||
-    marketSession?.session === "CLOSED" ||
-    marketSession?.session === "POST_MARKET";
-  const isPreOpen = marketSession?.session === "PRE_OPEN";
   const isFeedStale =
     !isMarketClosedOrPost && lastReceivedAtSec !== null && !dataFreshness.isActionable;
   const effectiveBackendBias =
@@ -3017,6 +3020,8 @@ export default function App() {
             >
               <button
                 type="button"
+                aria-pressed={focusMode}
+                title="Focus Mode — streamlined execution view with compact option chain"
                 onClick={() => {
                   unlockAudioContext();
                   setFocusMode(true);
@@ -3037,6 +3042,8 @@ export default function App() {
 
               <button
                 type="button"
+                aria-pressed={!focusMode}
+                title="Diagnostics Mode — full 14-column chain, ATR thresholds, agreement legs, and debug panels"
                 onClick={() => {
                   unlockAudioContext();
                   setFocusMode(false);
@@ -3225,7 +3232,7 @@ export default function App() {
           MARKET SESSION & COMPACT META STRIP
       ===================================================== */}
 
-      {marketSession && (marketSession.isClosed || !focusMode) && (
+      {marketSession && (isMarketClosedOrPost || isPreOpen || !focusMode) && (
 
         <div
           style={{
@@ -3895,6 +3902,7 @@ export default function App() {
             websocketConnected={status === "open"}
             lastMarketTimestamp={lastReceivedAtSec ?? lastUpdate}
             backendTimestamp={lastUpdate}
+            marketClosed={isMarketClosedOrPost || isPreOpen}
           />
 
           <OverallNiftyBias

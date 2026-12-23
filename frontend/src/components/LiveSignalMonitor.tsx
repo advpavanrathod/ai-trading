@@ -40,6 +40,8 @@ export interface LiveSignalMonitorProps {
    */
   backendTimestamp?: number | null;
 
+  marketClosed?: boolean;
+
   className?: string;
 }
 
@@ -349,6 +351,7 @@ function getRVOLMetric(
 function calculateLifecycle(args: {
   connected: boolean;
   stale: boolean;
+  marketClosed?: boolean;
   direction: LiveSignalDirection;
   score: number | null;
   confidence: number | null;
@@ -359,6 +362,7 @@ function calculateLifecycle(args: {
   const {
     connected,
     stale,
+    marketClosed = false,
     direction,
     score,
     confidence,
@@ -366,6 +370,10 @@ function calculateLifecycle(args: {
     threeM,
     oneM,
   } = args;
+
+  if (marketClosed) {
+    return "WAITING";
+  }
 
   if (!connected || stale) {
     return "STALE";
@@ -547,6 +555,7 @@ export default function LiveSignalMonitor({
   websocketConnected = false,
   lastMarketTimestamp,
   backendTimestamp,
+  marketClosed = false,
   className,
 }: LiveSignalMonitorProps) {
   const [, setClock] = useState(Date.now());
@@ -641,11 +650,13 @@ export default function LiveSignalMonitor({
       : null;
 
   const stale =
-    !websocketConnected ||
-    (freshnessSeconds !== null &&
-      freshnessSeconds > 15);
+    !marketClosed &&
+    (!websocketConnected ||
+      (freshnessSeconds !== null &&
+        freshnessSeconds > 15));
 
   const frozen =
+    !marketClosed &&
     lastFrontendChange !== null &&
     Date.now() - lastFrontendChange > 15_000 &&
     spotPrice !== null &&
@@ -730,6 +741,7 @@ export default function LiveSignalMonitor({
   const lifecycle = calculateLifecycle({
     connected: websocketConnected,
     stale,
+    marketClosed,
     direction,
     score,
     confidence,
@@ -787,12 +799,14 @@ export default function LiveSignalMonitor({
           : "bad";
 
   const freshnessStatus =
-    stale || frozen
-      ? "bad"
-      : freshnessSeconds !== null &&
-          freshnessSeconds > 7
-        ? "warning"
-        : "good";
+    marketClosed
+      ? "neutral"
+      : stale || frozen
+        ? "bad"
+        : freshnessSeconds !== null &&
+            freshnessSeconds > 7
+          ? "warning"
+          : "good";
 
   const spotChange =
     spotPrice != null &&
@@ -801,8 +815,10 @@ export default function LiveSignalMonitor({
         : null;
 
   const statusMessage =
-    stale
-      ? "LIVE DATA STALE — DO NOT TRUST ENTRY"
+    marketClosed
+      ? "MARKET CLOSED — LIVE FEED PAUSED"
+      : stale
+        ? "LIVE DATA STALE — DO NOT TRUST ENTRY"
       : frozen
         ? "PRICE FEED APPEARS FROZEN"
         : lifecycle === "TRIGGERED"
@@ -884,20 +900,24 @@ export default function LiveSignalMonitor({
               alignItems: "center",
               gap: 5,
               fontSize: 11,
-              color: freshnessStatus === "good"
-                ? COLORS.green
-                : COLORS.red,
+              color: marketClosed
+                ? COLORS.muted
+                : freshnessStatus === "good"
+                  ? COLORS.green
+                  : COLORS.red,
             }}
           >
             <span>
-              {websocketConnected ? "●" : "○"}
+              {marketClosed ? "●" : websocketConnected ? "●" : "○"}
             </span>
 
-            {websocketConnected
-              ? stale
-                ? "STALE"
-                : "LIVE"
-              : "DISCONNECTED"}
+            {marketClosed
+              ? "PAUSED"
+              : websocketConnected
+                ? stale
+                  ? "STALE"
+                  : "LIVE"
+                : "DISCONNECTED"}
           </span>
         </div>
       </div>
@@ -1302,7 +1322,7 @@ export default function LiveSignalMonitor({
         >
           <Gate
             label="LIVE FEED"
-            pass={!stale && websocketConnected}
+            pass={!marketClosed && !stale && websocketConnected}
           />
 
           <Gate
