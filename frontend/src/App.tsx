@@ -2361,7 +2361,13 @@ export default function App() {
   const isSniperReadyNow =
     Boolean(sniperDecision.triggerReady) || sniperDecision.state === "TRADE_READY";
   const isMarketLive = Boolean(marketSession?.isLive);
-  const isFeedStale = lastReceivedAtSec !== null && !dataFreshness.isActionable;
+  const isMarketClosedOrPost =
+    Boolean(marketSession?.isClosed) ||
+    marketSession?.session === "CLOSED" ||
+    marketSession?.session === "POST_MARKET";
+  const isPreOpen = marketSession?.session === "PRE_OPEN";
+  const isFeedStale =
+    !isMarketClosedOrPost && lastReceivedAtSec !== null && !dataFreshness.isActionable;
   const effectiveBackendBias =
     dualVwapConfirmation?.effectiveBias ??
     marketSignal?.dualVwapConfirmation?.effectiveBias ??
@@ -2370,6 +2376,7 @@ export default function App() {
     !dataFreshness.isActionable ||
     status !== "open" ||
     marketSession?.isClosed ||
+    isPreOpen ||
     effectiveBackendBias === "NEUTRAL"
       ? null
       : recommendedContract;
@@ -2395,7 +2402,8 @@ export default function App() {
     const hardClear =
       !dataFreshness.isActionable ||
       status !== "open" ||
-      Boolean(marketSession?.isClosed);
+      Boolean(marketSession?.isClosed) ||
+      isPreOpen;
 
     if (hardClear) {
       neutralContractGraceRef.current = {
@@ -2487,6 +2495,7 @@ export default function App() {
     dataFreshness.isActionable,
     status,
     marketSession?.isClosed,
+    isPreOpen,
   ]);
 
   const isReversalCooldownActive = priceAction.cooldownRemainingSeconds > 0;
@@ -2712,7 +2721,7 @@ export default function App() {
                 }}
               >
                 {marketSession?.isClosed
-                  ? "MARKET CLOSED"
+                  ? "CLOSED"
                   : marketSession?.isLive
                     ? "LIVE"
                     : `${marketSessionSymbol} ${marketSession?.label ?? "CHECKING"}`}
@@ -2834,8 +2843,7 @@ export default function App() {
                 </span>
               ) : contractConflictsWithDecision && effectiveRecommendedContract ? (
                 <span style={{ color: "#f59f00", fontWeight: 700 }}>
-                  {effectiveRecommendedContract.symbol} · PENDING
-                  {isReversalCooldownActive ? " (Cooldown)" : ""}
+                  {effectiveRecommendedContract.symbol} · PEND{isReversalCooldownActive ? " (CD)" : ""}
                 </span>
               ) : effectiveRecommendedContract ? (
                 <>
@@ -2858,7 +2866,9 @@ export default function App() {
                   </span>
                 </>
               ) : (
-                <span style={{ color: "#868e96" }}>Contract: Awaiting bias</span>
+                <span style={{ color: "#868e96" }}>
+                  {isPreOpen ? "Pre-open (09:15 IST)" : "Contract: Awaiting bias"}
+                </span>
               )}
             </div>
 
@@ -2878,7 +2888,7 @@ export default function App() {
                 border: `1px solid ${straddleTone.border}`,
               }}
             >
-              <span>Straddle: {effectiveStraddleMonitor?.straddleState ?? "WARMING_UP"}</span>
+              <span>Strad: {effectiveStraddleMonitor?.straddleState ?? "WARM"}</span>
               {effectiveStraddleMonitor?.netChange !== null &&
               effectiveStraddleMonitor?.netChange !== undefined &&
               effectiveStraddleMonitor?.pctChange !== null &&
@@ -2960,7 +2970,7 @@ export default function App() {
                 border: `1px solid ${journalOpen ? "#3b82f6" : "#334155"}`,
               }}
             >
-              📋 Signals ({journalEntries.length})
+              📋 Sig ({journalEntries.length})
             </button>
 
             <button
@@ -2983,7 +2993,7 @@ export default function App() {
                 border: `1px solid ${soundEnabled ? "rgba(59, 130, 246, 0.55)" : "#334155"}`,
               }}
             >
-              {soundEnabled ? "🔔 Sound: ON" : "🔇 Sound: OFF"}
+              {soundEnabled ? "🔔 ON" : "🔇 OFF"}
             </button>
 
             <div
@@ -3014,7 +3024,7 @@ export default function App() {
                   color: focusMode ? "#e2e8f0" : "#94a3b8",
                 }}
               >
-                Focus Mode
+                Focus
               </button>
 
               <button
@@ -3283,7 +3293,7 @@ export default function App() {
         optionPlan={sniperOptionExecutionPlan}
         recommendedContract={effectiveRecommendedContract}
         optionRows={rows}
-        marketClosed={Boolean(marketSession?.isClosed)}
+        marketClosed={isMarketClosedOrPost}
         focusMode={focusMode}
       />
 
@@ -3809,7 +3819,7 @@ export default function App() {
         priceAction={priceAction}
         snapshotLabel={snapshotLabel}
         sniperReady={sniperDecision.triggerReady}
-        marketClosed={Boolean(marketSession?.isClosed)}
+        marketClosed={isMarketClosedOrPost}
         dualVwapPass={effectiveDualVwap.status === "PASS"}
         straddleBlocked={Boolean(effectiveStraddleMonitor?.isBlocked)}
         entryCutoffBlocked={Boolean(effectiveDualVwap.entryCutoffBlocked || isPastEntryCutoff)}
@@ -3841,7 +3851,7 @@ export default function App() {
           spotPrice={spotPrice}
           atmStrike={atmStrike}
           focusMode={focusMode}
-          marketClosed={Boolean(marketSession?.isClosed)}
+          marketClosed={isMarketClosedOrPost}
         />
 
       </div>
