@@ -15,9 +15,7 @@ class ConnectionManager:
         self._connections: set[WebSocket] = set()
         self._lock = asyncio.Lock()
 
-    async def connect(self, ws: WebSocket):
-        await ws.accept()
-
+    async def register(self, ws: WebSocket):
         async with self._lock:
             self._connections.add(ws)
 
@@ -25,6 +23,10 @@ class ConnectionManager:
             "Client connected. Total=%d",
             len(self._connections),
         )
+
+    async def connect(self, ws: WebSocket):
+        await ws.accept()
+        await self.register(ws)
 
     async def disconnect(self, ws: WebSocket):
         async with self._lock:

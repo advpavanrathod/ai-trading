@@ -549,6 +549,7 @@ class OiFeedEngine:
         # ----------------------------------------------------
 
         self.last_login_ts = 0.0
+        self._next_login_retry_ts = 0.0
 
         # ----------------------------------------------------
         # ATM RECOMPUTE
@@ -3432,6 +3433,28 @@ class OiFeedEngine:
     # MAIN FEED LOOP
     # ========================================================
 
+    async def _try_ensure_login(
+        self,
+        context: str,
+        retry_cooldown_seconds: float = 15.0,
+    ) -> bool:
+        now_mono = time.monotonic()
+        if now_mono < self._next_login_retry_ts:
+            return False
+        try:
+            await self._ensure_login()
+            self._next_login_retry_ts = 0.0
+            return True
+        except Exception as exc:
+            self._next_login_retry_ts = now_mono + retry_cooldown_seconds
+            logger.error(
+                "Broker login failed during %s (%s); retrying in %.0fs.",
+                context,
+                exc,
+                retry_cooldown_seconds,
+            )
+            return False
+
     async def _run(self):
 
         logger.info(
@@ -3454,7 +3477,7 @@ class OiFeedEngine:
                 > settings.RELOGIN_INTERVAL_SECONDS
             ):
 
-                await self._ensure_login()
+                await self._try_ensure_login("scheduled relogin")
 
             # ------------------------------------------------
             # Automatic WebSocket reconnect with backoff (10s -> 30s)
@@ -3478,7 +3501,7 @@ class OiFeedEngine:
                     if self._recreate_websocket():
                         await self._start_websocket()
                     else:
-                        await self._ensure_login()
+                        await self._try_ensure_login("ws reconnect")
             elif (
                 self.websocket_connected
                 and not self._stop.is_set()
@@ -3507,7 +3530,7 @@ class OiFeedEngine:
                     if self._recreate_websocket():
                         await self._start_websocket()
                     else:
-                        await self._ensure_login()
+                        await self._try_ensure_login("ws lag reconnect")
 
             # ------------------------------------------------
             # Recalculate ATM / strikes
@@ -3656,17 +3679,8 @@ class OiFeedEngine:
                 self._fast_tick_timer.cancel()
                 self._fast_tick_timer = None
 
-        try:
-
-            if self.websocket is not None:
-
-                self.websocket.close_connection()
-
-        except Exception:
-
-            logger.exception(
-                "Error while closing SmartWebSocketV2."
-            )
+        self._ws_generation += 1
+        self._retire_websocket(self.websocket, context="shutdown")
 
         self.websocket_connected = False
         self._save_session_cache()

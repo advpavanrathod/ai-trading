@@ -357,7 +357,7 @@ async def oi_websocket(
     can be detected cleanly.
     """
 
-    await manager.connect(ws)
+    await ws.accept()
 
     # Send full intraday spotHistory once on initial client connect;
     # subsequent 1.0s snapshots send only the trailing 120 samples.
@@ -365,8 +365,9 @@ async def oi_websocket(
         if engine.token_states or engine.spot_history:
             await ws.send_json(engine._build_snapshot_payload(full_history=True))
     except Exception:
-        await manager.disconnect(ws)
         return
+
+    await manager.register(ws)
 
     try:
 

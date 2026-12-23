@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { API_BASE_URL } from "../config";
 
 type TimeframeReadiness = {
   state: string;
@@ -16,10 +17,6 @@ type DataReadinessResponse = {
   oneMinute: TimeframeReadiness;
   fiveMinute: TimeframeReadiness;
 };
-
-const API_BASE =
-  import.meta.env.VITE_API_BASE_URL ||
-  "http://127.0.0.1:8000";
 
 function stateColor(state: string) {
   if (state === "READY") {
@@ -155,7 +152,7 @@ export default function DataReadiness() {
   async function loadReadiness() {
     try {
       const response = await fetch(
-        `${API_BASE}/api/readiness`
+        `${API_BASE_URL}/api/readiness`
       );
 
       if (!response.ok) {

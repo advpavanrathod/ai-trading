@@ -75,6 +75,19 @@ def redact_text(text: str, extra_literals: Iterable[str] = ()) -> str:
 class SecretRedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
+            if record.name == "uvicorn.access" and isinstance(record.args, tuple):
+                new_args = tuple(
+                    redact_text(arg) if isinstance(arg, str) else arg
+                    for arg in record.args
+                )
+                if new_args != record.args:
+                    record.args = new_args
+                if isinstance(record.msg, str):
+                    redacted_msg = redact_text(record.msg)
+                    if redacted_msg != record.msg:
+                        record.msg = redacted_msg
+                return True
+
             rendered = record.getMessage()
             redacted = redact_text(rendered)
             if redacted != rendered:
