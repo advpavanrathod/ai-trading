@@ -2375,7 +2375,7 @@ export default function App() {
   const rawRecommendedContract =
     !dataFreshness.isActionable ||
     status !== "open" ||
-    marketSession?.isClosed ||
+    isMarketClosedOrPost ||
     isPreOpen ||
     effectiveBackendBias === "NEUTRAL"
       ? null
@@ -2402,7 +2402,7 @@ export default function App() {
     const hardClear =
       !dataFreshness.isActionable ||
       status !== "open" ||
-      Boolean(marketSession?.isClosed) ||
+      isMarketClosedOrPost ||
       isPreOpen;
 
     if (hardClear) {
@@ -2494,7 +2494,7 @@ export default function App() {
     clockSec,
     dataFreshness.isActionable,
     status,
-    marketSession?.isClosed,
+    isMarketClosedOrPost,
     isPreOpen,
   ]);
 

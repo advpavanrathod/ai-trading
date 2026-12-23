@@ -580,6 +580,7 @@ class OiFeedEngine:
         self._run_task: asyncio.Task | None = None
         self._backfill_task: asyncio.Task | None = None
         self._strikes_load_task: asyncio.Task | None = None
+        self._next_strikes_load_ts: float = 0.0
         self._ws_generation: int = 0
         self._ws_instance = None
         self._ws_reconnect_backoff = 10.0
@@ -2424,21 +2425,22 @@ class OiFeedEngine:
                     if not math.isfinite(timestamp) or timestamp <= 0.0:
                         timestamp = now_wall
                     elif abs(now_wall - timestamp) > 60.0:
-                        now_mono = time.monotonic()
-                        if self._ws_lag_started_mono <= 0.0:
-                            self._ws_lag_started_mono = now_mono
-                        if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
-                            state.last_ts_lag_warn_ts = now_mono
-                            logger.warning(
-                                "Dropping lagged WS tick for %s %s (token=%s): "
-                                "ws_ts=%.2f wall=%.2f delta=%.1fs.",
-                                state.strike,
-                                state.option_type,
-                                token,
-                                timestamp,
-                                now_wall,
-                                now_wall - timestamp,
-                            )
+                        if not is_market_closed():
+                            now_mono = time.monotonic()
+                            if self._ws_lag_started_mono <= 0.0:
+                                self._ws_lag_started_mono = now_mono
+                            if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
+                                state.last_ts_lag_warn_ts = now_mono
+                                logger.warning(
+                                    "Dropping lagged WS tick for %s %s (token=%s): "
+                                    "ws_ts=%.2f wall=%.2f delta=%.1fs.",
+                                    state.strike,
+                                    state.option_type,
+                                    token,
+                                    timestamp,
+                                    now_wall,
+                                    now_wall - timestamp,
+                                )
                         return
                 except (
                     TypeError,
@@ -3116,7 +3118,7 @@ class OiFeedEngine:
                 and self.websocket_connected
             )
 
-        if spot_stale:
+        if spot_stale and not is_market_closed():
             if spot_age is not None:
                 logger.warning(
                     "NIFTY Spot WebSocket silent for %.2fs (>5.0s); "
@@ -3598,6 +3600,7 @@ class OiFeedEngine:
                 return
             with self._state_lock:
                 self.strikes_map = loaded
+            self._next_strikes_load_ts = 0.0
             logger.info(
                 "Populated strikes_map with %d strikes for expiry=%s.",
                 len(loaded),
@@ -3608,14 +3611,17 @@ class OiFeedEngine:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._next_strikes_load_ts = time.monotonic() + 45.0
             logger.error(
-                "Failed to load NIFTY option tokens for expiry=%s: %s",
+                "Failed to load NIFTY option tokens for expiry=%s: %s (retrying in 45s)",
                 settings.EXPIRY_STR,
                 exc,
             )
 
     def _ensure_strikes_load_started(self) -> None:
         if self._strikes_load_task is None or self._strikes_load_task.done():
+            if time.monotonic() < self._next_strikes_load_ts:
+                return
             self._strikes_load_task = asyncio.create_task(
                 self._load_strikes_map_background(),
                 name="oi-load-strikes",
