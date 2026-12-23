@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from .config import settings
 from .instruments import load_nifty_option_tokens
 from .market_feed import engine
+from .market_session import IST
 
 logger = logging.getLogger("oi_app.historical")
 
@@ -17,6 +18,88 @@ _VALID_INTERVALS = {
     "FIFTEEN_MINUTE", "THIRTY_MINUTE", "ONE_HOUR", "ONE_DAY",
 }
 _DATE_FMT = "%Y-%m-%d %H:%M"
+
+# Rate-limit and concurrency safeguards (aligned with market_feed.py backfill pattern)
+HISTORY_CALL_TIMEOUT_SECONDS = 6.0
+HISTORY_CALL_DELAY_SECONDS = 0.55
+HISTORY_RATE_LIMIT_MAX_RETRIES = 2
+HISTORY_RATE_LIMIT_BACKOFF_SECONDS = (1.5, 3.0)
+
+_history_lock = asyncio.Lock()
+
+
+class _RateLimitError(RuntimeError):
+    """Raised when SmartAPI rate limit persists after bounded retries."""
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    return "exceeding access rate" in str(exc).lower()
+
+
+def _extract_smartapi_rows(payload: object, label: str) -> list:
+    if not isinstance(payload, dict):
+        logger.warning("SmartAPI %s returned non-dict payload: %r", label, type(payload).__name__)
+        return []
+    if payload.get("status") is False:
+        message = str(payload.get("message") or payload.get("errorcode") or "request failed")
+        raise RuntimeError(f"SmartAPI {label} error: {message}")
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        return []
+    return rows
+
+
+def _to_epoch_minute(raw_ts: object) -> int | None:
+    if raw_ts is None:
+        return None
+    text = str(raw_ts).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return int(dt.timestamp() // 60) * 60
+
+
+async def _call_smartapi_with_retry(loop, fn, *args, label: str):
+    attempt = 0
+    while True:
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, fn, *args),
+                timeout=HISTORY_CALL_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            logger.warning(
+                "SmartAPI %s timed out after %.1fs",
+                label,
+                HISTORY_CALL_TIMEOUT_SECONDS,
+            )
+            raise HTTPException(
+                504,
+                f"SmartAPI {label} timed out after {HISTORY_CALL_TIMEOUT_SECONDS:.1f}s. Please try again.",
+            ) from exc
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                if attempt < HISTORY_RATE_LIMIT_MAX_RETRIES:
+                    backoff = HISTORY_RATE_LIMIT_BACKOFF_SECONDS[
+                        min(attempt, len(HISTORY_RATE_LIMIT_BACKOFF_SECONDS) - 1)
+                    ]
+                    attempt += 1
+                    logger.warning(
+                        "Rate limit hit during historical %s (retry %d/%d); backing off %.1fs...",
+                        label,
+                        attempt,
+                        HISTORY_RATE_LIMIT_MAX_RETRIES,
+                        backoff,
+                    )
+                    await asyncio.sleep(backoff)
+                    continue
+                raise _RateLimitError(str(exc)) from exc
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -32,7 +115,9 @@ def _get_candle_data(smart_api, exchange, symboltoken, interval, fromdate, todat
         "todate": todate,
     })
     updated = []
-    for candle in data.get("data", []):
+    for candle in _extract_smartapi_rows(data, "getCandleData"):
+        if not isinstance(candle, (list, tuple)) or len(candle) < 6:
+            continue
         updated.append({
             "timestamp": candle[0],
             "open": candle[1],
@@ -53,19 +138,30 @@ def _get_oi_data(smart_api, exchange, symboltoken, interval, fromdate, todate):
         "todate": todate,
     })
     updated = []
-    for candle in data.get("data", []):
+    for candle in _extract_smartapi_rows(data, "getOIData"):
+        if not isinstance(candle, dict):
+            continue
         updated.append({
-            "timestamp": candle.get("time"),
+            "timestamp": candle.get("time") or candle.get("timestamp"),
             "oi": candle.get("oi"),
         })
     return updated
 
 
 def _merge_candle_oi(candles, oi_data):
-    oi_map = {x["timestamp"]: x["oi"] for x in oi_data}
+    oi_by_minute = {}
+    for item in oi_data:
+        if not isinstance(item, dict):
+            continue
+        bucket = _to_epoch_minute(item.get("timestamp"))
+        if bucket is not None:
+            oi_by_minute[bucket] = item.get("oi")
+
     merged = []
     for candle in candles:
-        merged.append({**candle, "oi": oi_map.get(candle["timestamp"])})
+        bucket = _to_epoch_minute(candle.get("timestamp"))
+        oi_val = oi_by_minute.get(bucket) if bucket is not None else None
+        merged.append({**candle, "oi": oi_val})
     return merged
 
 
@@ -133,24 +229,35 @@ async def get_history(
     if interval not in _VALID_INTERVALS:
         raise HTTPException(400, f"interval must be one of {sorted(_VALID_INTERVALS)}")
 
+    parsed_dates: dict[str, datetime] = {}
     for label, value in (("fromdate", fromdate), ("todate", todate)):
         try:
-            datetime.strptime(value, _DATE_FMT)
+            parsed_dates[label] = datetime.strptime(value, _DATE_FMT)
         except ValueError:
             raise HTTPException(400, f"{label} must be in '{_DATE_FMT}' format, e.g. '2026-08-07 09:15'")
+
+    if parsed_dates["fromdate"] >= parsed_dates["todate"]:
+        raise HTTPException(400, "fromdate must be earlier than todate.")
 
     if engine.smart_api is None:
         raise HTTPException(503, "Backend is not logged in to SmartAPI yet, try again shortly.")
 
     default_expiry = settings.EXPIRY_STR.strip().upper()
     expiry_str = expiry.strip().upper() if expiry and expiry.strip() else default_expiry
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     if expiry_str == default_expiry and engine.strikes_map:
         strikes_map = engine.strikes_map
     else:
         try:
             strikes_map = await loop.run_in_executor(None, load_nifty_option_tokens, expiry_str)
+        except ValueError as exc:
+            raise HTTPException(
+                404,
+                f"No option contracts found for expiry={expiry_str}. "
+                f"Angel One drops expired contracts from the scrip master, so expired expiries "
+                f"are only available if they were cached locally before expiry. ({exc})",
+            )
         except Exception as exc:
             raise HTTPException(502, f"Failed to load instrument tokens: {exc}")
 
@@ -160,19 +267,46 @@ async def get_history(
         raise HTTPException(
             404,
             f"No {optionType} token found for strike={strike_key} expiry={expiry_str}. "
-            f"Check the strike is a valid multiple for this expiry's chain.",
+            f"Verify the strike is valid for this expiry; Angel One drops expired contracts "
+            f"from the scrip master if they are not cached locally.",
         )
 
     token = strike_tokens[optionType]["token"]
 
     try:
-        candles = await loop.run_in_executor(
-            None, _get_candle_data, engine.smart_api, "NFO", token, interval, fromdate, todate
-        )
-        await asyncio.sleep(0.3)  # small buffer between the two historical calls
-        oi_data = await loop.run_in_executor(
-            None, _get_oi_data, engine.smart_api, "NFO", token, interval, fromdate, todate
-        )
+        async with _history_lock:
+            candles = await _call_smartapi_with_retry(
+                loop,
+                _get_candle_data,
+                engine.smart_api,
+                "NFO",
+                token,
+                interval,
+                fromdate,
+                todate,
+                label="getCandleData",
+            )
+            await asyncio.sleep(HISTORY_CALL_DELAY_SECONDS)
+            oi_data = await _call_smartapi_with_retry(
+                loop,
+                _get_oi_data,
+                engine.smart_api,
+                "NFO",
+                token,
+                interval,
+                fromdate,
+                todate,
+                label="getOIData",
+            )
+    except HTTPException:
+        raise
+    except _RateLimitError as exc:
+        logger.warning("Historical fetch rate-limited after retries: %s", exc)
+        raise HTTPException(
+            429,
+            "SmartAPI rate limit exceeded while fetching historical data. "
+            "Please wait a few seconds and try again.",
+        ) from exc
     except Exception as exc:
         logger.error("Historical fetch failed: %s", exc)
         raise HTTPException(502, f"SmartAPI historical fetch failed: {exc}")
