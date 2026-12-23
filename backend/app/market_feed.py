@@ -64,8 +64,15 @@ CACHE_SAVE_INTERVAL_SECONDS = 30.0
 TRADE_JOURNAL_DEDUP_SECONDS = 300.0
 CONTRACT_CACHE_WINDOW_SECONDS = 1500.0  # 25 minutes
 BACKFILL_CALL_TIMEOUT_SECONDS = 2.5
+BACKFILL_CALL_DELAY_SECONDS = 0.55
 BACKFILL_MAX_WORKERS = 4
 BACKFILL_MAX_CONSECUTIVE_TIMEOUTS = 2
+BACKFILL_RATE_LIMIT_MAX_RETRIES = 2
+BACKFILL_RATE_LIMIT_BACKOFF_SECONDS = (1.5, 3.0)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    return "exceeding access rate" in str(exc).lower()
 
 
 def _parse_optional_float(val: Any) -> float | None:
@@ -1409,6 +1416,56 @@ class OiFeedEngine:
                 timeout=BACKFILL_CALL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
             )
 
+        def _call_with_retry(
+            fn,
+            *args,
+            timeout_seconds: float | None = None,
+            retry_timeout_once: bool = False,
+            label: str = "historical",
+        ):
+            rate_limit_attempt = 0
+            timeout_retried = False
+            while True:
+                try:
+                    return _call_with_timeout(
+                        fn,
+                        *args,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except FuturesTimeoutError:
+                    if retry_timeout_once and not timeout_retried:
+                        timeout_retried = True
+                        effective_timeout = (
+                            BACKFILL_CALL_TIMEOUT_SECONDS
+                            if timeout_seconds is None
+                            else timeout_seconds
+                        )
+                        logger.warning(
+                            "Spot historical backfill timed out after %.1fs (attempt 1/2); retrying once...",
+                            effective_timeout,
+                        )
+                        continue
+                    raise
+                except Exception as exc:
+                    if (
+                        _is_rate_limit_error(exc)
+                        and rate_limit_attempt < BACKFILL_RATE_LIMIT_MAX_RETRIES
+                    ):
+                        backoff = BACKFILL_RATE_LIMIT_BACKOFF_SECONDS[
+                            min(rate_limit_attempt, len(BACKFILL_RATE_LIMIT_BACKOFF_SECONDS) - 1)
+                        ]
+                        rate_limit_attempt += 1
+                        logger.warning(
+                            "Rate limit hit during %s backfill (retry %d/%d); backing off %.1fs...",
+                            label,
+                            rate_limit_attempt,
+                            BACKFILL_RATE_LIMIT_MAX_RETRIES,
+                            backoff,
+                        )
+                        time.sleep(backoff)
+                        continue
+                    raise
+
         try:
             # 1. Backfill NIFTY spot 1M candles (dedicated 6.0s timeout with 1 automatic retry)
             try:
@@ -1419,22 +1476,13 @@ class OiFeedEngine:
                     "fromdate": from_open_str,
                     "todate": to_str,
                 }
-                spot_resp = None
-                for attempt in range(2):
-                    try:
-                        spot_resp = _call_with_timeout(
-                            self.smart_api.getCandleData,
-                            spot_params,
-                            timeout_seconds=6.0,
-                        )
-                        break
-                    except FuturesTimeoutError:
-                        if attempt == 0:
-                            logger.warning(
-                                "Spot historical backfill timed out after 6.0s (attempt 1/2); retrying once..."
-                            )
-                            continue
-                        raise
+                spot_resp = _call_with_retry(
+                    self.smart_api.getCandleData,
+                    spot_params,
+                    timeout_seconds=6.0,
+                    retry_timeout_once=True,
+                    label="spot",
+                )
                 consecutive_timeouts = 0
                 spot_candles = spot_resp.get("data") or [] if isinstance(spot_resp, dict) else []
                 with self._state_lock:
@@ -1473,6 +1521,9 @@ class OiFeedEngine:
                 )
             except Exception as exc:
                 logger.warning("Spot historical backfill skipped: %s", exc)
+            finally:
+                if BACKFILL_CALL_DELAY_SECONDS > 0:
+                    time.sleep(BACKFILL_CALL_DELAY_SECONDS)
 
             # 2. Backfill all tracked option tokens from 09:15 IST (Day OI, 15M ΔOI, VWAP, Straddle)
             has_oi_api = hasattr(self.smart_api, "getOIData")
@@ -1493,7 +1544,7 @@ class OiFeedEngine:
                     break
 
                 try:
-                    c_resp = _call_with_timeout(
+                    c_resp = _call_with_retry(
                         self.smart_api.getCandleData,
                         {
                             "exchange": "NFO",
@@ -1502,14 +1553,16 @@ class OiFeedEngine:
                             "fromdate": from_open_str,
                             "todate": to_str,
                         },
+                        label=f"option candles token={token}",
                     )
                     consecutive_timeouts = 0
                     candles = c_resp.get("data") or [] if isinstance(c_resp, dict) else []
 
                     oi_by_min: dict[int, float] = {}
                     if has_oi_api:
-                        time.sleep(0.2)
-                        oi_resp = _call_with_timeout(
+                        if BACKFILL_CALL_DELAY_SECONDS > 0:
+                            time.sleep(BACKFILL_CALL_DELAY_SECONDS)
+                        oi_resp = _call_with_retry(
                             self.smart_api.getOIData,
                             {
                                 "exchange": "NFO",
@@ -1518,6 +1571,7 @@ class OiFeedEngine:
                                 "fromdate": from_open_str,
                                 "todate": to_str,
                             },
+                            label=f"option OI token={token}",
                         )
                         consecutive_timeouts = 0
                         oi_rows = oi_resp.get("data") or [] if isinstance(oi_resp, dict) else []
@@ -1609,8 +1663,6 @@ class OiFeedEngine:
                             state.history = deque(trimmed)
                             self.contract_history_map[(state.strike, state.option_type)] = state.history
                             backfilled_tokens += 1
-
-                    time.sleep(0.2)
                 except FuturesTimeoutError:
                     consecutive_timeouts += 1
                     logger.warning(
@@ -1620,6 +1672,9 @@ class OiFeedEngine:
                     )
                 except Exception as exc:
                     logger.warning("Option historical backfill failed for token=%s: %s", token, exc)
+                finally:
+                    if BACKFILL_CALL_DELAY_SECONDS > 0:
+                        time.sleep(BACKFILL_CALL_DELAY_SECONDS)
 
             if backfilled_tokens:
                 logger.info("Backfilled option histories for %d/%d tracked tokens", backfilled_tokens, len(self.token_states))
