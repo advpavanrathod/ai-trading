@@ -578,6 +578,7 @@ class OiFeedEngine:
         self._ws_thread: threading.Thread | None = None
         self._run_task: asyncio.Task | None = None
         self._backfill_task: asyncio.Task | None = None
+        self._strikes_load_task: asyncio.Task | None = None
         self._ws_reconnect_backoff = 2.0
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
@@ -2819,6 +2820,9 @@ class OiFeedEngine:
         force: bool = False,
     ):
 
+        if not self.strikes_map and not self._stop.is_set():
+            self._ensure_strikes_load_started()
+
         now = time.time()
 
         if (
@@ -3505,37 +3509,62 @@ class OiFeedEngine:
         except Exception as exc:
             logger.warning("Background historical backfill failed: %s", exc)
 
-    async def start(self):
-
-        self._load_session_cache()
-
-        await self._ensure_login()
-
+    async def _load_strikes_map_background(self) -> None:
         try:
-            self.strikes_map = await asyncio.wait_for(
-                asyncio.to_thread(
-                    load_nifty_option_tokens,
-                    settings.EXPIRY_STR,
-                ),
-                timeout=20.0,
-            )
-        except asyncio.TimeoutError:
-            logger.error(
-                "load_nifty_option_tokens timed out after 20.0s for expiry=%s; continuing startup with empty strikes_map.",
+            loaded = await asyncio.to_thread(
+                load_nifty_option_tokens,
                 settings.EXPIRY_STR,
             )
-            self.strikes_map = {}
+            if not loaded:
+                return
+            with self._state_lock:
+                self.strikes_map = loaded
+            logger.info(
+                "Populated strikes_map with %d strikes for expiry=%s.",
+                len(loaded),
+                settings.EXPIRY_STR,
+            )
+            if not self._stop.is_set():
+                await self._recompute_strikes(force=True)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.error(
                 "Failed to load NIFTY option tokens for expiry=%s: %s",
                 settings.EXPIRY_STR,
                 exc,
             )
-            self.strikes_map = {}
 
-        await self._recompute_strikes(
-            force=True
-        )
+    def _ensure_strikes_load_started(self) -> None:
+        if self._strikes_load_task is None or self._strikes_load_task.done():
+            self._strikes_load_task = asyncio.create_task(
+                self._load_strikes_map_background(),
+                name="oi-load-strikes",
+            )
+
+    async def start(self):
+
+        self._load_session_cache()
+
+        await self._ensure_login()
+
+        self._ensure_strikes_load_started()
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self._strikes_load_task),
+                timeout=45.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "load_nifty_option_tokens still running after 45.0s for expiry=%s; "
+                "continuing startup while keeping background load alive.",
+                settings.EXPIRY_STR,
+            )
+
+        if self.strikes_map:
+            await self._recompute_strikes(
+                force=True
+            )
 
         self._save_session_cache()
         self.last_cache_save_ts = time.time()
@@ -3600,7 +3629,7 @@ class OiFeedEngine:
 
         tasks = [
             task
-            for task in (self._run_task, self._backfill_task)
+            for task in (self._run_task, self._backfill_task, self._strikes_load_task)
             if task is not None and not task.done()
         ]
         for task in tasks:
@@ -3617,6 +3646,7 @@ class OiFeedEngine:
 
         self._run_task = None
         self._backfill_task = None
+        self._strikes_load_task = None
 
 
 # ============================================================
