@@ -593,6 +593,7 @@ class OiFeedEngine:
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
+        self._last_spot_resubscribe_mono = 0.0
 
         # ----------------------------------------------------
         # DIAGNOSTICS
@@ -2324,8 +2325,21 @@ class OiFeedEngine:
                     try:
                         timestamp = float(timestamp_raw) / 1000.0
                         now_wall = time.time()
-                        if not math.isfinite(timestamp) or timestamp <= 0.0 or abs(now_wall - timestamp) > 60.0:
+                        if not math.isfinite(timestamp) or timestamp <= 0.0:
                             timestamp = now_wall
+                        elif abs(now_wall - timestamp) > 15.0:
+                            if not is_market_closed():
+                                now_mono = time.monotonic()
+                                if self._ws_lag_started_mono <= 0.0:
+                                    self._ws_lag_started_mono = now_mono
+                                logger.debug(
+                                    "Dropping lagged NIFTY Spot WS tick: "
+                                    "ws_ts=%.2f wall=%.2f delta=%.1fs.",
+                                    timestamp,
+                                    now_wall,
+                                    now_wall - timestamp,
+                                )
+                            return
                     except (
                         TypeError,
                         ValueError,
@@ -2336,6 +2350,17 @@ class OiFeedEngine:
                     timestamp = time.time()
 
                 with self._state_lock:
+                    if (
+                        self.last_spot_tick_ts > 0.0
+                        and timestamp < self.last_spot_tick_ts
+                    ):
+                        logger.debug(
+                            "Ignoring out-of-order NIFTY Spot WS tick: "
+                            "ws_ts=%.2f < last_spot_tick_ts=%.2f.",
+                            timestamp,
+                            self.last_spot_tick_ts,
+                        )
+                        return
                     spot_changed = (
                         self.current_spot is None
                         or spot != self.current_spot
@@ -2478,7 +2503,7 @@ class OiFeedEngine:
                     now_wall = time.time()
                     if not math.isfinite(timestamp) or timestamp <= 0.0:
                         timestamp = now_wall
-                    elif abs(now_wall - timestamp) > 60.0:
+                    elif abs(now_wall - timestamp) > 15.0:
                         if not is_market_closed():
                             now_mono = time.monotonic()
                             if self._ws_lag_started_mono <= 0.0:
@@ -2622,6 +2647,7 @@ class OiFeedEngine:
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
+        self._last_spot_resubscribe_mono = 0.0
 
         logger.info(
             "NFO/NSE SmartWebSocketV2 connected."
@@ -2681,6 +2707,47 @@ class OiFeedEngine:
     # SUBSCRIBE WEBSOCKET TOKENS
     # ========================================================
 
+    def _subscribe_nifty_spot_token(self):
+
+        if self.websocket is None:
+            return
+
+        nifty_token = str(
+            getattr(
+                settings,
+                "NIFTY_INDEX_TOKEN",
+                "99926000",
+            )
+        )
+
+        try:
+
+            self.websocket.subscribe(
+                "OI_APP_NIFTY",
+                self.websocket.SNAP_QUOTE,
+                [
+                    {
+                        "exchangeType":
+                            self.websocket.NSE_CM,
+
+                        "tokens":
+                            [nifty_token],
+                    }
+                ],
+            )
+
+            logger.info(
+                "NIFTY INDEX WebSocket subscribed: "
+                "exchangeType=%s token=%s",
+                self.websocket.NSE_CM,
+                nifty_token,
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to subscribe NIFTY index WebSocket."
+            )
+
     def _subscribe_websocket_tokens(self):
 
         if self.websocket is None:
@@ -2739,33 +2806,7 @@ class OiFeedEngine:
         # Subscribe NIFTY INDEX
         # ----------------------------------------------------
 
-        try:
-
-            self.websocket.subscribe(
-                "OI_APP_NIFTY",
-                self.websocket.SNAP_QUOTE,
-                [
-                    {
-                        "exchangeType":
-                            self.websocket.NSE_CM,
-
-                        "tokens":
-                            [nifty_token],
-                    }
-                ],
-            )
-
-            logger.info(
-                "NIFTY INDEX WebSocket subscribed: "
-                "exchangeType=%s token=%s",
-                self.websocket.NSE_CM,
-                nifty_token,
-            )
-
-        except Exception:
-            logger.exception(
-                "Failed to subscribe NIFTY index WebSocket."
-            )
+        self._subscribe_nifty_spot_token()
 
         self.websocket_subscribed_tokens = (
             set(option_tokens)
@@ -3125,7 +3166,10 @@ class OiFeedEngine:
 
         if self.websocket_connected:
 
-            self._subscribe_websocket_tokens()
+            await loop.run_in_executor(
+                None,
+                self._subscribe_websocket_tokens,
+            )
 
 
     # ========================================================
@@ -3226,10 +3270,13 @@ class OiFeedEngine:
                     spot = self.current_spot
 
             if should_resubscribe:
-                await loop.run_in_executor(
-                    None,
-                    self._subscribe_websocket_tokens,
-                )
+                now_mono = time.monotonic()
+                if (now_mono - self._last_spot_resubscribe_mono) >= 20.0:
+                    self._last_spot_resubscribe_mono = now_mono
+                    await loop.run_in_executor(
+                        None,
+                        self._subscribe_nifty_spot_token,
+                    )
 
         # ----------------------------------------------------
         # Poll option market data.
@@ -3569,12 +3616,12 @@ class OiFeedEngine:
                     else lag_duration
                 )
                 if (
-                    lag_duration >= 25.0
-                    and since_fresh >= 25.0
+                    lag_duration >= 10.0
+                    and since_fresh >= 10.0
                     and now_mono >= self._next_ws_reconnect_ts
                 ):
                     logger.warning(
-                        "WebSocket ticks lagged >60s for %.1fs with no fresh tick; forcing reconnect.",
+                        "WebSocket ticks lagged >15s for %.1fs with no fresh tick; forcing reconnect.",
                         lag_duration,
                     )
                     self._ws_lag_started_mono = 0.0
