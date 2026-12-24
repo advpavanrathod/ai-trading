@@ -748,4 +748,4 @@ export function calculateSniperDecision(
     dualVwapConfirmation: input.dualVwapConfirmation ?? null,
     straddleMonitor: input.straddleMonitor ?? null,
   };
-}
+}
