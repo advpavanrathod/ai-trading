@@ -82,6 +82,13 @@ def get_market_session(
         # Convert timezone-aware datetime to IST.
         dt = dt.astimezone(IST)
 
+    # --------------------------------------------------------
+    # WEEKENDS (Saturday=5, Sunday=6)
+    # --------------------------------------------------------
+
+    if dt.weekday() >= 5:
+        return MarketSession.CLOSED
+
     current_time = dt.time()
 
     # --------------------------------------------------------

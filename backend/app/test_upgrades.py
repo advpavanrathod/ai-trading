@@ -1529,6 +1529,93 @@ class TestUpgrades(unittest.TestCase):
         self.assertNotEqual(bias, "BULLISH")
         self.assertEqual(alignment, "NEUTRAL_CHOP")
 
+    def test_step1_early_breakout_label_not_inverted(self):
+        from app.signal_engine import (
+            SpotTimeframeMetric,
+            OiFlowMetric,
+            RelativeVolumeMetric,
+            determine_alignment_and_direction,
+            DIRECTION_BULLISH,
+            DIRECTION_EARLY_BULLISH,
+            DIRECTION_BEARISH,
+            DIRECTION_EARLY_BEARISH,
+        )
+        s5m = SpotTimeframeMetric("NEUTRAL", 2.0, 0.01, "WEAK", 5.0, 25.0, True)
+        s15m_bull = SpotTimeframeMetric("BULLISH", 30.0, 0.12, "STRONG", 25.0, 25.0, True)
+        i3m_bull = SpotTimeframeMetric("BULLISH", 12.0, 0.05, "STRONG", 20.0, 25.0, True)
+        e1m_bull = SpotTimeframeMetric("BULLISH", 6.0, 0.02, "MODERATE", 15.0, 20.0, True)
+        oi_quiet = OiFlowMetric("NEUTRAL", 0.0, "FLAT", 0.0, "NONE", 0.0, 5.0, 15.0, "flat")
+        oi_accel = OiFlowMetric("BULLISH", 1.2, "ACCELERATING", 80.0, "HIGH", 0.8, 12.0, 15.0, "accel")
+        rv_quiet = RelativeVolumeMetric(1.0, "NORMAL", 9.0, 15.0, 100.0, 100.0)
+        rv_active = RelativeVolumeMetric(1.8, "STRONG", 14.2, 15.0, 180.0, 100.0)
+
+        d_active, b_active, a_active = determine_alignment_and_direction(
+            structure5m=s5m, impulse3m=i3m_bull, execution1m=e1m_bull,
+            oi_flow=oi_accel, rvol=rv_active, structure15m=s15m_bull,
+        )
+        self.assertEqual((d_active, b_active, a_active), (DIRECTION_BULLISH, "BULLISH", "EARLY_BREAKOUT"))
+
+        d_quiet, b_quiet, a_quiet = determine_alignment_and_direction(
+            structure5m=s5m, impulse3m=i3m_bull, execution1m=e1m_bull,
+            oi_flow=oi_quiet, rvol=rv_quiet, structure15m=s15m_bull,
+        )
+        self.assertEqual((d_quiet, b_quiet, a_quiet), (DIRECTION_EARLY_BULLISH, "BULLISH", "EARLY_BREAKOUT"))
+
+        s15m_bear = SpotTimeframeMetric("BEARISH", -30.0, -0.12, "STRONG", 25.0, 25.0, True)
+        i3m_bear = SpotTimeframeMetric("BEARISH", -12.0, -0.05, "STRONG", 20.0, 25.0, True)
+        e1m_bear = SpotTimeframeMetric("BEARISH", -6.0, -0.02, "MODERATE", 15.0, 20.0, True)
+
+        db_active, _, ab_active = determine_alignment_and_direction(
+            structure5m=s5m, impulse3m=i3m_bear, execution1m=e1m_bear,
+            oi_flow=oi_quiet, rvol=rv_active, structure15m=s15m_bear,
+        )
+        self.assertEqual((db_active, ab_active), (DIRECTION_BEARISH, "EARLY_BREAKOUT"))
+
+        db_quiet, _, ab_quiet = determine_alignment_and_direction(
+            structure5m=s5m, impulse3m=i3m_bear, execution1m=e1m_bear,
+            oi_flow=oi_quiet, rvol=rv_quiet, structure15m=s15m_bear,
+        )
+        self.assertEqual((db_quiet, ab_quiet), (DIRECTION_EARLY_BEARISH, "EARLY_BREAKOUT"))
+
+    def test_step1_persistent_backward_volume_clamps_without_wiping_history(self):
+        feed = OiFeedEngine()
+        state = TokenState(strike=25600.0, option_type="CE", token="T_CE")
+        base_ts = datetime(2026, 12, 21, 11, 0, 0, tzinfo=IST).timestamp()
+
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts, ltp=100.0, oi=1_000_000.0, volume=500_000.0), source="ws"))
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 1.0, ltp=101.0, oi=1_001_000.0, volume=501_000.0), source="ws"))
+        # First backward tick starts drop timer and is ignored
+        self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 2.0, ltp=102.0, oi=1_002_000.0, volume=400_000.0), source="ws"))
+        self.assertEqual(len(state.history), 2)
+        # Simulate >=30s of persistent backward volume: clamps volume, keeps history intact
+        state.first_drop_ts -= 31.0
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 35.0, ltp=103.0, oi=1_003_000.0, volume=400_000.0), source="ws"))
+        self.assertEqual(len(state.history), 3)
+        self.assertEqual(state.history[-1].volume, 501_000.0)
+        self.assertEqual(state.history[-1].ltp, 103.0)
+
+        # New trading day clears prior-day history
+        next_day_ts = datetime(2026, 12, 22, 9, 15, 5, tzinfo=IST).timestamp()
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=next_day_ts, ltp=110.0, oi=900_000.0, volume=10_000.0), source="ws"))
+        self.assertEqual(len(state.history), 1)
+        self.assertEqual(state.history[-1].volume, 10_000.0)
+
+    def test_step1_parse_iso_ts_ist_attaches_ist_to_naive(self):
+        from app.market_feed import _parse_iso_ts_ist
+        expected = datetime(2026, 12, 21, 9, 15, 0, tzinfo=IST).timestamp()
+        self.assertEqual(_parse_iso_ts_ist("2026-12-21T09:15:00"), expected)
+        self.assertEqual(_parse_iso_ts_ist("2026-12-21T09:15:00+05:30"), expected)
+        self.assertEqual(_parse_iso_ts_ist("2026-12-21T03:45:00+00:00"), expected)
+
+    def test_step1_market_session_weekend_guard(self):
+        from app.market_session import MarketSession, get_market_session
+        # Saturday & Sunday during normal market windows -> CLOSED
+        self.assertEqual(get_market_session(datetime(2026, 12, 19, 9, 5, 0, tzinfo=IST)), MarketSession.CLOSED)
+        self.assertEqual(get_market_session(datetime(2026, 12, 19, 11, 0, 0, tzinfo=IST)), MarketSession.CLOSED)
+        self.assertEqual(get_market_session(datetime(2026, 12, 20, 15, 45, 0, tzinfo=IST)), MarketSession.CLOSED)
+        # Monday during market hours -> LIVE
+        self.assertEqual(get_market_session(datetime(2026, 12, 21, 10, 30, 0, tzinfo=IST)), MarketSession.LIVE)
+
 
 if __name__ == "__main__":
     unittest.main()

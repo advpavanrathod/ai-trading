@@ -75,6 +75,13 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "exceeding access rate" in str(exc).lower()
 
 
+def _parse_iso_ts_ist(raw: Any) -> float:
+    dt = datetime.fromisoformat(str(raw))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return dt.timestamp()
+
+
 def _parse_optional_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
@@ -742,7 +749,17 @@ class OiFeedEngine:
             else:
                 snap_dt = datetime.fromtimestamp(snap.ts, tz=IST)
                 latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
-                if (
+                if snap_dt.date() > latest_dt.date():
+                    logger.info(
+                        "Resetting prior-day history for %s %s on new trading day (prev=%s, new=%s).",
+                        state.strike,
+                        state.option_type,
+                        latest_dt.date().isoformat(),
+                        snap_dt.date().isoformat(),
+                    )
+                    state.history.clear()
+                    state.first_drop_ts = 0.0
+                elif (
                     latest_dt.date() == snap_dt.date()
                     and latest_dt.time() < LIVE_START
                     and snap_dt.time() >= LIVE_START
@@ -800,8 +817,8 @@ class OiFeedEngine:
                             )
                             return False
                         logger.warning(
-                            "Recovering frozen token %s %s (source=%s) after %.1fs of backward volume "
-                            "(new_vol=%.0f, old_latest_vol=%.0f).",
+                            "Clamping persistent backward volume for %s %s (source=%s) after %.1fs "
+                            "without clearing history (new_vol=%.0f, clamped_to=%.0f).",
                             state.strike,
                             state.option_type,
                             source,
@@ -809,7 +826,12 @@ class OiFeedEngine:
                             snap.volume,
                             latest.volume,
                         )
-                        state.history.clear()
+                        snap = Snapshot(
+                            ts=snap.ts,
+                            ltp=snap.ltp,
+                            oi=snap.oi,
+                            volume=latest.volume,
+                        )
                         state.first_drop_ts = 0.0
         state.first_drop_ts = 0.0
         state.last_volume_source = effective_source
@@ -1490,7 +1512,7 @@ class OiFeedEngine:
                     for candle in spot_candles:
                         if not isinstance(candle, (list, tuple)) or len(candle) < 5:
                             continue
-                        ts_base = datetime.fromisoformat(str(candle[0])).timestamp()
+                        ts_base = _parse_iso_ts_ist(candle[0])
                         bucket_min = int(ts_base // 60) * 60
                         o_px, h_px, l_px, c_px = (float(candle[1]), float(candle[2]), float(candle[3]), float(candle[4]))
                         if not all(math.isfinite(x) and x > 0.0 for x in (o_px, h_px, l_px, c_px)):
@@ -1585,7 +1607,7 @@ class OiFeedEngine:
                             try:
                                 oi_num = float(oi_val)
                                 if math.isfinite(oi_num) and oi_num >= 0.0:
-                                    b_min = int(datetime.fromisoformat(str(t_raw)).timestamp() // 60) * 60
+                                    b_min = int(_parse_iso_ts_ist(t_raw) // 60) * 60
                                     oi_by_min[b_min] = oi_num
                             except (TypeError, ValueError):
                                 continue
@@ -1595,7 +1617,7 @@ class OiFeedEngine:
                         if not isinstance(c, (list, tuple)) or len(c) < 6:
                             continue
                         try:
-                            b_min = int(datetime.fromisoformat(str(c[0])).timestamp() // 60) * 60
+                            b_min = int(_parse_iso_ts_ist(c[0]) // 60) * 60
                             c_px = float(c[4])
                             bar_vol = float(c[5]) if c[5] is not None else 0.0
                         except (TypeError, ValueError):

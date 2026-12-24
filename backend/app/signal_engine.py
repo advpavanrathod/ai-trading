@@ -907,9 +907,9 @@ def determine_alignment_and_direction(
     ):
         alignment = "EARLY_BREAKOUT"
         if oi_flow.acceleration == OI_TREND_ACCELERATING or rvol.level in (RVOL_ELEVATED, RVOL_STRONG, RVOL_EXCEPTIONAL):
-            direction = DIRECTION_EARLY_BULLISH
-        else:
             direction = DIRECTION_BULLISH
+        else:
+            direction = DIRECTION_EARLY_BULLISH
         bias = BIAS_BULLISH
 
     elif (
@@ -920,9 +920,9 @@ def determine_alignment_and_direction(
     ):
         alignment = "EARLY_BREAKOUT"
         if oi_flow.acceleration == OI_TREND_ACCELERATING or rvol.level in (RVOL_ELEVATED, RVOL_STRONG, RVOL_EXCEPTIONAL):
-            direction = DIRECTION_EARLY_BEARISH
-        else:
             direction = DIRECTION_BEARISH
+        else:
+            direction = DIRECTION_EARLY_BEARISH
         bias = BIAS_BEARISH
 
     # 4. Developing Setup: 3M Strong Impulse starting while 1M confirms or OI flow confirms (5M neutral)
