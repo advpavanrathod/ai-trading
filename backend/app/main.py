@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 import logging
 from pathlib import Path
@@ -13,7 +14,7 @@ from .historical import router as historical_router
 from .market_feed import engine, read_today_trade_journal
 from .data_readiness import get_readiness_message
 from .log_redaction import install_log_redaction
-from .websocket_manager import manager
+from .websocket_manager import SEND_TIMEOUT_SECONDS, manager
 
 from .market_session import (
     IST,
@@ -312,7 +313,7 @@ async def get_trade_journal():
     """
     Return today's logged TRADE_READY signals from trade_journal.csv.
     """
-    return read_today_trade_journal()
+    return await asyncio.to_thread(read_today_trade_journal)
 
 
 @app.post("/api/journal")
@@ -321,7 +322,8 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
     Append a frontend-verified TRADE_READY signal to trade_journal.csv
     using the engine's 300s (symbol, direction) deduplication.
     """
-    logged = engine.record_verified_journal_entry(
+    logged = await asyncio.to_thread(
+        engine.record_verified_journal_entry,
         timestamp=payload.timestamp,
         symbol=payload.symbol,
         direction=payload.direction,
@@ -363,7 +365,14 @@ async def oi_websocket(
     # subsequent 1.0s snapshots send only the trailing 120 samples.
     try:
         if engine.token_states or engine.spot_history:
-            await ws.send_json(engine._build_snapshot_payload(full_history=True))
+            initial_payload = await asyncio.to_thread(
+                engine._build_snapshot_payload,
+                full_history=True,
+            )
+            await asyncio.wait_for(
+                ws.send_json(initial_payload),
+                timeout=SEND_TIMEOUT_SECONDS,
+            )
     except Exception:
         return
 

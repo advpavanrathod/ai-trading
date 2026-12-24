@@ -3295,10 +3295,18 @@ class OiFeedEngine:
                 now_mono = time.monotonic()
                 if (now_mono - self._last_spot_resubscribe_mono) >= 20.0:
                     self._last_spot_resubscribe_mono = now_mono
-                    await loop.run_in_executor(
-                        None,
-                        self._subscribe_nifty_spot_token,
-                    )
+                    try:
+                        await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None,
+                                self._subscribe_nifty_spot_token,
+                            ),
+                            timeout=5.0,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "NIFTY spot resubscribe timed out after 5.0s; continuing poll loop."
+                        )
 
         # ----------------------------------------------------
         # Poll option market data.
@@ -3502,8 +3510,11 @@ class OiFeedEngine:
             self._update_data_readiness()
 
         # Polling snapshot remains as a fallback.
+        snapshot_payload = await asyncio.to_thread(
+            self._build_snapshot_payload
+        )
         await manager.broadcast(
-            self._build_snapshot_payload()
+            snapshot_payload
         )
 
 
@@ -3705,7 +3716,7 @@ class OiFeedEngine:
     async def _run_backfill_background(self) -> None:
         try:
             await asyncio.to_thread(self._backfill_intraday_history_sync)
-            self._save_session_cache()
+            await asyncio.to_thread(self._save_session_cache)
             self.last_cache_save_ts = time.time()
         except Exception as exc:
             logger.warning("Background historical backfill failed: %s", exc)
@@ -3771,7 +3782,7 @@ class OiFeedEngine:
                 force=True
             )
 
-        self._save_session_cache()
+        await asyncio.to_thread(self._save_session_cache)
         self.last_cache_save_ts = time.time()
 
         self._backfill_task = asyncio.create_task(
@@ -3793,7 +3804,7 @@ class OiFeedEngine:
     # STOP
     # ========================================================
 
-    def stop(self):
+    def stop(self, *, save_cache: bool = True):
 
         self._stop.set()
         with self._broadcast_lock:
@@ -3809,7 +3820,8 @@ class OiFeedEngine:
         self._retire_websocket(self.websocket, context="shutdown")
 
         self.websocket_connected = False
-        self._save_session_cache()
+        if save_cache:
+            self._save_session_cache()
 
         logger.info(
             "NIFTY OI Live Feed engine stopped."
@@ -3821,7 +3833,8 @@ class OiFeedEngine:
         cancel background asyncio tasks with a short timeout so uvicorn exits
         cleanly without waiting on the default executor.
         """
-        self.stop()
+        self.stop(save_cache=False)
+        await asyncio.to_thread(self._save_session_cache)
 
         tasks = [
             task
