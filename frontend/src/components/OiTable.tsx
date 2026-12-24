@@ -318,17 +318,17 @@ function DeltaOiCell({
   if (value === null || value === undefined || !Number.isFinite(value)) {
     if (warmingWhenNull) {
       return (
-        <td style={{ padding: "8px 6px", whiteSpace: "nowrap" }}>
+        <td style={{ padding: "6px 6px", whiteSpace: "nowrap" }}>
           <span
             style={{
               display: "inline-block",
               padding: "2px 6px",
               borderRadius: 4,
               fontSize: 10,
-              fontWeight: 700,
-              backgroundColor: "rgba(245, 159, 0, 0.14)",
-              color: "#f59f00",
-              border: "1px solid rgba(245, 159, 0, 0.35)",
+              fontWeight: 600,
+              backgroundColor: "rgba(148, 163, 184, 0.08)",
+              color: "rgba(217, 179, 118, 0.78)",
+              border: "1px solid rgba(148, 163, 184, 0.22)",
             }}
           >
             WARMING
@@ -825,6 +825,8 @@ export function OiTable({
 }) {
   const [strikeFilter, setStrikeFilter] = useState<"ATM_3" | "ALL">("ATM_3");
   const targetRowRef = useRef<HTMLTableRowElement | null>(null);
+  const atmRowRef = useRef<HTMLTableRowElement | null>(null);
+  const lastScrolledAtmRef = useRef<number | null>(null);
 
   useEffect(() => {
     const el = targetRowRef.current;
@@ -837,6 +839,25 @@ export function OiTable({
       el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   }, [recommendedContract?.strike, recommendedContract?.option_type]);
+
+  useEffect(() => {
+    if (recommendedContract || atmStrike === null || atmStrike === undefined) {
+      return;
+    }
+    if (lastScrolledAtmRef.current === atmStrike) {
+      return;
+    }
+    const el = atmRowRef.current;
+    if (!el || typeof el.getBoundingClientRect !== "function") {
+      return;
+    }
+    lastScrolledAtmRef.current = atmStrike;
+    const rect = el.getBoundingClientRect();
+    const tuckedAtEdge = rect.bottom > window.innerHeight - 100 || rect.top < 80;
+    if (tuckedAtEdge) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [atmStrike, recommendedContract]);
 
   const hasValidSpot =
     spotPrice !== null &&
@@ -1230,7 +1251,7 @@ export function OiTable({
                 : isStrong
                   ? "rgba(253, 126, 20, 0.07)"
                   : isAtmStrike
-                    ? "rgba(59, 130, 246, 0.14)"
+                    ? "rgba(59, 130, 246, 0.18)"
                     : "transparent";
 
             // Opaque composite over #1a1d21 so scrolled cells don't bleed under sticky columns
@@ -1241,13 +1262,19 @@ export function OiTable({
                 : isStrong
                   ? "#2a2420"
                   : isAtmStrike
-                    ? "#212c3d"
+                    ? "#22324a"
                     : "#1a1d21";
 
             return (
               <tr
                 key={row.token}
-                ref={isRecommended ? targetRowRef : undefined}
+                ref={
+                  isRecommended
+                    ? targetRowRef
+                    : isAtmStrike && row.optionType === "CE"
+                      ? atmRowRef
+                      : undefined
+                }
                 style={{
                   borderBottom:
                     row.optionType === "PE"
@@ -1255,7 +1282,11 @@ export function OiTable({
                       : "1px solid #2b2f33",
                   boxShadow: isRecommended
                     ? "inset 3px 0 0 #20c997, inset 0 1px 0 rgba(32, 201, 151, 0.45), inset 0 -1px 0 rgba(32, 201, 151, 0.45)"
-                    : undefined,
+                    : isAtmStrike
+                      ? row.optionType === "CE"
+                        ? "inset 3px 0 0 #60a5fa, inset 0 1px 0 rgba(96, 165, 250, 0.4)"
+                        : "inset 3px 0 0 #60a5fa, inset 0 -1px 0 rgba(96, 165, 250, 0.4)"
+                      : undefined,
 
                   /* ------------------------------------------
                      STEP 33.9
@@ -1277,14 +1308,14 @@ export function OiTable({
                     zIndex: 2,
                     width: 64,
                     minWidth: 64,
-                    padding: "8px 6px",
+                    padding: "6px 6px",
                     fontWeight: 700,
                     whiteSpace: "nowrap",
                     backgroundColor: stickyBg,
                     borderLeft: isRecommended
                       ? "3px solid #20c997"
                       : isAtmStrike
-                        ? "2px solid #3b82f6"
+                        ? "3px solid #60a5fa"
                         : "3px solid transparent",
                   }}
                 >

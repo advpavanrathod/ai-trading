@@ -716,10 +716,18 @@ export function SniperDecisionPanel({
                     color: "#fcc419",
                     fontSize: 11,
                     fontWeight: 800,
+                    lineHeight: 1.4,
+                    whiteSpace: "normal",
+                    overflowWrap: "break-word",
+                    wordBreak: "break-word",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "baseline",
+                    gap: "2px 8px",
                   }}
                 >
-                  HOLDING / DIRECTION CONFLICT — DO NOT ENTER
-                  <span style={{ fontWeight: 500, color: "#ffe066", marginLeft: 8 }}>
+                  <span>HOLDING / DIRECTION CONFLICT — DO NOT ENTER</span>
+                  <span style={{ fontWeight: 500, color: "#ffe066", minWidth: 0, overflowWrap: "break-word" }}>
                     {decision.direction === null
                       ? "Sniper direction is currently neutral; contract held briefly during consolidation."
                       : `Sniper direction (${decision.direction}) disagrees with ${recommendedContract.symbol}.`}
