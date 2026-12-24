@@ -1097,61 +1097,6 @@ export default function App() {
       );
     }
 
-    // ----------------------------------------------------------
-    // CONSOLE TABLE
-    // ----------------------------------------------------------
-
-    console.table(
-      fourLegTransition.legs.map(
-        (leg) => ({
-          Strike: leg.strike,
-          Type: leg.optionType,
-
-          "1M Previous":
-            leg.oneMinPrevious,
-
-          "1M Current":
-            leg.oneMinCurrent,
-
-          "1M Signal Changed":
-            leg.oneMinSignalChanged,
-
-          "1M Previous Direction":
-            leg.oneMinDirectionPrevious,
-
-          "1M Current Direction":
-            leg.oneMinDirectionCurrent,
-
-          "1M Direction Changed":
-            leg.oneMinDirectionChanged,
-
-          "1M Transition":
-            leg.oneMinTransition,
-
-          "5M Previous":
-            leg.fiveMinPrevious,
-
-          "5M Current":
-            leg.fiveMinCurrent,
-
-          "5M Signal Changed":
-            leg.fiveMinSignalChanged,
-
-          "5M Previous Direction":
-            leg.fiveMinDirectionPrevious,
-
-          "5M Current Direction":
-            leg.fiveMinDirectionCurrent,
-
-          "5M Direction Changed":
-            leg.fiveMinDirectionChanged,
-
-          "5M Transition":
-            leg.fiveMinTransition,
-        })
-      )
-    );
-
     debugLog(
       "============================================================"
     );
@@ -1390,7 +1335,7 @@ export default function App() {
     currentEvalTime,
     effectiveSpotTimestampSec,
     {
-      FRESH_THRESHOLD_SECONDS: 7.0,
+      FRESH_THRESHOLD_SECONDS: 5.0,
       AGING_THRESHOLD_SECONDS: 15.0,
     }
   );
@@ -1578,7 +1523,7 @@ export default function App() {
 
   const sniperVolumeConfirmed =
     liveRvolRatio !== null
-      ? liveRvolRatio >= 1.05
+      ? liveRvolRatio >= 1.0
       : coreRowsHaveLiveVolume;
 
   const sniperLiquidity =

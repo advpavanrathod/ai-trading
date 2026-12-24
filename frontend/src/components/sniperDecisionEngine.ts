@@ -674,7 +674,16 @@ export function calculateSniperDecision(
     );
   }
 
-  if (input.persistenceConfirmed === false) {
+  if (input.executionPlan && input.executionPlan.isExecutable !== true) {
+    return waitResult(
+      direction,
+      `WAIT — execution plan is not executable (${input.executionPlan.state}).`,
+      factors,
+      input
+    );
+  }
+
+  if (input.persistenceConfirmed !== true) {
     return waitResult(
       direction,
       "WAIT — confirming signal persistence (requires 2 consecutive snapshots).",

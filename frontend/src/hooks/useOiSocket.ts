@@ -587,31 +587,24 @@ export function useOiSocket(isMarketLive = false) {
           // BACKEND MARKET SIGNAL
           // ======================================================
 
-          if (
+          setMarketSignal(
             msg.marketSignal &&
-            typeof msg.marketSignal ===
-              "object"
-          ) {
-            setMarketSignal(
-              msg.marketSignal
-            );
-          }
+              typeof msg.marketSignal === "object"
+              ? msg.marketSignal
+              : null
+          );
 
           const incomingDualVwap =
             msg.dualVwapConfirmation ??
             msg.marketSignal?.dualVwapConfirmation ??
             null;
-          if (incomingDualVwap) {
-            setDualVwapConfirmation(incomingDualVwap);
-          }
+          setDualVwapConfirmation(incomingDualVwap);
 
           const incomingStraddle =
             msg.straddleMonitor ??
             msg.marketSignal?.straddleMonitor ??
             null;
-          if (incomingStraddle) {
-            setStraddleMonitor(incomingStraddle);
-          }
+          setStraddleMonitor(incomingStraddle);
 
           const effectiveMsgBias =
             msg.marketSignal?.dualVwapConfirmation?.effectiveBias ??
