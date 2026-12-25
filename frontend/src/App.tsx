@@ -280,6 +280,7 @@ export default function App() {
     recommendedContract,
     spotPrice,
     spotTimestamp,
+    brokerLagActive,
     previousSpotPrice,
     priceHistory,
     lastUpdate,
@@ -3345,6 +3346,7 @@ export default function App() {
         decision={sniperDecision}
         priceAction={priceAction}
         dataFreshness={dataFreshness}
+        brokerLagActive={brokerLagActive}
         signalPersistence={updatedPersistence}
         signalQuality={signalQuality}
         executionPlan={sniperExecutionPlan}

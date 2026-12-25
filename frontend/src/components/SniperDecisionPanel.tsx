@@ -18,6 +18,7 @@ interface SniperDecisionPanelProps {
   decision: SniperDecisionResult;
   priceAction?: PriceActionResult | null;
   dataFreshness?: FreshnessEvaluation | null;
+  brokerLagActive?: boolean;
   signalPersistence?: SignalPersistenceState | null;
   signalQuality?: SignalQualityResult | null;
   executionPlan?: SniperExecutionResult | null;
@@ -187,6 +188,7 @@ export function SniperDecisionPanel({
   decision,
   priceAction,
   dataFreshness,
+  brokerLagActive = false,
   signalPersistence,
   signalQuality,
   executionPlan,
@@ -536,6 +538,28 @@ export function SniperDecisionPanel({
                   : dataFreshness?.status === "AGING"
                     ? "#f59f00"
                     : "#e03131"
+          }
+          subtitle={
+            !marketClosed &&
+            brokerLagActive &&
+            dataFreshness &&
+            dataFreshness.status !== "FRESH" ? (
+              <span
+                style={{
+                  display: "inline-block",
+                  padding: "1px 6px",
+                  borderRadius: 4,
+                  fontSize: 9,
+                  fontWeight: 700,
+                  letterSpacing: 0.6,
+                  color: "#ffd43b",
+                  background: "rgba(245, 159, 0, 0.14)",
+                  border: "1px solid rgba(245, 159, 0, 0.45)",
+                }}
+              >
+                BROKER LAG / RECONNECTING
+              </span>
+            ) : undefined
           }
         />
 

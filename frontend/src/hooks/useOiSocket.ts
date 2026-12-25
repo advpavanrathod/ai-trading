@@ -161,6 +161,9 @@ export function useOiSocket(isMarketLive = false) {
   const [spotTimestamp, setSpotTimestamp] =
     useState<number | null>(null);
 
+  const [brokerLagActive, setBrokerLagActive] =
+    useState<boolean>(false);
+
   const [previousSpotPrice, setPreviousSpotPrice] =
     useState<number | null>(null);
 
@@ -496,6 +499,10 @@ export function useOiSocket(isMarketLive = false) {
               msg.spotTimestamp
             );
           }
+
+          setBrokerLagActive(
+            Boolean(msg.broker_lag_active)
+          );
 
           // ======================================================
           // LIVE NIFTY SPOT
@@ -947,6 +954,7 @@ export function useOiSocket(isMarketLive = false) {
     recommendedContract,
     spotPrice,
     spotTimestamp,
+    brokerLagActive,
     previousSpotPrice,
     priceHistory,
     lastUpdate,

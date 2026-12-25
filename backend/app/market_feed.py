@@ -1976,6 +1976,13 @@ class OiFeedEngine:
             atm_strike_snap = self.current_atm
             spot_price_snap = self.current_spot
             spot_timestamp_snap = self.last_spot_tick_ts
+            broker_lag_active_snap = bool(
+                not market_closed
+                and (
+                    self._ws_lag_started_mono > 0.0
+                    or not self.websocket_connected
+                )
+            )
             spot_history_items = (
                 list(self.spot_history)
                 if full_history
@@ -1999,6 +2006,8 @@ class OiFeedEngine:
             "spotPrice": spot_price_snap,
 
             "spotTimestamp": spot_timestamp_snap,
+
+            "broker_lag_active": broker_lag_active_snap,
 
             "spotHistory": spot_history_payload,
 

@@ -324,6 +324,9 @@ export interface SnapshotMessage {
   // Unix timestamp (seconds) of the last genuine live NIFTY spot tick/poll
   spotTimestamp?: number | null;
 
+  // Read-only indicator when upstream broker WebSocket is lagged or reconnecting
+  broker_lag_active?: boolean;
+
   // Backend historical NIFTY spot prices
   spotHistory?: {
     timestamp: number;
