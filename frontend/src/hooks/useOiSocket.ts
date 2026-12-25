@@ -132,6 +132,56 @@ function normalizeSpotHistory(
   );
 }
 
+const IST_OFFSET_SECONDS = 5.5 * 3600;
+
+function getIstDateKey(timestampSec: number): string {
+  return new Date((timestampSec + IST_OFFSET_SECONDS) * 1000)
+    .toISOString()
+    .slice(0, 10);
+}
+
+/**
+ * Merge a trailing backend history slice into existing frontend history,
+ * keeping it chronologically sorted, deduplicated, and capped at MAX_PRICE_HISTORY.
+ * Replaces outright only if incoming is empty or clearly belongs to a new session.
+ */
+function mergeSpotHistory(
+  prev: SpotPriceSample[],
+  incoming: SpotPriceSample[]
+): SpotPriceSample[] {
+  if (incoming.length === 0 || prev.length === 0) {
+    return incoming;
+  }
+
+  const prevFirst = prev[0];
+  const prevLast = prev[prev.length - 1];
+  const incomingLast = incoming[incoming.length - 1];
+
+  const isNewSession =
+    getIstDateKey(incomingLast.timestamp) !== getIstDateKey(prevLast.timestamp) ||
+    incomingLast.timestamp < prevFirst.timestamp;
+
+  if (isNewSession) {
+    return incoming;
+  }
+
+  const combined = [...prev, ...incoming].sort(
+    (a, b) => a.timestamp - b.timestamp
+  );
+
+  const deduped: SpotPriceSample[] = [];
+  for (const item of combined) {
+    const previous = deduped[deduped.length - 1];
+    if (previous && previous.timestamp === item.timestamp) {
+      deduped[deduped.length - 1] = item;
+    } else {
+      deduped.push(item);
+    }
+  }
+
+  return deduped.slice(-MAX_PRICE_HISTORY);
+}
+
 export function useOiSocket(isMarketLive = false) {
   const [rows, setRows] =
     useState<OiRow[]>([]);
@@ -727,7 +777,9 @@ export function useOiSocket(isMarketLive = false) {
                 }
               );
 
-              setPriceHistory(backendHistory);
+              setPriceHistory((prev) =>
+                mergeSpotHistory(prev, backendHistory)
+              );
             } else if (lastHistorySignatureRef.current !== "") {
               lastHistorySignatureRef.current = "";
               setPriceHistory([]);

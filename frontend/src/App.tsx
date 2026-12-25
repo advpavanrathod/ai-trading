@@ -355,7 +355,7 @@ export default function App() {
   // STEP 43 — Signal persistence & hysteresis state.
   const signalPersistenceRef =
     useRef<SignalPersistenceState>(INITIAL_PERSISTENCE_STATE);
-  const lastPersistenceReceiptRef = useRef<number | null>(null);
+  const lastPersistenceSnapshotSeqRef = useRef<number>(0);
 
   // ==========================================================
   // COCKPIT ERGONOMICS (FOCUS MODE & AUDIO CHIME)
@@ -1728,8 +1728,8 @@ export default function App() {
     (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
 
   const isNewSnapshotForPersistence =
-    lastReceivedAtSec !== null &&
-    lastReceivedAtSec !== lastPersistenceReceiptRef.current;
+    snapshotSeq > 0 &&
+    snapshotSeq !== lastPersistenceSnapshotSeqRef.current;
 
   const updatedPersistence =
     hasHardInvalidation || isNewSnapshotForPersistence
@@ -1746,10 +1746,10 @@ export default function App() {
     if (hasHardInvalidation || isNewSnapshotForPersistence) {
       signalPersistenceRef.current = updatedPersistence;
       if (isNewSnapshotForPersistence) {
-        lastPersistenceReceiptRef.current = lastReceivedAtSec;
+        lastPersistenceSnapshotSeqRef.current = snapshotSeq;
       }
     }
-  }, [hasHardInvalidation, isNewSnapshotForPersistence, lastReceivedAtSec, updatedPersistence]);
+  }, [hasHardInvalidation, isNewSnapshotForPersistence, snapshotSeq, updatedPersistence]);
 
   // ==========================================================
   // STEP 38.6 — SNIPER QUALITY ENGINE
