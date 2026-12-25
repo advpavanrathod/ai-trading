@@ -1022,8 +1022,10 @@ class TestUpgrades(unittest.TestCase):
         from pathlib import Path
         from datetime import datetime as _dt
 
-        now_wall = _dt.now(tz=IST).timestamp()
+        from unittest.mock import patch
+
         t_open = _dt.now(tz=IST).replace(hour=9, minute=16, second=0, microsecond=0).timestamp()
+        t_live = _dt.now(tz=IST).replace(hour=10, minute=0, second=0, microsecond=0).timestamp()
         # Use wall-aligned timestamps when running outside market hours? Note record_day_open_oi checks time >= 09:15 IST
         ts_open = t_open
         ts_peak = t_open + 1200.0
@@ -1043,16 +1045,16 @@ class TestUpgrades(unittest.TestCase):
             feed1 = OiFeedEngine()
             feed1.token_states["CE_25650"] = ce
             feed1.contract_history_map[(25650.0, "CE")] = ce.history
-            feed1._save_session_cache(cache_file)
+            with patch("app.market_feed.time.time", return_value=t_live):
+                feed1._save_session_cache(cache_file)
 
-            feed2 = OiFeedEngine()
-            loaded = feed2._load_session_cache(cache_file)
+                feed2 = OiFeedEngine()
+                loaded = feed2._load_session_cache(cache_file)
             self.assertTrue(loaded)
             self.assertEqual(
                 feed2.peak_day_oi_map[(25650.0, "CE")][1],
                 1_150_000.0,
             )
-            _ = now_wall
 
         # Key Takeaway & +10 Scoring Bonus verification
         ce_row = {
