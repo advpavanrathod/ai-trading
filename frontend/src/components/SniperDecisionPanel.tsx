@@ -139,7 +139,8 @@ function getFactorShortLabel(label: string): string {
 
 function getShortFactorReason(
   key: string,
-  reason: string
+  reason: string,
+  confirmationCount?: number
 ): string {
   const lower = reason.toLowerCase();
   if (key === "DATA_READY" && lower.includes("market closed")) {
@@ -160,7 +161,9 @@ function getShortFactorReason(
     if (lower.includes("neutral")) return "Straddle NEUTRAL";
   }
   if (key === "SIGNAL_PERSISTENCE") {
-    return "Confirming 2 snaps";
+    return typeof confirmationCount === "number" && Number.isFinite(confirmationCount)
+      ? `Confirming ${confirmationCount}/2 snaps`
+      : "Confirming 0/2 snaps";
   }
   if (key === "SESSION_CUTOFF") {
     if (lower.includes("market closed")) {
@@ -468,7 +471,7 @@ export function SniperDecisionPanel({
                   lineHeight: 1.25,
                 }}
               >
-                {`Signal model ${signalQuality.scoreBreakdown.total}: Base ${signalQuality.scoreBreakdown.base} · MTF ${signalQuality.scoreBreakdown.timeframeAlignment} · OI ${signalQuality.scoreBreakdown.oiConfidence} · BO ${signalQuality.scoreBreakdown.breakout} · 4-Leg ${signalQuality.scoreBreakdown.fourLeg} `}
+                {`Step 37 Signal model (${signalQuality.scoreBreakdown.total}): Base ${signalQuality.scoreBreakdown.base} · MTF ${signalQuality.scoreBreakdown.timeframeAlignment} · OI ${signalQuality.scoreBreakdown.oiConfidence} · BO ${signalQuality.scoreBreakdown.breakout} · 4-Leg ${signalQuality.scoreBreakdown.fourLeg} `}
                 <strong style={{ color: "#e9ecef" }}>{`[${signalQuality.grade}]`}</strong>
               </span>
             ) : (
@@ -568,7 +571,7 @@ export function SniperDecisionPanel({
           value={
             signalPersistence
               ? `${signalPersistence.confirmationCount} snaps (${signalPersistence.hysteresisState})`
-              : "READY"
+              : "WAITING"
           }
           valueColor={
             signalPersistence?.isConfirmed
@@ -1466,7 +1469,11 @@ export function SniperDecisionPanel({
                           overflowWrap: "break-word",
                         }}
                       >
-                        {getShortFactorReason(factor.key, displayReason)}
+                        {getShortFactorReason(
+                          factor.key,
+                          displayReason,
+                          signalPersistence?.confirmationCount
+                        )}
                       </div>
                     )}
                   </div>

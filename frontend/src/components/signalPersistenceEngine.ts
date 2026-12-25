@@ -235,7 +235,7 @@ export function updateSignalPersistence(
     return {
       ...currentState,
       opposingCount: currentState.opposingCount + 1,
-      hysteresisState: "PERSISTING",
+      hysteresisState: currentState.hysteresisState,
       isConfirmed: currentState.isConfirmed,
     };
   }

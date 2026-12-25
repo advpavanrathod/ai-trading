@@ -284,6 +284,8 @@ function waitResult(
     optionExecutionPlan,
     dualVwapConfirmation: input?.dualVwapConfirmation ?? null,
     straddleMonitor: input?.straddleMonitor ?? null,
+    persistenceConfirmed: input?.persistenceConfirmed,
+    entryCutoffBlocked: input?.entryCutoffBlocked,
   };
 }
 
@@ -747,5 +749,7 @@ export function calculateSniperDecision(
     optionExecutionPlan: input.optionExecutionPlan ?? null,
     dualVwapConfirmation: input.dualVwapConfirmation ?? null,
     straddleMonitor: input.straddleMonitor ?? null,
+    persistenceConfirmed: input.persistenceConfirmed,
+    entryCutoffBlocked: input.entryCutoffBlocked,
   };
 }
