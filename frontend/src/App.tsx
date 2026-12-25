@@ -1104,6 +1104,9 @@ export default function App() {
 
         confirmationState:
           priceActionConfirmationRef.current,
+
+        marketClosed:
+          isMarketClosedOrPost,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [engineEpoch]
@@ -2932,19 +2935,19 @@ export default function App() {
                 border: `1px solid ${straddleTone.border}`,
               }}
             >
-              <span>Strad: {effectiveStraddleMonitor?.straddleState ?? "WARM"}</span>
+              <span>Strad: {effectiveStraddleMonitor?.straddleState ?? "WARMING_UP"}</span>
               {effectiveStraddleMonitor?.netChange !== null &&
               effectiveStraddleMonitor?.netChange !== undefined &&
               effectiveStraddleMonitor?.pctChange !== null &&
               effectiveStraddleMonitor?.pctChange !== undefined ? (
                 <span>
                   ({effectiveStraddleMonitor.netChange >= 0 ? "+" : ""}
-                  {effectiveStraddleMonitor.netChange.toFixed(1)} /{" "}
+                  {effectiveStraddleMonitor.netChange.toFixed(2)} /{" "}
                   {effectiveStraddleMonitor.pctChange >= 0 ? "+" : ""}
-                  {effectiveStraddleMonitor.pctChange.toFixed(1)}%)
+                  {effectiveStraddleMonitor.pctChange.toFixed(2)}%)
                 </span>
               ) : effectiveStraddleMonitor?.combinedAtmPremium != null ? (
-                <span>(₹{effectiveStraddleMonitor.combinedAtmPremium.toFixed(1)})</span>
+                <span>(₹{effectiveStraddleMonitor.combinedAtmPremium.toFixed(2)})</span>
               ) : null}
             </div>
 

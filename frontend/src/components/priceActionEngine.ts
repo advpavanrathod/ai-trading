@@ -48,6 +48,7 @@ export type PriceActionInput = {
   currentPrice: number | null;
   history: PriceSample[];
   confirmationState?: PriceActionConfirmationState | null;
+  marketClosed?: boolean;
 };
 
 export type PriceActionResult = {
@@ -291,7 +292,7 @@ export function getNextPriceActionConfirmationState(
 }
 
 export function calculatePriceActionConfirmation(input: PriceActionInput): PriceActionResult {
-  const { overallBias, currentPrice, history, confirmationState } = input;
+  const { overallBias, currentPrice, history, confirmationState, marketClosed } = input;
   const empty = (reason: string): PriceActionResult => ({
     status: "WAIT",
     bias: "NEUTRAL",
@@ -331,6 +332,8 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
       reason,
     },
   });
+
+  if (marketClosed) return empty("Market is closed — price action paused.");
 
   if (currentPrice === null || !Number.isFinite(currentPrice)) return empty("WAIT — NIFTY spot price is unavailable.");
 
