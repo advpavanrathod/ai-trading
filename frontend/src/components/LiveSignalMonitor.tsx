@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DEFAULT_FRESHNESS_CONFIG } from "./signalPersistenceEngine";
 
 export type LiveSignalLifecycle =
   | "WAITING"
@@ -653,12 +654,14 @@ export default function LiveSignalMonitor({
     !marketClosed &&
     (!websocketConnected ||
       (freshnessSeconds !== null &&
-        freshnessSeconds > 15));
+        freshnessSeconds >
+          DEFAULT_FRESHNESS_CONFIG.AGING_THRESHOLD_SECONDS));
 
   const frozen =
     !marketClosed &&
     lastFrontendChange !== null &&
-    Date.now() - lastFrontendChange > 15_000 &&
+    Date.now() - lastFrontendChange >
+      DEFAULT_FRESHNESS_CONFIG.AGING_THRESHOLD_SECONDS * 1000 &&
     spotPrice !== null &&
     websocketConnected;
 
@@ -804,7 +807,8 @@ export default function LiveSignalMonitor({
       : stale || frozen
         ? "bad"
         : freshnessSeconds !== null &&
-            freshnessSeconds > 5
+            freshnessSeconds >
+              DEFAULT_FRESHNESS_CONFIG.FRESH_THRESHOLD_SECONDS
           ? "warning"
           : "good";
 

@@ -140,14 +140,6 @@ def get_atm_strike(spot_price: float, step: int = 50) -> float:
     return round(spot_price / step) * step
 
 
-# def get_target_strikes(spot_price: float, step: int = 50, count: int = 3) -> list:
-#     """
-#     ATM strike, then `count` strikes stepped downward.
-#     e.g. spot=24500, step=50, count=3 -> [24450.0, 24400.0, 24350.0]
-#     """
-#     atm = get_atm_strike(spot_price, step)
-#     return [round(atm - step * i, 2) for i in range(1, count + 1)]
-
 def get_target_strikes(spot_price: float, step: int = 50, count: int = 3) -> list:
     """
     ATM strike, plus `count` strikes above and `count` strikes below it

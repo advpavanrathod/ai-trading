@@ -686,7 +686,7 @@ def evaluate_aggregate_oi_flow(
     persistence_scores = []
     rvol_ratios = []
 
-    for token, state in token_states.items():
+    for state in token_states.values():
         if not hasattr(state, "history") or not state.history:
             continue
 

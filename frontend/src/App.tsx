@@ -17,26 +17,6 @@ import type {
 } from "./types";
 import LiveSignalMonitor from "./components/LiveSignalMonitor";
 
-// import {
-//   calculateSniperAgreement,
-//   type SniperAgreementResult,
-// } from "./components/sniperAgreementEngine";
-
-// import {
-//   calculateSniperQuality,
-//   type SniperQualityResult,
-// } from "./components/sniperQualityEngine";
-
-// import {
-//   calculateSniperTrigger,
-//   type SniperTriggerResult,
-// } from "./components/sniperTriggerEngine";
-
-// import {
-//   calculateSniperDecision,
-//   type SniperDecisionResult,
-// } from "./components/sniperDecisionEngine";
-
 import {
   calculateSniperAgreement,
   inferAtmOiAgreement,

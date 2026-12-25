@@ -554,7 +554,7 @@ class OiFeedEngine:
 
         self.last_cache_save_ts = 0.0
 
-        self._prev_sniper_ready: bool = False
+        self._prev_sniper_ready: bool = False  # retained for test_snapshot_journal_requires_score_at_least_75
         self._last_logged_signal_key: tuple[str, str] | None = None
         self._last_logged_signal_ts: float = 0.0
 
@@ -1428,7 +1428,6 @@ class OiFeedEngine:
             return
 
         fmt = "%Y-%m-%d %H:%M"
-        from_spot_str = from_spot_ist.strftime(fmt)
         from_open_str = session_open_ist.strftime(fmt)
         to_str = now_ist.strftime(fmt)
 
@@ -1542,7 +1541,7 @@ class OiFeedEngine:
                 consecutive_timeouts += 1
                 logger.warning(
                     "Spot historical backfill timed out after %.1fs.",
-                    BACKFILL_CALL_TIMEOUT_SECONDS,
+                    6.0,
                 )
             except Exception as exc:
                 logger.warning("Spot historical backfill skipped: %s", exc)
@@ -1777,8 +1776,6 @@ class OiFeedEngine:
         delta_15m_seconds = getattr(settings, "DELTA_OI_15M_SECONDS", 900)
 
         payload_rows = []
-        should_log_journal = False
-        log_spot_price = None
         market_signal = None
 
         with self._state_lock:
@@ -1916,7 +1913,7 @@ class OiFeedEngine:
             for row in payload_rows:
                 by_strike.setdefault(row["strike"], {})[row["optionType"]] = row
 
-            for strike_val, pair in by_strike.items():
+            for pair in by_strike.values():
                 takeaway = compute_strike_key_takeaway(
                     pair.get("CE"),
                     pair.get("PE"),
@@ -1975,8 +1972,6 @@ class OiFeedEngine:
             # lacks the frontend's 8-leg Agreement, Four-Leg Stability, Trigger, and
             # Signal Persistence engines. Verified TRADE_READY signals are logged via
             # POST /api/journal instead.
-            current_sniper_ready = False
-            self._prev_sniper_ready = current_sniper_ready
 
             atm_strike_snap = self.current_atm
             spot_price_snap = self.current_spot
@@ -3300,9 +3295,6 @@ class OiFeedEngine:
                     "Unable to fetch live NIFTY spot: %s",
                     exc,
                 )
-
-                with self._state_lock:
-                    spot = self.current_spot
 
             if should_resubscribe:
                 now_mono = time.monotonic()
