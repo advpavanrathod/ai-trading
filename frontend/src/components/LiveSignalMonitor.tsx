@@ -804,7 +804,7 @@ export default function LiveSignalMonitor({
       : stale || frozen
         ? "bad"
         : freshnessSeconds !== null &&
-            freshnessSeconds > 7
+            freshnessSeconds > 5
           ? "warning"
           : "good";
 

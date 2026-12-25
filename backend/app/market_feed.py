@@ -597,9 +597,12 @@ class OiFeedEngine:
         self._next_strikes_load_ts: float = 0.0
         self._ws_generation: int = 0
         self._ws_reconnect_backoff = 10.0
+        self._ws_lag_reconnect_backoff = 30.0
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
+        self._ws_fresh_since_mono = 0.0
+        self._last_ws_open_mono = 0.0
         self._last_spot_resubscribe_mono = 0.0
 
         # ----------------------------------------------------
@@ -2354,6 +2357,7 @@ class OiFeedEngine:
                                 now_mono = time.monotonic()
                                 if self._ws_lag_started_mono <= 0.0:
                                     self._ws_lag_started_mono = now_mono
+                                self._ws_fresh_since_mono = 0.0
                                 logger.debug(
                                     "Dropping lagged NIFTY Spot WS tick: "
                                     "ws_ts=%.2f wall=%.2f delta=%.1fs.",
@@ -2530,6 +2534,7 @@ class OiFeedEngine:
                             now_mono = time.monotonic()
                             if self._ws_lag_started_mono <= 0.0:
                                 self._ws_lag_started_mono = now_mono
+                            self._ws_fresh_since_mono = 0.0
                             if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
                                 state.last_ts_lag_warn_ts = now_mono
                                 logger.warning(
@@ -2577,7 +2582,15 @@ class OiFeedEngine:
                 state.last_ws_tick_ts = ws_now
                 self.last_ws_option_tick_ts = ws_now
                 self._ws_lag_started_mono = 0.0
-                self._last_fresh_ws_mono = time.monotonic()
+                now_fresh_mono = time.monotonic()
+                self._last_fresh_ws_mono = now_fresh_mono
+                if self._ws_fresh_since_mono <= 0.0:
+                    self._ws_fresh_since_mono = now_fresh_mono
+                elif (
+                    self._ws_lag_reconnect_backoff > 30.0
+                    and (now_fresh_mono - self._ws_fresh_since_mono) >= 60.0
+                ):
+                    self._ws_lag_reconnect_backoff = 30.0
                 self.option_tick_count += 1
                 opt_tick_num = self.option_tick_count
 
@@ -2666,10 +2679,10 @@ class OiFeedEngine:
 
         self.websocket_connected = True
         self._ws_reconnect_backoff = 10.0
-        self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
-        self._last_spot_resubscribe_mono = 0.0
+        self._ws_fresh_since_mono = 0.0
+        self._last_ws_open_mono = time.monotonic()
 
         logger.info(
             "NFO/NSE SmartWebSocketV2 connected."
@@ -3293,7 +3306,14 @@ class OiFeedEngine:
 
             if should_resubscribe:
                 now_mono = time.monotonic()
-                if (now_mono - self._last_spot_resubscribe_mono) >= 20.0:
+                recently_opened = (
+                    self._last_ws_open_mono > 0.0
+                    and (now_mono - self._last_ws_open_mono) < 20.0
+                )
+                if (
+                    not recently_opened
+                    and (now_mono - self._last_spot_resubscribe_mono) >= 20.0
+                ):
                     self._last_spot_resubscribe_mono = now_mono
                     try:
                         await asyncio.wait_for(
@@ -3649,17 +3669,23 @@ class OiFeedEngine:
                     else lag_duration
                 )
                 if (
-                    lag_duration >= 10.0
-                    and since_fresh >= 10.0
+                    lag_duration >= 20.0
+                    and since_fresh >= 20.0
                     and now_mono >= self._next_ws_reconnect_ts
                 ):
+                    cooldown = max(30.0, self._ws_lag_reconnect_backoff)
+                    self._next_ws_reconnect_ts = now_mono + cooldown
+                    self._ws_lag_reconnect_backoff = min(120.0, cooldown * 2.0)
                     logger.warning(
-                        "WebSocket ticks lagged >15s for %.1fs with no fresh tick; forcing reconnect.",
+                        "WebSocket ticks lagged >15s for %.1fs with no fresh tick; "
+                        "forcing reconnect (cooldown=%.1fs, next backoff=%.1fs).",
                         lag_duration,
+                        cooldown,
+                        self._ws_lag_reconnect_backoff,
                     )
                     self._ws_lag_started_mono = 0.0
+                    self._ws_fresh_since_mono = 0.0
                     self.websocket_connected = False
-                    self._next_ws_reconnect_ts = now_mono + 30.0
                     if self._recreate_websocket():
                         await self._start_websocket()
                     else:
