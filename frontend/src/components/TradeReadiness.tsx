@@ -28,6 +28,8 @@ interface TradeReadinessResult {
 
   oneMinBias: Bias;
   fiveMinBias: Bias;
+  oneMinStrength: number;
+  fiveMinStrength: number;
 
   ceBullish: number;
   ceBearish: number;
@@ -551,6 +553,8 @@ function calculateTradeReadiness(
 
       oneMinBias: oneMin.bias,
       fiveMinBias: fiveMin.bias,
+      oneMinStrength: oneMin.strength,
+      fiveMinStrength: fiveMin.strength,
 
       ceBullish: chain.ceBullish,
       ceBearish: chain.ceBearish,
@@ -582,6 +586,8 @@ function calculateTradeReadiness(
 
       oneMinBias: oneMin.bias,
       fiveMinBias: fiveMin.bias,
+      oneMinStrength: oneMin.strength,
+      fiveMinStrength: fiveMin.strength,
 
       ceBullish: chain.ceBullish,
       ceBearish: chain.ceBearish,
@@ -616,6 +622,8 @@ function calculateTradeReadiness(
 
       oneMinBias: oneMin.bias,
       fiveMinBias: fiveMin.bias,
+      oneMinStrength: oneMin.strength,
+      fiveMinStrength: fiveMin.strength,
 
       ceBullish: chain.ceBullish,
       ceBearish: chain.ceBearish,
@@ -683,6 +691,8 @@ function calculateTradeReadiness(
 
         oneMinBias: oneMin.bias,
         fiveMinBias: fiveMin.bias,
+        oneMinStrength: oneMin.strength,
+        fiveMinStrength: fiveMin.strength,
 
         ceBullish: chain.ceBullish,
         ceBearish: chain.ceBearish,
@@ -711,6 +721,8 @@ function calculateTradeReadiness(
 
       oneMinBias: oneMin.bias,
       fiveMinBias: fiveMin.bias,
+      oneMinStrength: oneMin.strength,
+      fiveMinStrength: fiveMin.strength,
 
       ceBullish: chain.ceBullish,
       ceBearish: chain.ceBearish,
@@ -770,6 +782,8 @@ if (!priceActionConfirmed) {
 
     oneMinBias: oneMin.bias,
     fiveMinBias: fiveMin.bias,
+    oneMinStrength: oneMin.strength,
+    fiveMinStrength: fiveMin.strength,
 
     ceBullish: chain.ceBullish,
     ceBearish: chain.ceBearish,
@@ -989,7 +1003,7 @@ export function TradeReadiness({
         }}
       >
         <Check
-          label={`1M ${result.oneMinBias}`}
+          label={`1M ${result.oneMinBias} (${result.oneMinStrength}%)`}
           value={
             overallBias !== "NEUTRAL" &&
             result.oneMinBias === overallBias
@@ -997,7 +1011,7 @@ export function TradeReadiness({
         />
 
         <Check
-          label={`5M ${result.fiveMinBias}`}
+          label={`5M ${result.fiveMinBias} (${result.fiveMinStrength}%)`}
           value={
             overallBias !== "NEUTRAL" &&
             result.fiveMinBias === overallBias
@@ -1076,8 +1090,7 @@ export function TradeReadiness({
           color: "#868e96",
         }}
       >
-        READY = structural alignment only. Wait for
-        price-action/entry confirmation before placing a trade.
+        READY = structural alignment, price-action confirmation, and Sniper trigger readiness. Still verify risk before placing a trade.
       </div>
     </div>
   );
