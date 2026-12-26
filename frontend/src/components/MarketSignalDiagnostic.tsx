@@ -35,6 +35,26 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
     breakdown,
   } = marketSignal;
 
+  const isFiniteNum = (v: unknown): v is number =>
+    typeof v === "number" && Number.isFinite(v);
+  const fmtFixed = (v: unknown, digits: number, fallback = "--"): string =>
+    isFiniteNum(v) ? v.toFixed(digits) : fallback;
+  const fmtSigned = (v: unknown, digits?: number): string => {
+    if (!isFiniteNum(v)) return "--";
+    const formatted = digits !== undefined ? v.toFixed(digits) : String(v);
+    return v >= 0 ? `+${formatted}` : formatted;
+  };
+
+  const safeDirection = typeof direction === "string" && direction ? direction : "NEUTRAL";
+  const safeReason = typeof reason === "string" && reason ? reason : "--";
+  const s5Dir = structure5m?.direction ?? "NEUTRAL";
+  const s3Dir = impulse3m?.direction ?? "NEUTRAL";
+  const s1Dir = execution1m?.direction ?? "NEUTRAL";
+  const oiBias = oiFlow?.bias ?? "NEUTRAL";
+  const oiAccel = oiFlow?.acceleration ?? "--";
+  const oiPersistence = oiFlow?.persistence ?? "--";
+  const rvolLevel = relativeVolume?.level ?? "LOW";
+
   // Direction color helper
   const getDirectionColor = (dir: string) => {
     switch (dir) {
@@ -81,11 +101,18 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
   };
 
   const spotDiff =
-    spotPrice !== null && spotPrice !== undefined && previousSpotPrice !== null && previousSpotPrice !== undefined
+    isFiniteNum(spotPrice) && isFiniteNum(previousSpotPrice)
       ? spotPrice - previousSpotPrice
       : 0;
 
-  const dirColor = getDirectionColor(direction);
+  const dirColor = getDirectionColor(safeDirection);
+  const confidenceColor = isFiniteNum(confidence)
+    ? confidence >= 75
+      ? "#3fb950"
+      : confidence >= 50
+        ? "#d29922"
+        : "#f85149"
+    : "#8b949e";
 
   return (
     <div style={containerStyle}>
@@ -98,7 +125,7 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
             </span>
             <div style={{ display: "flex", alignItems: "baseline", gap: "6px" }}>
               <span style={{ fontSize: "18px", fontWeight: "700", color: "#f0f6fc", fontFamily: "monospace" }}>
-                {spotPrice !== null && spotPrice !== undefined ? spotPrice.toFixed(2) : "--"}
+                {fmtFixed(spotPrice, 2)}
               </span>
               {spotDiff !== 0 && (
                 <span
@@ -126,7 +153,7 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
             }}
           >
             <span style={{ fontSize: "16px", fontWeight: "800", color: dirColor, letterSpacing: "0.5px" }}>
-              {direction.replace("_", " ")}
+              {safeDirection.replace("_", " ")}
             </span>
             <span
               style={{
@@ -138,7 +165,7 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
                 borderRadius: "4px",
               }}
             >
-              {score.toFixed(0)} / 100
+              {fmtFixed(score, 0)} / 100
             </span>
           </div>
         </div>
@@ -147,8 +174,8 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
           {/* Confidence Meter */}
           <div style={{ textAlign: "right" }}>
             <div style={{ fontSize: "11px", color: "#8b949e", textTransform: "uppercase" }}>Confidence</div>
-            <div style={{ fontSize: "15px", fontWeight: "700", color: confidence >= 75 ? "#3fb950" : confidence >= 50 ? "#d29922" : "#f85149" }}>
-              {confidence.toFixed(0)}%
+            <div style={{ fontSize: "15px", fontWeight: "700", color: confidenceColor }}>
+              {fmtFixed(confidence, 0)}%
             </div>
           </div>
         </div>
@@ -160,12 +187,12 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
         <div style={cardStyle}>
           <div style={cardLabelStyle}>5M STRUCTURE</div>
           <div style={{ display: "flex", alignItems: "center", gap: "6px", margin: "4px 0" }}>
-            <span style={{ color: getDirectionColor(structure5m.direction), fontWeight: "700", fontSize: "14px" }}>
-              {getArrow(structure5m.direction, structure5m.strength)} {structure5m.direction}
+            <span style={{ color: getDirectionColor(s5Dir), fontWeight: "700", fontSize: "14px" }}>
+              {getArrow(s5Dir, structure5m?.strength)} {s5Dir}
             </span>
           </div>
           <div style={cardSubtextStyle}>
-            {structure5m.change >= 0 ? `+${structure5m.change}` : structure5m.change} pts ({structure5m.score.toFixed(0)}/25)
+            {fmtSigned(structure5m?.change)} pts ({fmtFixed(structure5m?.score, 0)}/25)
           </div>
         </div>
 
@@ -173,12 +200,12 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
         <div style={cardStyle}>
           <div style={cardLabelStyle}>3M IMPULSE</div>
           <div style={{ display: "flex", alignItems: "center", gap: "6px", margin: "4px 0" }}>
-            <span style={{ color: getDirectionColor(impulse3m.direction), fontWeight: "700", fontSize: "14px" }}>
-              {getArrow(impulse3m.direction, impulse3m.strength)} {impulse3m.direction}
+            <span style={{ color: getDirectionColor(s3Dir), fontWeight: "700", fontSize: "14px" }}>
+              {getArrow(s3Dir, impulse3m?.strength)} {s3Dir}
             </span>
           </div>
           <div style={cardSubtextStyle}>
-            {impulse3m.change >= 0 ? `+${impulse3m.change}` : impulse3m.change} pts ({impulse3m.score.toFixed(0)}/25)
+            {fmtSigned(impulse3m?.change)} pts ({fmtFixed(impulse3m?.score, 0)}/25)
           </div>
         </div>
 
@@ -186,12 +213,12 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
         <div style={cardStyle}>
           <div style={cardLabelStyle}>1M EXECUTION</div>
           <div style={{ display: "flex", alignItems: "center", gap: "6px", margin: "4px 0" }}>
-            <span style={{ color: getDirectionColor(execution1m.direction), fontWeight: "700", fontSize: "14px" }}>
-              {getArrow(execution1m.direction)} {execution1m.direction}
+            <span style={{ color: getDirectionColor(s1Dir), fontWeight: "700", fontSize: "14px" }}>
+              {getArrow(s1Dir)} {s1Dir}
             </span>
           </div>
           <div style={cardSubtextStyle}>
-            {execution1m.change >= 0 ? `+${execution1m.change}` : execution1m.change} pts ({execution1m.score.toFixed(0)}/20)
+            {fmtSigned(execution1m?.change)} pts ({fmtFixed(execution1m?.score, 0)}/20)
           </div>
         </div>
 
@@ -199,23 +226,23 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
         <div style={cardStyle}>
           <div style={cardLabelStyle}>OI FLOW & PERSISTENCE</div>
           <div style={{ display: "flex", alignItems: "center", gap: "6px", margin: "4px 0" }}>
-            <span style={{ color: getDirectionColor(oiFlow.bias), fontWeight: "700", fontSize: "13px" }}>
-              {oiFlow.changePct >= 0 ? `+${oiFlow.changePct.toFixed(2)}%` : `${oiFlow.changePct.toFixed(2)}%`}
+            <span style={{ color: getDirectionColor(oiBias), fontWeight: "700", fontSize: "13px" }}>
+              {isFiniteNum(oiFlow?.changePct) ? `${fmtSigned(oiFlow.changePct, 2)}%` : "--"}
             </span>
             <span
               style={{
                 fontSize: "10px",
                 padding: "2px 5px",
                 borderRadius: "3px",
-                backgroundColor: oiFlow.acceleration === "ACCELERATING" ? "#238636" : "#21262d",
+                backgroundColor: oiAccel === "ACCELERATING" ? "#238636" : "#21262d",
                 color: "#f0f6fc",
               }}
             >
-              {oiFlow.acceleration}
+              {oiAccel}
             </span>
           </div>
           <div style={cardSubtextStyle}>
-            Persistence: <strong>{oiFlow.persistence}</strong> ({oiFlow.score.toFixed(0)}/15)
+            Persistence: <strong>{oiPersistence}</strong> ({fmtFixed(oiFlow?.score, 0)}/15)
           </div>
         </div>
 
@@ -224,7 +251,7 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
           <div style={cardLabelStyle}>RELATIVE VOLUME (RVOL)</div>
           <div style={{ display: "flex", alignItems: "center", gap: "6px", margin: "4px 0" }}>
             <span style={{ fontSize: "15px", fontWeight: "800", color: "#f0f6fc", fontFamily: "monospace" }}>
-              {relativeVolume.ratio.toFixed(1)}x
+              {fmtFixed(relativeVolume?.ratio, 1)}x
             </span>
             <span
               style={{
@@ -232,34 +259,34 @@ export const MarketSignalDiagnostic: React.FC<MarketSignalDiagnosticProps> = ({
                 fontWeight: "700",
                 padding: "2px 6px",
                 borderRadius: "3px",
-                backgroundColor: `${getRvolColor(relativeVolume.level)}25`,
-                color: getRvolColor(relativeVolume.level),
-                border: `1px solid ${getRvolColor(relativeVolume.level)}50`,
+                backgroundColor: `${getRvolColor(rvolLevel)}25`,
+                color: getRvolColor(rvolLevel),
+                border: `1px solid ${getRvolColor(rvolLevel)}50`,
               }}
             >
-              {relativeVolume.level}
+              {rvolLevel}
             </span>
           </div>
-          <div style={cardSubtextStyle}>Score: {relativeVolume.score.toFixed(0)}/15</div>
+          <div style={cardSubtextStyle}>Score: {fmtFixed(relativeVolume?.score, 0)}/15</div>
         </div>
       </div>
 
       {/* Explanatory Rationale Box */}
       <div style={reasonContainerStyle}>
         <span style={{ color: "#58a6ff", fontWeight: "700", marginRight: "6px" }}>WHY:</span>
-        <span style={{ color: "#c9d1d9", fontSize: "12px", lineHeight: "1.4" }}>{reason}</span>
+        <span style={{ color: "#c9d1d9", fontSize: "12px", lineHeight: "1.4" }}>{safeReason}</span>
       </div>
 
       {/* Compact Score Breakdown Progress */}
       <div style={breakdownContainerStyle}>
         <span style={{ fontSize: "10px", color: "#8b949e", textTransform: "uppercase" }}>Component Scoring:</span>
-        <div style={scorePillStyle}>5M: {breakdown.structure5m.toFixed(0)}/25</div>
-        <div style={scorePillStyle}>3M: {breakdown.impulse3m.toFixed(0)}/25</div>
-        <div style={scorePillStyle}>1M: {breakdown.execution1m.toFixed(0)}/20</div>
-        <div style={scorePillStyle}>OI: {breakdown.oi.toFixed(0)}/15</div>
-        <div style={scorePillStyle}>RVOL: {breakdown.volume.toFixed(0)}/15</div>
+        <div style={scorePillStyle}>5M: {fmtFixed(breakdown?.structure5m, 0)}/25</div>
+        <div style={scorePillStyle}>3M: {fmtFixed(breakdown?.impulse3m, 0)}/25</div>
+        <div style={scorePillStyle}>1M: {fmtFixed(breakdown?.execution1m, 0)}/20</div>
+        <div style={scorePillStyle}>OI: {fmtFixed(breakdown?.oi, 0)}/15</div>
+        <div style={scorePillStyle}>RVOL: {fmtFixed(breakdown?.volume, 0)}/15</div>
         <div style={{ fontSize: "11px", fontWeight: "700", color: "#f0f6fc", marginLeft: "auto" }}>
-          Total: {breakdown.total.toFixed(0)} / 100
+          Total: {fmtFixed(breakdown?.total, 0)} / 100
         </div>
       </div>
     </div>

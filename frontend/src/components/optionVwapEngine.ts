@@ -19,10 +19,20 @@ export const OPTION_VWAP_CONFIG = {
 
 function distancePercentFromVwap(row: OiRow | undefined): number | null {
   const vwap = row?.vwap10m;
-  if (!row || vwap === null || vwap === undefined || vwap <= 0) {
+  const ltp = row?.ltp;
+  if (
+    !row ||
+    ltp === null ||
+    ltp === undefined ||
+    !Number.isFinite(ltp) ||
+    vwap === null ||
+    vwap === undefined ||
+    !Number.isFinite(vwap) ||
+    vwap <= 0
+  ) {
     return null;
   }
-  return ((row.ltp - vwap) / vwap) * 100;
+  return ((ltp - vwap) / vwap) * 100;
 }
 
 function optionBias(row: OiRow | undefined): VwapBias {

@@ -130,8 +130,11 @@ def get_current_nifty_price(smart_api) -> float:
         mode="LTP",
         exchangeTokens={"NSE": [settings.NIFTY_INDEX_TOKEN]},
     )
-    fetched = resp.get("data", {}).get("fetched", [])
-    if not fetched:
+    if not isinstance(resp, dict):
+        raise ValueError(f"Could not fetch NIFTY spot price. Raw response: {resp}")
+    data_obj = resp.get("data")
+    fetched = data_obj.get("fetched", []) if isinstance(data_obj, dict) else []
+    if not isinstance(fetched, list) or not fetched:
         raise ValueError(f"Could not fetch NIFTY spot price. Raw response: {resp}")
     return float(fetched[0]["ltp"])
 

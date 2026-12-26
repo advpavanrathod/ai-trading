@@ -172,10 +172,11 @@ export function calculateExecutionPlan(
       input.direction === "LONG" ? entryPrice + risk * 2.5 : entryPrice - risk * 2.5
     );
 
-    reward1 = roundPrice(Math.abs(target1! - entryPrice));
+    if (target1 !== null && Number.isFinite(target1) && target1 > 0) {
+      reward1 = roundPrice(Math.abs(target1 - entryPrice));
+      riskReward1 = Number((reward1 / risk).toFixed(2));
+    }
     reward2 = roundPrice(Math.abs(target2! - entryPrice));
-
-    riskReward1 = Number((reward1 / risk).toFixed(2));
     riskReward2 = Number((reward2 / risk).toFixed(2));
   } else {
     // Diagnostic-only fallback levels (NEVER used to create executable trade without valid structure)

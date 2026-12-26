@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 from collections import deque
@@ -553,6 +554,7 @@ class OiFeedEngine:
         self.orb_low: float | None = None
 
         self.last_cache_save_ts = 0.0
+        self._cache_save_lock = threading.Lock()
 
         self._prev_sniper_ready: bool = False  # retained for test_snapshot_journal_requires_score_at_least_75
         self._last_logged_signal_key: tuple[str, str] | None = None
@@ -1027,9 +1029,29 @@ class OiFeedEngine:
                 },
             }
 
-            tmp_path = target.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp_path, target)
+            tmp_path: Path | None = None
+            with self._cache_save_lock:
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=target.parent,
+                        prefix=f".{target.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tmp_file:
+                        tmp_path = Path(tmp_file.name)
+                        json.dump(payload, tmp_file)
+                        tmp_file.flush()
+                        os.fsync(tmp_file.fileno())
+                    os.replace(tmp_path, target)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None and tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
             logger.debug(
                 "Saved OI session cache: date=%s open_keys=%d hist_keys=%d straddle=%d",
                 today_ist,
@@ -2941,11 +2963,12 @@ class OiFeedEngine:
 
         loop = asyncio.get_running_loop()
 
-        self.smart_api = (
-            await loop.run_in_executor(
+        self.smart_api = await asyncio.wait_for(
+            loop.run_in_executor(
                 None,
                 login,
-            )
+            ),
+            timeout=20.0,
         )
 
         self.last_login_ts = time.time()
@@ -3410,7 +3433,7 @@ class OiFeedEngine:
 
             return
 
-        if not resp.get("status"):
+        if not isinstance(resp, dict) or not resp.get("status"):
 
             logger.error(
                 "getMarketData returned error: %s",
@@ -3423,15 +3446,14 @@ class OiFeedEngine:
 
             return
 
+        data_obj = resp.get("data")
         fetched = (
-            resp.get(
-                "data",
-                {}
-            ).get(
-                "fetched",
-                []
-            )
+            data_obj.get("fetched", [])
+            if isinstance(data_obj, dict)
+            else []
         )
+        if not isinstance(fetched, list):
+            fetched = []
 
         now = time.time()
 
