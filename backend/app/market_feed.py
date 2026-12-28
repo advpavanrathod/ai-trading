@@ -65,11 +65,13 @@ CACHE_SAVE_INTERVAL_SECONDS = 30.0
 TRADE_JOURNAL_DEDUP_SECONDS = 300.0
 CONTRACT_CACHE_WINDOW_SECONDS = 1500.0  # 25 minutes
 BACKFILL_CALL_TIMEOUT_SECONDS = 2.5
-BACKFILL_CALL_DELAY_SECONDS = 0.55
+BACKFILL_CALL_DELAY_SECONDS = 0.85
 BACKFILL_MAX_WORKERS = 4
 BACKFILL_MAX_CONSECUTIVE_TIMEOUTS = 2
-BACKFILL_RATE_LIMIT_MAX_RETRIES = 2
-BACKFILL_RATE_LIMIT_BACKOFF_SECONDS = (1.5, 3.0)
+BACKFILL_MAX_CONSECUTIVE_RATE_LIMITS = 2
+BACKFILL_FRESH_SKIP_SECONDS = 180.0
+BACKFILL_RATE_LIMIT_MAX_RETRIES = 1
+BACKFILL_RATE_LIMIT_BACKOFF_SECONDS = (2.5,)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -1506,6 +1508,7 @@ class OiFeedEngine:
 
         executor = ThreadPoolExecutor(max_workers=BACKFILL_MAX_WORKERS)
         consecutive_timeouts = 0
+        consecutive_rate_limits = 0
 
         def _call_with_timeout(fn, *args, timeout_seconds: float | None = None):
             future = executor.submit(fn, *args)
@@ -1564,67 +1567,80 @@ class OiFeedEngine:
                     raise
 
         try:
-            # 1. Backfill NIFTY spot 1M candles (dedicated 6.0s timeout with 1 automatic retry)
-            try:
-                spot_params = {
-                    "exchange": "NSE",
-                    "symboltoken": str(getattr(settings, "NIFTY_INDEX_TOKEN", "99926000")),
-                    "interval": "ONE_MINUTE",
-                    "fromdate": from_open_str,
-                    "todate": to_str,
-                }
-                spot_resp = _call_with_retry(
-                    self.smart_api.getCandleData,
-                    spot_params,
-                    timeout_seconds=6.0,
-                    retry_timeout_once=True,
-                    label="spot",
-                )
-                consecutive_timeouts = 0
-                spot_candles = spot_resp.get("data") or [] if isinstance(spot_resp, dict) else []
-                with self._state_lock:
-                    existing_spot_mins = {int(s.ts // 60) * 60 for s in self.spot_history}
-                    for candle in spot_candles:
-                        if not isinstance(candle, (list, tuple)) or len(candle) < 5:
-                            continue
-                        ts_base = _parse_iso_ts_ist(candle[0])
-                        bucket_min = int(ts_base // 60) * 60
-                        o_px, h_px, l_px, c_px = (float(candle[1]), float(candle[2]), float(candle[3]), float(candle[4]))
-                        if not all(math.isfinite(x) and x > 0.0 for x in (o_px, h_px, l_px, c_px)):
-                            continue
-                        self._record_orb_spot(float(bucket_min) + 20.0, h_px)
-                        self._record_orb_spot(float(bucket_min) + 35.0, l_px)
-                        if bucket_min in existing_spot_mins:
-                            continue
-                        for offset, px in ((5.0, o_px), (20.0, h_px), (35.0, l_px), (50.0, c_px)):
-                            self.spot_history.append(SpotSnapshot(ts=float(bucket_min) + offset, price=px))
-                        existing_spot_mins.add(bucket_min)
-                        self.current_spot = c_px
+            now_epoch = now_ist.timestamp()
+            today_ist = now_ist.date().isoformat()
 
-                    if self.spot_history:
-                        cutoff = now_ist.timestamp() - settings.HISTORY_RETENTION_SECONDS
-                        sorted_spot = [s for s in sorted(self.spot_history, key=lambda x: x.ts) if s.ts >= cutoff]
-                        self.spot_history = deque(sorted_spot)
-                        spot_count = len(self.spot_history)
-                    else:
-                        spot_count = 0
-                if spot_count:
-                    logger.info("Backfilled spot_history snapshots: count=%d", spot_count)
-            except FuturesTimeoutError:
-                consecutive_timeouts += 1
-                logger.warning(
-                    "Spot historical backfill timed out after %.1fs.",
-                    6.0,
+            # 1. Backfill NIFTY spot 1M candles (dedicated 6.0s timeout with 1 automatic retry)
+            with self._state_lock:
+                spot_is_fresh = (
+                    len(self.spot_history) >= 20
+                    and (now_epoch - self.spot_history[-1].ts) <= BACKFILL_FRESH_SKIP_SECONDS
                 )
-            except Exception as exc:
-                logger.warning("Spot historical backfill skipped: %s", exc)
-            finally:
-                if BACKFILL_CALL_DELAY_SECONDS > 0:
-                    time.sleep(BACKFILL_CALL_DELAY_SECONDS)
+            if spot_is_fresh:
+                logger.info("Skipping spot historical backfill: cached spot_history is fresh.")
+            else:
+                try:
+                    spot_params = {
+                        "exchange": "NSE",
+                        "symboltoken": str(getattr(settings, "NIFTY_INDEX_TOKEN", "99926000")),
+                        "interval": "ONE_MINUTE",
+                        "fromdate": from_open_str,
+                        "todate": to_str,
+                    }
+                    spot_resp = _call_with_retry(
+                        self.smart_api.getCandleData,
+                        spot_params,
+                        timeout_seconds=6.0,
+                        retry_timeout_once=True,
+                        label="spot",
+                    )
+                    consecutive_timeouts = 0
+                    consecutive_rate_limits = 0
+                    spot_candles = spot_resp.get("data") or [] if isinstance(spot_resp, dict) else []
+                    with self._state_lock:
+                        existing_spot_mins = {int(s.ts // 60) * 60 for s in self.spot_history}
+                        for candle in spot_candles:
+                            if not isinstance(candle, (list, tuple)) or len(candle) < 5:
+                                continue
+                            ts_base = _parse_iso_ts_ist(candle[0])
+                            bucket_min = int(ts_base // 60) * 60
+                            o_px, h_px, l_px, c_px = (float(candle[1]), float(candle[2]), float(candle[3]), float(candle[4]))
+                            if not all(math.isfinite(x) and x > 0.0 for x in (o_px, h_px, l_px, c_px)):
+                                continue
+                            self._record_orb_spot(float(bucket_min) + 20.0, h_px)
+                            self._record_orb_spot(float(bucket_min) + 35.0, l_px)
+                            if bucket_min in existing_spot_mins:
+                                continue
+                            for offset, px in ((5.0, o_px), (20.0, h_px), (35.0, l_px), (50.0, c_px)):
+                                self.spot_history.append(SpotSnapshot(ts=float(bucket_min) + offset, price=px))
+                            existing_spot_mins.add(bucket_min)
+                            self.current_spot = c_px
+
+                        if self.spot_history:
+                            cutoff = now_ist.timestamp() - settings.HISTORY_RETENTION_SECONDS
+                            sorted_spot = [s for s in sorted(self.spot_history, key=lambda x: x.ts) if s.ts >= cutoff]
+                            self.spot_history = deque(sorted_spot)
+                            spot_count = len(self.spot_history)
+                        else:
+                            spot_count = 0
+                    if spot_count:
+                        logger.info("Backfilled spot_history snapshots: count=%d", spot_count)
+                except FuturesTimeoutError:
+                    consecutive_timeouts += 1
+                    logger.warning(
+                        "Spot historical backfill timed out after %.1fs.",
+                        6.0,
+                    )
+                except Exception as exc:
+                    if _is_rate_limit_error(exc):
+                        consecutive_rate_limits += 1
+                    logger.warning("Spot historical backfill skipped: %s", exc)
+                finally:
+                    if BACKFILL_CALL_DELAY_SECONDS > 0:
+                        time.sleep(BACKFILL_CALL_DELAY_SECONDS)
 
             # 2. Backfill all tracked option tokens from 09:15 IST (Day OI, 15M ΔOI, VWAP, Straddle)
             has_oi_api = hasattr(self.smart_api, "getOIData")
-            now_epoch = now_ist.timestamp()
             retention_cutoff = now_epoch - settings.HISTORY_RETENTION_SECONDS
             with self._state_lock:
                 atm = self.current_atm
@@ -1639,6 +1655,22 @@ class OiFeedEngine:
                         consecutive_timeouts,
                     )
                     break
+                if consecutive_rate_limits >= BACKFILL_MAX_CONSECUTIVE_RATE_LIMITS:
+                    logger.warning(
+                        "Aborting option historical backfill early after %d consecutive rate-limit errors.",
+                        consecutive_rate_limits,
+                    )
+                    break
+
+                with self._state_lock:
+                    token_is_fresh = (
+                        state.day_open_date == today_ist
+                        and state.day_open_oi is not None
+                        and bool(state.history)
+                        and (now_epoch - state.history[-1].ts) <= BACKFILL_FRESH_SKIP_SECONDS
+                    )
+                if token_is_fresh:
+                    continue
 
                 try:
                     c_resp = _call_with_retry(
@@ -1653,6 +1685,7 @@ class OiFeedEngine:
                         label=f"option candles token={token}",
                     )
                     consecutive_timeouts = 0
+                    consecutive_rate_limits = 0
                     candles = c_resp.get("data") or [] if isinstance(c_resp, dict) else []
 
                     oi_by_min: dict[int, float] = {}
@@ -1671,6 +1704,7 @@ class OiFeedEngine:
                             label=f"option OI token={token}",
                         )
                         consecutive_timeouts = 0
+                        consecutive_rate_limits = 0
                         oi_rows = oi_resp.get("data") or [] if isinstance(oi_resp, dict) else []
                         for item in oi_rows:
                             if not isinstance(item, dict):
@@ -1768,6 +1802,8 @@ class OiFeedEngine:
                         token,
                     )
                 except Exception as exc:
+                    if _is_rate_limit_error(exc):
+                        consecutive_rate_limits += 1
                     logger.warning("Option historical backfill failed for token=%s: %s", token, exc)
                 finally:
                     if BACKFILL_CALL_DELAY_SECONDS > 0:
