@@ -312,6 +312,43 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(res_closed["straddleState"], "NEUTRAL")
         self.assertFalse(res_closed["isBlocked"])
 
+    def test_straddle_expanding_above_ma5_below_last_5m_close(self):
+        # Aligned to 5m boundary (multiple of 300s)
+        t0 = 1_700_000_100.0  # 1700000100 % 300 == 0
+        # Completed 1m bars close at [190, 192, 194, 196, 200]:
+        #   last_5m_close = 200.0
+        #   ma5_bar = (190 + 192 + 194 + 196 + 200) / 5 = 194.4
+        # Current premium = 198.0 satisfies: ma5_bar (194.4) < 198.0 < last_5m_close (200.0)
+        premiums = [190.0, 192.0, 194.0, 196.0, 200.0, 198.0]
+        hist = [
+            StraddleSnapshot(
+                ts=t0 + i * 60.0,
+                atm_strike=25650.0,
+                combined_premium=p,
+                ce_ltp=p / 2.0,
+                pe_ltp=p / 2.0,
+            )
+            for i, p in enumerate(premiums)
+        ]
+        res = evaluate_straddle_decay(
+            hist,
+            atm_strike=25650.0,
+            ce_ltp=99.0,
+            pe_ltp=99.0,  # 198.0
+            block_enabled=True,
+            market_closed=False,
+        )
+        self.assertEqual(res["straddleState"], "EXPANDING")
+        self.assertFalse(res["isBlocked"])
+        self.assertEqual(res["last5mClose"], 200.0)
+        self.assertEqual(res["ma5Bar"], 194.4)
+        self.assertEqual(res["referencePremium"], 194.4)
+        self.assertEqual(res["netChange"], 3.6)
+        self.assertEqual(res["pctChange"], 1.85)
+        self.assertGreater(res["netChange"], 0.0)
+        self.assertGreater(res["pctChange"], 0.0)
+        self.assertIn("vs 5-bar MA 194.40", res["reason"])
+
     # ========================================================
     # UPGRADE 5: Automated Strike Selection & Execution Levels
     # ========================================================

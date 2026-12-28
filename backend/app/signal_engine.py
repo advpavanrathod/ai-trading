@@ -2091,14 +2091,27 @@ def evaluate_straddle_decay(
     below_5m = last_5m_close is not None and current_premium < last_5m_close
     below_ma5 = ma5_bar is not None and current_premium < ma5_bar
 
-    if above_5m or above_ma5:
+    if above_5m:
         straddle_state = "EXPANDING"
-    elif below_5m or below_ma5:
+        ref_premium = last_5m_close
+        ref_label = "ref"
+    elif above_ma5:
+        straddle_state = "EXPANDING"
+        ref_premium = ma5_bar
+        ref_label = "5-bar MA"
+    elif below_5m:
         straddle_state = "DECAYING"
+        ref_premium = last_5m_close
+        ref_label = "ref"
+    elif below_ma5:
+        straddle_state = "DECAYING"
+        ref_premium = ma5_bar
+        ref_label = "5-bar MA"
     else:
         straddle_state = "NEUTRAL"
+        ref_premium = last_5m_close if last_5m_close is not None else ma5_bar
+        ref_label = "ref" if last_5m_close is not None else "5-bar MA"
 
-    ref_premium = last_5m_close if last_5m_close is not None else ma5_bar
     net_change = round(current_premium - ref_premium, 2) if ref_premium is not None else 0.0
     pct_change = (
         round((net_change / ref_premium) * 100.0, 2)
@@ -2159,7 +2172,7 @@ def evaluate_straddle_decay(
 
     reason = (
         f"ATM Straddle {straddle_state}: {current_premium:.2f} "
-        f"({net_change:+.2f} pts / {pct_change:+.2f}% vs ref {ref_premium:.2f})."
+        f"({net_change:+.2f} pts / {pct_change:+.2f}% vs {ref_label} {ref_premium:.2f})."
     )
     if writer_trap_override:
         contract_label = selected_contract.get("symbol") or "1-ITM contract"
