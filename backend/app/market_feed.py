@@ -1850,6 +1850,9 @@ class OiFeedEngine:
 
         payload_rows = []
         market_signal = None
+        stale_warnings: list[tuple[float, str, str, float, float, float]] = []
+        token_states_snap: dict[str, TokenState] = {}
+        ltps_by_strike: dict[float, dict[str, tuple[str, float]]] = {}
 
         with self._state_lock:
             for token, state in self.token_states.items():
@@ -1863,137 +1866,31 @@ class OiFeedEngine:
                     last_warn_ts = self._last_stale_token_warn_ts.get(token, 0.0)
                     if (now - last_warn_ts) >= 60.0:
                         self._last_stale_token_warn_ts[token] = now
-                        logger.warning(
-                            "Stale option token %s %s (token=%s): "
-                            "last_snap_ts=%.2f (age=%.1fs) last_ws_tick_ts=%.2f",
-                            state.strike,
-                            state.option_type,
-                            token,
-                            latest.ts,
-                            opt_age,
-                            state.last_ws_tick_ts,
+                        stale_warnings.append(
+                            (
+                                state.strike,
+                                state.option_type,
+                                token,
+                                latest.ts,
+                                opt_age,
+                                state.last_ws_tick_ts,
+                            )
                         )
 
-                ltp = latest.ltp
-                oi = latest.oi
-                volume = latest.volume
-
-                vwap_10m = _rolling_option_vwap(
-                    state.history,
-                    settings.OPTION_VWAP_WINDOW_SECONDS,
+                token_states_snap[token] = TokenState(
+                    strike=state.strike,
+                    option_type=state.option_type,
+                    token=state.token,
+                    history=deque(state.history),
+                    day_open_oi=state.day_open_oi,
+                    day_open_date=state.day_open_date,
+                    peak_day_oi=state.peak_day_oi,
+                    last_ws_tick_ts=state.last_ws_tick_ts,
                 )
-
-                day_delta_oi = state.get_day_delta_oi()
-                delta_oi_15m = state.get_delta_oi_15m(delta_15m_seconds)
-
-                instant = _window_signal(
-                    state,
-                    seconds_ago=(
-                        settings.POLL_INTERVAL_SECONDS
-                        * 1.5
-                    ),
+                ltps_by_strike.setdefault(state.strike, {})[state.option_type] = (
+                    token,
+                    latest.ltp,
                 )
-
-                one_min = _window_signal(
-                    state,
-                    seconds_ago=60,
-                )
-
-                five_min = _window_signal(
-                    state,
-                    seconds_ago=300,
-                )
-
-                oi_event = detect_oi_event(
-                    state.history
-                )
-
-                oi_metrics = calculate_contract_oi_metrics(
-                    state.history,
-                    config=engine_config,
-                )
-
-                rvol_metric = calculate_relative_volume(
-                    state.history,
-                    window_seconds=60.0,
-                    lookback_seconds=engine_config.RVOL_LOOKBACK_SECONDS,
-                    config=engine_config,
-                )
-
-                payload_rows.append(
-                    {
-                        "strike": state.strike,
-                        "optionType": state.option_type,
-                        "token": token,
-                        "ltp": ltp,
-                        "lastUpdateTs": latest.ts,
-                        "oi": oi,
-                        "day_open_oi": state.day_open_oi,
-                        "peak_day_oi": state.peak_day_oi,
-                        "day_delta_oi": day_delta_oi,
-                        "delta_oi_15m": delta_oi_15m,
-                        "volume": volume,
-                        "vwap10m": vwap_10m,
-                        "instant": instant,
-                        "oneMin": one_min,
-                        "fiveMin": five_min,
-                        "oiChange": oi_metrics["oiChange"],
-                        "oiChangePct": oi_metrics["oiChangePct"],
-                        "oiAcceleration": oi_metrics["oiAcceleration"],
-                        "oiTrend": oi_metrics["oiTrend"],
-                        "oiStrength": oi_metrics["oiStrength"],
-                        "oiPersistence": oi_metrics["oiPersistence"],
-                        "oiPersistenceScore": oi_metrics["oiPersistenceScore"],
-                        "relativeVolume": rvol_metric.level,
-                        "volumeRatio": rvol_metric.ratio,
-
-                        "oiEvent": {
-                            "event":
-                                oi_event.event,
-
-                            "strength":
-                                oi_event.strength,
-
-                            "confidence":
-                                oi_event.confidence,
-
-                            "priceChange":
-                                oi_event.price_change,
-
-                            "priceChangePct":
-                                oi_event.price_change_pct,
-
-                            "oiChange":
-                                oi_event.oi_change,
-
-                            "oiChangePct":
-                                oi_event.oi_change_pct,
-
-                            "volumeChange":
-                                oi_event.volume_change,
-
-                            "volumeRatio":
-                                oi_event.volume_ratio,
-
-                            "reason":
-                                oi_event.reason,
-                        },
-                    }
-                )
-
-            # Pair CE & PE rows per strike for Upgrade 2 Key Takeaway
-            by_strike: dict[float, dict[str, dict]] = {}
-            for row in payload_rows:
-                by_strike.setdefault(row["strike"], {})[row["optionType"]] = row
-
-            for pair in by_strike.values():
-                takeaway = compute_strike_key_takeaway(
-                    pair.get("CE"),
-                    pair.get("PE"),
-                    market_closed=market_closed,
-                )
-                for opt_row in pair.values():
-                    opt_row["key_takeaway"] = takeaway
 
             # Record ATM straddle premium for Upgrade 4
             straddle_atm = (
@@ -2001,20 +1898,20 @@ class OiFeedEngine:
                 if self.current_spot is not None
                 else self.current_atm
             )
-            candidate_pair = by_strike.get(straddle_atm, {}) if straddle_atm is not None else {}
+            candidate_pair = ltps_by_strike.get(straddle_atm, {}) if straddle_atm is not None else {}
             if "CE" in candidate_pair and "PE" in candidate_pair:
                 resolved_straddle_atm = straddle_atm
                 atm_pair = candidate_pair
             else:
                 resolved_straddle_atm = self.current_atm
-                atm_pair = by_strike.get(self.current_atm, {}) if self.current_atm is not None else {}
+                atm_pair = ltps_by_strike.get(self.current_atm, {}) if self.current_atm is not None else {}
 
-            atm_ce_ltp = atm_pair["CE"]["ltp"] if "CE" in atm_pair else None
-            atm_pe_ltp = atm_pair["PE"]["ltp"] if "PE" in atm_pair else None
+            atm_ce_ltp = atm_pair["CE"][1] if "CE" in atm_pair else None
+            atm_pe_ltp = atm_pair["PE"][1] if "PE" in atm_pair else None
 
             if resolved_straddle_atm is not None and "CE" in atm_pair and "PE" in atm_pair:
-                ce_state = self.token_states.get(str(atm_pair["CE"]["token"]))
-                pe_state = self.token_states.get(str(atm_pair["PE"]["token"]))
+                ce_state = self.token_states.get(str(atm_pair["CE"][0]))
+                pe_state = self.token_states.get(str(atm_pair["PE"][0]))
                 self._seed_straddle_from_token_history(resolved_straddle_atm, ce_state, pe_state)
 
             self._record_straddle_snapshot(
@@ -2024,31 +1921,13 @@ class OiFeedEngine:
                 pe_ltp=atm_pe_ltp,
             )
 
-            market_signal = evaluate_market_signal(
-                self.spot_history,
-                self.token_states,
-                self.current_atm,
-                config=engine_config,
-                current_time=now,
-                option_rows=payload_rows,
-                straddle_history=self.straddle_history,
-                ce_ltp=atm_ce_ltp,
-                pe_ltp=atm_pe_ltp,
-                market_closed=market_closed,
-                spot_price=self.current_spot,
-                straddle_atm=resolved_straddle_atm,
-                orb_high=self.orb_high,
-                orb_low=self.orb_low,
-            )
-
-            # Automatic backend-side journal logging is disabled because the backend
-            # lacks the frontend's 8-leg Agreement, Four-Leg Stability, Trigger, and
-            # Signal Persistence engines. Verified TRADE_READY signals are logged via
-            # POST /api/journal instead.
-
+            straddle_history_snap = list(self.straddle_history)
+            spot_history_snap = list(self.spot_history)
             atm_strike_snap = self.current_atm
             spot_price_snap = self.current_spot
             spot_timestamp_snap = self.last_spot_tick_ts
+            orb_high_snap = self.orb_high
+            orb_low_snap = self.orb_low
             broker_lag_active_snap = bool(
                 not market_closed
                 and (
@@ -2056,18 +1935,176 @@ class OiFeedEngine:
                     or not self.websocket_connected
                 )
             )
-            spot_history_items = (
-                list(self.spot_history)
-                if full_history
-                else list(self.spot_history)[-120:]
+
+        for strike, option_type, token, latest_ts, opt_age, last_ws_tick_ts in stale_warnings:
+            logger.warning(
+                "Stale option token %s %s (token=%s): "
+                "last_snap_ts=%.2f (age=%.1fs) last_ws_tick_ts=%.2f",
+                strike,
+                option_type,
+                token,
+                latest_ts,
+                opt_age,
+                last_ws_tick_ts,
             )
-            spot_history_payload = [
+
+        for token, state in token_states_snap.items():
+            latest = state.history[-1]
+            ltp = latest.ltp
+            oi = latest.oi
+            volume = latest.volume
+
+            vwap_10m = _rolling_option_vwap(
+                state.history,
+                settings.OPTION_VWAP_WINDOW_SECONDS,
+            )
+
+            day_delta_oi = state.get_day_delta_oi()
+            delta_oi_15m = state.get_delta_oi_15m(delta_15m_seconds)
+
+            instant = _window_signal(
+                state,
+                seconds_ago=(
+                    settings.POLL_INTERVAL_SECONDS
+                    * 1.5
+                ),
+            )
+
+            one_min = _window_signal(
+                state,
+                seconds_ago=60,
+            )
+
+            five_min = _window_signal(
+                state,
+                seconds_ago=300,
+            )
+
+            oi_event = detect_oi_event(
+                state.history
+            )
+
+            oi_metrics = calculate_contract_oi_metrics(
+                state.history,
+                config=engine_config,
+            )
+
+            rvol_metric = calculate_relative_volume(
+                state.history,
+                window_seconds=60.0,
+                lookback_seconds=engine_config.RVOL_LOOKBACK_SECONDS,
+                config=engine_config,
+            )
+
+            payload_rows.append(
                 {
-                    "timestamp": item.ts,
-                    "price": item.price,
+                    "strike": state.strike,
+                    "optionType": state.option_type,
+                    "token": token,
+                    "ltp": ltp,
+                    "lastUpdateTs": latest.ts,
+                    "oi": oi,
+                    "day_open_oi": state.day_open_oi,
+                    "peak_day_oi": state.peak_day_oi,
+                    "day_delta_oi": day_delta_oi,
+                    "delta_oi_15m": delta_oi_15m,
+                    "volume": volume,
+                    "vwap10m": vwap_10m,
+                    "instant": instant,
+                    "oneMin": one_min,
+                    "fiveMin": five_min,
+                    "oiChange": oi_metrics["oiChange"],
+                    "oiChangePct": oi_metrics["oiChangePct"],
+                    "oiAcceleration": oi_metrics["oiAcceleration"],
+                    "oiTrend": oi_metrics["oiTrend"],
+                    "oiStrength": oi_metrics["oiStrength"],
+                    "oiPersistence": oi_metrics["oiPersistence"],
+                    "oiPersistenceScore": oi_metrics["oiPersistenceScore"],
+                    "relativeVolume": rvol_metric.level,
+                    "volumeRatio": rvol_metric.ratio,
+
+                    "oiEvent": {
+                        "event":
+                            oi_event.event,
+
+                        "strength":
+                            oi_event.strength,
+
+                        "confidence":
+                            oi_event.confidence,
+
+                        "priceChange":
+                            oi_event.price_change,
+
+                        "priceChangePct":
+                            oi_event.price_change_pct,
+
+                        "oiChange":
+                            oi_event.oi_change,
+
+                        "oiChangePct":
+                            oi_event.oi_change_pct,
+
+                        "volumeChange":
+                            oi_event.volume_change,
+
+                        "volumeRatio":
+                            oi_event.volume_ratio,
+
+                        "reason":
+                            oi_event.reason,
+                    },
                 }
-                for item in spot_history_items
-            ]
+            )
+
+        # Pair CE & PE rows per strike for Upgrade 2 Key Takeaway
+        by_strike: dict[float, dict[str, dict]] = {}
+        for row in payload_rows:
+            by_strike.setdefault(row["strike"], {})[row["optionType"]] = row
+
+        for pair in by_strike.values():
+            takeaway = compute_strike_key_takeaway(
+                pair.get("CE"),
+                pair.get("PE"),
+                market_closed=market_closed,
+            )
+            for opt_row in pair.values():
+                opt_row["key_takeaway"] = takeaway
+
+        market_signal = evaluate_market_signal(
+            spot_history_snap,
+            token_states_snap,
+            atm_strike_snap,
+            config=engine_config,
+            current_time=now,
+            option_rows=payload_rows,
+            straddle_history=straddle_history_snap,
+            ce_ltp=atm_ce_ltp,
+            pe_ltp=atm_pe_ltp,
+            market_closed=market_closed,
+            spot_price=spot_price_snap,
+            straddle_atm=resolved_straddle_atm,
+            orb_high=orb_high_snap,
+            orb_low=orb_low_snap,
+        )
+
+        # Automatic backend-side journal logging is disabled because the backend
+        # lacks the frontend's 8-leg Agreement, Four-Leg Stability, Trigger, and
+        # Signal Persistence engines. Verified TRADE_READY signals are logged via
+        # POST /api/journal instead.
+
+        spot_history_items = (
+            spot_history_snap
+            if full_history
+            else spot_history_snap[-120:]
+        )
+        spot_history_payload = [
+            {
+                "timestamp": item.ts,
+                "price": item.price,
+            }
+            for item in spot_history_items
+        ]
 
         return {
             "type": "snapshot",
@@ -2477,7 +2514,7 @@ class OiFeedEngine:
                     self.nifty_tick_count += 1
                     tick_num = self.nifty_tick_count
 
-                logger.info(
+                logger.debug(
                     "NIFTY WS TICK #%d | spot=%s | token=%s",
                     tick_num,
                     spot,

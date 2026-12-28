@@ -43,7 +43,7 @@ class ConnectionManager:
         frontend WebSocket client.
         """
 
-        message = json.dumps(payload)
+        message = await asyncio.to_thread(json.dumps, payload)
 
         async with self._lock:
             connections = list(self._connections)
