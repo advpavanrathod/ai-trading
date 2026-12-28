@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import json
 import logging
 from pathlib import Path
+import threading
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -341,6 +343,48 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
         key_takeaway=payload.key_takeaway,
     )
     return {"status": "ok", "logged": logged}
+
+
+# ============================================================
+# SIGNAL DECISION LOGGER (JSONL)
+# ============================================================
+
+_signal_log_lock = threading.Lock()
+_LOGS_ROOT = Path(__file__).resolve().parent.parent / "logs"
+
+
+class SignalDecisionLogRequest(BaseModel):
+    timestamp: float | None = None
+    spot: float | None = None
+    atmStrike: float | None = None
+    dataFreshness: dict
+    sniperDecision: dict
+    signalPersistence: dict
+    straddle: dict
+
+
+def _append_signal_decision_jsonl(record: dict) -> str:
+    now_ist = datetime.now(tz=IST)
+    day_dir = _LOGS_ROOT / now_ist.date().isoformat()
+    day_dir.mkdir(parents=True, exist_ok=True)
+    log_path = day_dir / "signal_decisions.jsonl"
+    record.setdefault("timestamp", now_ist.timestamp())
+    record["timestamp_ist"] = now_ist.isoformat(timespec="milliseconds")
+    line = json.dumps(record, separators=(",", ":")) + "\n"
+    with _signal_log_lock:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    return str(log_path)
+
+
+@app.post("/api/signal-log")
+async def append_signal_log(payload: SignalDecisionLogRequest):
+    """
+    Append a single frontend signal-decision event to
+    backend/logs/<YYYY-MM-DD>/signal_decisions.jsonl.
+    """
+    await asyncio.to_thread(_append_signal_decision_jsonl, payload.model_dump())
+    return {"status": "ok"}
 
 
 # ============================================================

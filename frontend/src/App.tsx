@@ -411,6 +411,7 @@ export default function App() {
   const prevSniperReadyRef = useRef<boolean>(false);
   const hasSeenLiveSnapshotRef = useRef<boolean>(false);
   const lastPostedJournalRef = useRef<{ key: string; tsMs: number } | null>(null);
+  const lastSignalLogRef = useRef<{ key: string; tsMs: number } | null>(null);
   const topBarRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -2637,6 +2638,89 @@ export default function App() {
     effectiveStraddleMonitor?.straddleState,
     spotPrice,
     fetchTodayJournal,
+  ]);
+
+  useEffect(() => {
+    if (!isMarketLive || snapshotSeq <= 0) return;
+
+    const selectedStrike = effectiveRecommendedContract?.symbol ?? null;
+    const stateKey = [
+      sniperDecision.state,
+      sniperDecision.triggerReady ? "1" : "0",
+      sniperDecision.direction ?? "",
+      selectedStrike ?? "",
+      sniperDecision.triggerType ?? "",
+      dataFreshness.status,
+      updatedPersistence.hysteresisState,
+    ].join("|");
+
+    const isActive =
+      sniperDecision.state === "TRADE_READY" ||
+      Boolean(sniperDecision.triggerReady) ||
+      sniperDecision.agreement?.state === "SNIPER_ARMED" ||
+      updatedPersistence.hysteresisState === "PERSISTING" ||
+      updatedPersistence.hysteresisState === "CONFIRMING";
+
+    const nowMs = Date.now();
+    const prev = lastSignalLogRef.current;
+    const changed = prev === null || prev.key !== stateKey;
+    const heartbeatDue = isActive && prev !== null && nowMs - prev.tsMs >= 10_000;
+
+    if (!changed && !heartbeatDue) return;
+
+    lastSignalLogRef.current = { key: stateKey, tsMs: nowMs };
+    void fetch(`${API_BASE_URL}/api/signal-log`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        timestamp: nowMs / 1000,
+        spot: spotPrice,
+        atmStrike,
+        dataFreshness: {
+          status: dataFreshness.status,
+          ageSeconds: dataFreshness.ageSeconds,
+        },
+        sniperDecision: {
+          state: sniperDecision.state,
+          ready: Boolean(sniperDecision.triggerReady),
+          direction: sniperDecision.direction,
+          agreement: sniperDecision.agreement?.state ?? null,
+          qualityScore: sniperDecision.score ?? null,
+          triggerType: sniperDecision.triggerType ?? null,
+          selectedStrike,
+        },
+        signalPersistence: {
+          confirmationCount: updatedPersistence.confirmationCount,
+          hysteresisState: updatedPersistence.hysteresisState,
+        },
+        straddle: {
+          state: effectiveStraddleMonitor?.straddleState ?? null,
+          delta: effectiveStraddleMonitor?.netChange ?? null,
+          deltaPct: effectiveStraddleMonitor?.pctChange ?? null,
+        },
+      }),
+    }).catch(() => {
+      // Fire-and-forget: never disrupt trading UI on logger failure
+    });
+  }, [
+    isMarketLive,
+    snapshotSeq,
+    spotPrice,
+    atmStrike,
+    dataFreshness.status,
+    dataFreshness.ageSeconds,
+    sniperDecision.state,
+    sniperDecision.triggerReady,
+    sniperDecision.direction,
+    sniperDecision.agreement?.state,
+    sniperDecision.score,
+    sniperDecision.triggerType,
+    effectiveRecommendedContract?.symbol,
+    updatedPersistence.confirmationCount,
+    updatedPersistence.hysteresisState,
+    effectiveStraddleMonitor?.straddleState,
+    effectiveStraddleMonitor?.netChange,
+    effectiveStraddleMonitor?.pctChange,
   ]);
 
   const straddleTone =
