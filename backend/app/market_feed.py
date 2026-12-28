@@ -247,6 +247,8 @@ class TokenState:
     last_volume_source: str = ""
     last_vol_warn_ts: float = 0.0
     last_ts_lag_warn_ts: float = 0.0
+    rest_backward_vol_count: int = 0
+    rest_backward_last_vol: float | None = None
 
     def record_day_open_oi(
         self,
@@ -751,6 +753,8 @@ class OiFeedEngine:
                 )
                 state.history.clear()
                 state.first_drop_ts = 0.0
+                state.rest_backward_vol_count = 0
+                state.rest_backward_last_vol = None
             else:
                 snap_dt = datetime.fromtimestamp(snap.ts, tz=IST)
                 latest_dt = datetime.fromtimestamp(latest.ts, tz=IST)
@@ -764,6 +768,8 @@ class OiFeedEngine:
                     )
                     state.history.clear()
                     state.first_drop_ts = 0.0
+                    state.rest_backward_vol_count = 0
+                    state.rest_backward_last_vol = None
                 elif (
                     latest_dt.date() == snap_dt.date()
                     and latest_dt.time() < LIVE_START
@@ -778,6 +784,8 @@ class OiFeedEngine:
                     )
                     state.history.clear()
                     state.first_drop_ts = 0.0
+                    state.rest_backward_vol_count = 0
+                    state.rest_backward_last_vol = None
                 elif (
                     snap_dt.date() == latest_dt.date()
                     and latest.volume > 0.0
@@ -805,6 +813,46 @@ class OiFeedEngine:
                             volume=latest.volume,
                         )
                         effective_source = "rest"
+                    elif source == "rest":
+                        if (
+                            state.rest_backward_last_vol is not None
+                            and snap.volume >= state.rest_backward_last_vol
+                        ):
+                            state.rest_backward_vol_count += 1
+                        else:
+                            state.rest_backward_vol_count = 1
+                        state.rest_backward_last_vol = snap.volume
+                        if state.rest_backward_vol_count >= 3:
+                            logger.warning(
+                                "Re-anchoring backward REST volume for %s %s after %d consecutive REST polls "
+                                "(new_vol=%.0f, old_latest=%.0f, ts=%.2f, latest_ts=%.2f).",
+                                state.strike,
+                                state.option_type,
+                                state.rest_backward_vol_count,
+                                snap.volume,
+                                latest.volume,
+                                snap.ts,
+                                latest.ts,
+                            )
+                            state.rest_backward_vol_count = 0
+                            state.rest_backward_last_vol = None
+                            state.first_drop_ts = 0.0
+                        else:
+                            if state.first_drop_ts <= 0.0:
+                                state.first_drop_ts = now_mono
+                            logger.debug(
+                                "Dropping backward-volume snapshot for %s %s (source=%s, count=%d/3): "
+                                "vol=%.0f < 0.99 * latest=%.0f (ts=%.2f, latest_ts=%.2f)",
+                                state.strike,
+                                state.option_type,
+                                source,
+                                state.rest_backward_vol_count,
+                                snap.volume,
+                                latest.volume,
+                                snap.ts,
+                                latest.ts,
+                            )
+                            return False
                     else:
                         if state.first_drop_ts <= 0.0:
                             state.first_drop_ts = now_mono
@@ -838,6 +886,9 @@ class OiFeedEngine:
                             volume=latest.volume,
                         )
                         state.first_drop_ts = 0.0
+                elif source == "rest":
+                    state.rest_backward_vol_count = 0
+                    state.rest_backward_last_vol = None
         state.first_drop_ts = 0.0
         state.last_volume_source = effective_source
         state.add(

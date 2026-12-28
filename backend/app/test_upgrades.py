@@ -1602,6 +1602,56 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(len(state.history), 1)
         self.assertEqual(state.history[-1].volume, 10_000.0)
 
+    def test_step1_rest_backward_volume_reanchors_after_three_polls(self):
+        feed = OiFeedEngine()
+        state = TokenState(strike=25600.0, option_type="CE", token="T_CE")
+        base_ts = datetime(2026, 12, 21, 11, 0, 0, tzinfo=IST).timestamp()
+
+        # Seed inflated latest volume (e.g., from stale oi_session_cache.json) via REST
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts, ltp=100.0, oi=1_000_000.0, volume=500_000.0), source="rest"))
+
+        with self.assertLogs("oi_app.feed", level="WARNING") as cm:
+            # First two backward REST polls are dropped without WARNING
+            self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 5.0, ltp=101.0, oi=1_005_000.0, volume=100_000.0), source="rest"))
+            self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 10.0, ltp=102.0, oi=1_010_000.0, volume=101_000.0), source="rest"))
+            # Non-monotonic drop resets consecutive counter
+            self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 15.0, ltp=102.5, oi=1_012_000.0, volume=99_000.0), source="rest"))
+            self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 20.0, ltp=103.0, oi=1_015_000.0, volume=99_000.0), source="rest"))
+            # Third consecutive non-decreasing REST poll re-anchors latest volume and logs one WARNING
+            self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 25.0, ltp=104.0, oi=1_020_000.0, volume=100_000.0), source="rest"))
+
+        reanchor_warnings = [msg for msg in cm.output if "Re-anchoring backward REST volume" in msg]
+        self.assertEqual(len(reanchor_warnings), 1)
+        self.assertEqual(len(cm.output), 1)
+        self.assertEqual(state.history[-1].volume, 100_000.0)
+        self.assertEqual(state.history[-1].ltp, 104.0)
+        self.assertEqual(state.rest_backward_vol_count, 0)
+        self.assertIsNone(state.rest_backward_last_vol)
+
+        # Subsequent REST snapshot is accepted normally
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 30.0, ltp=105.0, oi=1_025_000.0, volume=102_000.0), source="rest"))
+        self.assertEqual(state.history[-1].volume, 102_000.0)
+
+    def test_step1_ws_backward_volume_still_clamps_against_rest_and_preserves_rest_counter(self):
+        feed = OiFeedEngine()
+        state = TokenState(strike=25600.0, option_type="CE", token="T_CE")
+        base_ts = datetime(2026, 12, 21, 11, 0, 0, tzinfo=IST).timestamp()
+
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts, ltp=100.0, oi=1_000_000.0, volume=500_000.0), source="rest"))
+        self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 5.0, ltp=101.0, oi=1_001_000.0, volume=120_000.0), source="rest"))
+        self.assertEqual(state.rest_backward_vol_count, 1)
+
+        # Interleaved stale WS tick clamps to REST latest and keeps REST counter intact
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 6.0, ltp=101.5, oi=1_002_000.0, volume=110_000.0), source="ws"))
+        self.assertEqual(state.history[-1].volume, 500_000.0)
+        self.assertEqual(state.last_volume_source, "rest")
+        self.assertEqual(state.rest_backward_vol_count, 1)
+
+        # Next two REST polls complete the 3-poll re-anchor
+        self.assertFalse(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 10.0, ltp=102.0, oi=1_003_000.0, volume=121_000.0), source="rest"))
+        self.assertTrue(feed._record_option_snapshot(state, Snapshot(ts=base_ts + 15.0, ltp=103.0, oi=1_004_000.0, volume=122_000.0), source="rest"))
+        self.assertEqual(state.history[-1].volume, 122_000.0)
+
     def test_step1_parse_iso_ts_ist_attaches_ist_to_naive(self):
         from app.market_feed import _parse_iso_ts_ist
         expected = datetime(2026, 12, 21, 9, 15, 0, tzinfo=IST).timestamp()
