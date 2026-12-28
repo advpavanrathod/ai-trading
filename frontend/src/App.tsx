@@ -1720,9 +1720,17 @@ export default function App() {
   // ==========================================================
 
   const rawDirection = sniperAgreement?.direction ?? null;
+  const coreDataMissing =
+    spotPrice === null ||
+    atmStrike === null ||
+    lastUpdate === null ||
+    rows.length < 4 ||
+    priceHistory.length === 0;
+  const staleBeyondGrace =
+    !dataFreshness.isActionable && dataFreshness.ageSeconds > 25.0;
   const hasHardInvalidation =
-    !dataFreshness.isActionable ||
-    !sniperDataReady ||
+    coreDataMissing ||
+    staleBeyondGrace ||
     isMarketClosedOrPost ||
     priceAction.cooldownRemainingSeconds > 0 ||
     (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));

@@ -601,7 +601,7 @@ class OiFeedEngine:
         self._next_strikes_load_ts: float = 0.0
         self._ws_generation: int = 0
         self._ws_reconnect_backoff = 10.0
-        self._ws_lag_reconnect_backoff = 30.0
+        self._ws_lag_reconnect_backoff = 15.0
         self._next_ws_reconnect_ts = 0.0
         self._ws_lag_started_mono = 0.0
         self._last_fresh_ws_mono = 0.0
@@ -3458,7 +3458,7 @@ class OiFeedEngine:
                         },
                     ),
                 ),
-                timeout=4.0,
+                timeout=2.5,
             )
 
         except asyncio.TimeoutError:
@@ -3494,7 +3494,7 @@ class OiFeedEngine:
                             exchangeTokens={"NFO": atm_tokens},
                         ),
                     ),
-                    timeout=3.0,
+                    timeout=2.0,
                 )
             except asyncio.TimeoutError:
                 logger.warning(
@@ -3780,13 +3780,13 @@ class OiFeedEngine:
                     else lag_duration
                 )
                 if (
-                    lag_duration >= 20.0
-                    and since_fresh >= 20.0
+                    lag_duration >= 10.0
+                    and since_fresh >= 10.0
                     and now_mono >= self._next_ws_reconnect_ts
                 ):
-                    cooldown = max(30.0, self._ws_lag_reconnect_backoff)
+                    cooldown = max(15.0, self._ws_lag_reconnect_backoff)
                     self._next_ws_reconnect_ts = now_mono + cooldown
-                    self._ws_lag_reconnect_backoff = min(120.0, cooldown * 2.0)
+                    self._ws_lag_reconnect_backoff = min(60.0, cooldown * 2.0)
                     logger.warning(
                         "WebSocket ticks lagged >15s for %.1fs with no fresh tick; "
                         "forcing reconnect (cooldown=%.1fs, next backoff=%.1fs).",
