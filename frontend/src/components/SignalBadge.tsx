@@ -11,7 +11,11 @@ const SIGNAL_STYLES: Record<OiSignal, { label: string; bg: string; fg: string }>
 };
 
 export function SignalBadge({ signal }: { signal: OiSignal }) {
-  const style = SIGNAL_STYLES[signal];
+  const style = SIGNAL_STYLES[signal] ?? {
+    label: String(signal ?? "—"),
+    bg: "#212529",
+    fg: "#adb5bd",
+  };
   return (
     <span
       style={{

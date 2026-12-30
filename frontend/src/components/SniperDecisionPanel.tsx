@@ -532,13 +532,15 @@ export function SniperDecisionPanel({
                           executionPlan.structureStatus !== "NONE"
                           ? `${executionPlan.state} (${executionPlan.structureStatus})`
                           : executionPlan.state
-                        : signalPersistence && !signalPersistence.isConfirmed
-                          ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
-                          : decision.trigger &&
-                              !decision.trigger.triggerReady &&
-                              decision.trigger.reason
-                            ? decision.trigger.reason
-                            : decision.reason || "Waiting for valid setup";
+                        : optionPlan && !optionPlan.isExecutable
+                          ? `OPT: ${optionPlan.state}`
+                          : signalPersistence && !signalPersistence.isConfirmed
+                            ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
+                            : decision.trigger &&
+                                !decision.trigger.triggerReady &&
+                                decision.trigger.reason
+                              ? decision.trigger.reason
+                              : decision.reason || "Waiting for valid setup";
                   const blockerTitle =
                     dataFreshness && !dataFreshness.isActionable
                       ? dataFreshness.reason
@@ -546,7 +548,9 @@ export function SniperDecisionPanel({
                           !executionPlan.isExecutable &&
                           executionPlan.reason
                         ? executionPlan.reason
-                        : blockerText;
+                        : optionPlan && !optionPlan.isExecutable && optionPlan.reason
+                          ? optionPlan.reason
+                          : blockerText;
                   return (
                     <span
                       title={`Blocked: ${blockerTitle}`}
@@ -618,9 +622,9 @@ export function SniperDecisionPanel({
               ? "#94a3b8"
               : dataFreshness && !Number.isFinite(dataFreshness.ageSeconds)
                 ? "#adb5bd"
-                : dataFreshness?.status === "FRESH"
+                : !dataFreshness || dataFreshness.status === "FRESH"
                   ? "#20c997"
-                  : dataFreshness?.status === "AGING"
+                  : dataFreshness.status === "AGING"
                     ? "#f59f00"
                     : "#e03131"
           }

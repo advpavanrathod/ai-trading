@@ -231,6 +231,7 @@ export function updateSignalPersistence(
     return {
       ...currentState,
       opposingCount: 0,
+      isConfirmed: false,
     };
   }
 

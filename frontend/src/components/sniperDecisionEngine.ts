@@ -697,6 +697,15 @@ export function calculateSniperDecision(
     );
   }
 
+  if (input.optionExecutionPlan?.isExecutable === false) {
+    return waitResult(
+      direction,
+      `WAIT — option execution plan is not executable (${input.optionExecutionPlan.state}).`,
+      factors,
+      input
+    );
+  }
+
   /*
    * ---------------------------------------------------------
    * 7. FINAL TRADE READY

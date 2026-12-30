@@ -776,7 +776,7 @@ export default function LiveSignalMonitor({
     direction === "BULLISH"
       ? (oiChangePct ?? 0) > 0
       : direction === "BEARISH"
-        ? (oiChangePct ?? 0) > 0
+        ? (oiChangePct ?? 0) < 0
         : false;
 
   const volumeStrong =

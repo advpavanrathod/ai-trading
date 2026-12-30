@@ -1195,7 +1195,7 @@ export function OiTable({
               style={{
                 position: "sticky",
                 right: 0,
-                zIndex: 3,
+                zIndex: 6,
                 padding: "8px 8px",
                 backgroundColor: "#1a1d21",
                 backgroundClip: "padding-box",
