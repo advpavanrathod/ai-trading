@@ -364,6 +364,7 @@ class SignalDecisionLogRequest(BaseModel):
     dualVwap: dict | None = None
     orb: dict | None = None
     executionPlan: dict | None = None
+    swingStructure: dict | None = None
     gates: dict | None = None
 
 
