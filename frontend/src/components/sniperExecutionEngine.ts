@@ -148,7 +148,6 @@ export function calculateExecutionPlan(
     Boolean(ss) &&
     ss!.direction === input.direction &&
     ss!.stopValidity === "VALID" &&
-    (ss!.targetValidity === "VALID" || ss!.targetValidity === "NONE") &&
     ss!.isStructurallyExecutable === true &&
     isFinitePositive(ss!.invalidationLevel) &&
     isFinitePositive(ss!.structuralRisk);

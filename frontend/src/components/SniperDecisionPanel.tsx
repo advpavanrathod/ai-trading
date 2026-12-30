@@ -532,17 +532,13 @@ export function SniperDecisionPanel({
                           executionPlan.structureStatus !== "NONE"
                           ? `${executionPlan.state} (${executionPlan.structureStatus})`
                           : executionPlan.state
-                        : optionPlan &&
-                            !optionPlan.isExecutable &&
-                            optionPlan.reason
-                          ? `${optionPlan.state}: ${optionPlan.reason}`
-                          : signalPersistence && !signalPersistence.isConfirmed
-                            ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
-                            : decision.trigger &&
-                                !decision.trigger.triggerReady &&
-                                decision.trigger.reason
-                              ? decision.trigger.reason
-                              : decision.reason || "Waiting for valid setup";
+                        : signalPersistence && !signalPersistence.isConfirmed
+                          ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
+                          : decision.trigger &&
+                              !decision.trigger.triggerReady &&
+                              decision.trigger.reason
+                            ? decision.trigger.reason
+                            : decision.reason || "Waiting for valid setup";
                   const blockerTitle =
                     dataFreshness && !dataFreshness.isActionable
                       ? dataFreshness.reason
