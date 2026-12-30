@@ -351,9 +351,9 @@ assert(res17.stopValidity === "INVALIDATED", "Test 17: stopValidity INVALIDATED"
 console.log("✅ TEST 17 PASSED: Structural Invalidation on Penetration");
 
 // ------------------------------------------------------------
-// TEST 18: Expired Swing (> 900s / 15m)
+// TEST 18: Expired Swing (> 1800s / 30m)
 // ------------------------------------------------------------
-const evalTime18 = evalTime2 + 1000; // 1000s later (> 900s)
+const evalTime18 = evalTime2 + 1900; // 1900s later (> 1800s)
 const res18 = calculateSwingStructure({
   history: samples2,
   currentPrice: 24265,

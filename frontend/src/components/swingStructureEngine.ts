@@ -70,6 +70,8 @@ export interface SwingStructureResult {
   reason: string;
 }
 
+export const MAX_SWING_AGE_SECONDS = 1800; // 30 minutes (L=2, R=2 confirmation already consumes 600s)
+
 function clamp(val: number, min: number, max: number): number {
   return Math.min(Math.max(val, min), max);
 }
@@ -332,10 +334,10 @@ export function calculateSwingStructure(
     if (!stopSwing) {
       stopValidity = "NONE";
       stopRejectionReason = "No confirmed 5M swing low found below entry price.";
-    } else if (stopSwing.ageSeconds > 900) {
+    } else if (stopSwing.ageSeconds > MAX_SWING_AGE_SECONDS) {
       stopReferencePrice = stopSwing.price;
       stopValidity = "EXPIRED";
-      stopRejectionReason = `Swing low is stale (${stopSwing.ageSeconds}s > 900s).`;
+      stopRejectionReason = `Swing low is stale (${stopSwing.ageSeconds}s > ${MAX_SWING_AGE_SECONDS}s).`;
     } else {
       stopReferencePrice = stopSwing.price;
       invalidationLevel = roundPrice(stopSwing.price - buffer);
@@ -374,10 +376,10 @@ export function calculateSwingStructure(
     if (!targetSwing) {
       targetValidity = "NONE";
       targetRejectionReason = "No confirmed 5M overhead swing high found above entry.";
-    } else if (targetSwing.ageSeconds > 900) {
+    } else if (targetSwing.ageSeconds > MAX_SWING_AGE_SECONDS) {
       targetReferencePrice = targetSwing.price;
       targetValidity = "EXPIRED";
-      targetRejectionReason = `Overhead swing high is stale (${targetSwing.ageSeconds}s > 900s).`;
+      targetRejectionReason = `Overhead swing high is stale (${targetSwing.ageSeconds}s > ${MAX_SWING_AGE_SECONDS}s).`;
     } else {
       targetReferencePrice = targetSwing.price;
       structuralReward = roundPrice(targetSwing.price - entryPrice);
@@ -456,10 +458,10 @@ export function calculateSwingStructure(
     if (!stopSwing) {
       stopValidity = "NONE";
       stopRejectionReason = "No confirmed 5M swing high found above entry price.";
-    } else if (stopSwing.ageSeconds > 900) {
+    } else if (stopSwing.ageSeconds > MAX_SWING_AGE_SECONDS) {
       stopReferencePrice = stopSwing.price;
       stopValidity = "EXPIRED";
-      stopRejectionReason = `Swing high is stale (${stopSwing.ageSeconds}s > 900s).`;
+      stopRejectionReason = `Swing high is stale (${stopSwing.ageSeconds}s > ${MAX_SWING_AGE_SECONDS}s).`;
     } else {
       stopReferencePrice = stopSwing.price;
       invalidationLevel = roundPrice(stopSwing.price + buffer);
@@ -498,10 +500,10 @@ export function calculateSwingStructure(
     if (!targetSwing) {
       targetValidity = "NONE";
       targetRejectionReason = "No confirmed 5M downside swing low found below entry.";
-    } else if (targetSwing.ageSeconds > 900) {
+    } else if (targetSwing.ageSeconds > MAX_SWING_AGE_SECONDS) {
       targetReferencePrice = targetSwing.price;
       targetValidity = "EXPIRED";
-      targetRejectionReason = `Downside swing low is stale (${targetSwing.ageSeconds}s > 900s).`;
+      targetRejectionReason = `Downside swing low is stale (${targetSwing.ageSeconds}s > ${MAX_SWING_AGE_SECONDS}s).`;
     } else {
       targetReferencePrice = targetSwing.price;
       structuralReward = roundPrice(entryPrice - targetSwing.price);
