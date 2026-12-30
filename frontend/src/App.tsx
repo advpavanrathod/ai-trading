@@ -2847,12 +2847,20 @@ export default function App() {
     marketSignal?.orbLow,
   ]);
 
+  const isStraddleOverridden =
+    effectiveStraddleMonitor?.straddleState === "DECAYING" &&
+    (Boolean(effectiveStraddleMonitor.writerTrapOverride) ||
+      Boolean(effectiveStraddleMonitor.trendOverride) ||
+      effectiveStraddleMonitor.isBlocked === false);
+
   const straddleTone =
     effectiveStraddleMonitor?.straddleState === "EXPANDING"
       ? { bg: "rgba(32, 201, 151, 0.16)", fg: "#20c997", border: "rgba(32, 201, 151, 0.45)" }
-      : effectiveStraddleMonitor?.straddleState === "DECAYING"
-        ? { bg: "rgba(224, 49, 49, 0.18)", fg: "#ff8787", border: "rgba(224, 49, 49, 0.45)" }
-        : { bg: "rgba(134, 142, 150, 0.15)", fg: "#adb5bd", border: "#495057" };
+      : isStraddleOverridden
+        ? { bg: "rgba(245, 159, 0, 0.18)", fg: "#ffd43b", border: "rgba(245, 159, 0, 0.5)" }
+        : effectiveStraddleMonitor?.straddleState === "DECAYING"
+          ? { bg: "rgba(224, 49, 49, 0.18)", fg: "#ff8787", border: "rgba(224, 49, 49, 0.45)" }
+          : { bg: "rgba(134, 142, 150, 0.15)", fg: "#adb5bd", border: "#495057" };
 
   const changePcr = useMemo(() => {
     let peDeltaOi = 0;
@@ -3151,7 +3159,12 @@ export default function App() {
                 border: `1px solid ${straddleTone.border}`,
               }}
             >
-              <span>Strad: {effectiveStraddleMonitor?.straddleState ?? "WARMING_UP"}</span>
+              <span>
+                Strad:{" "}
+                {isStraddleOverridden
+                  ? "DECAYING (OVERRIDDEN)"
+                  : (effectiveStraddleMonitor?.straddleState ?? "WARMING_UP")}
+              </span>
               {effectiveStraddleMonitor?.netChange !== null &&
               effectiveStraddleMonitor?.netChange !== undefined &&
               effectiveStraddleMonitor?.pctChange !== null &&

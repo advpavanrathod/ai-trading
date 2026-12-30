@@ -492,12 +492,98 @@ export function SniperDecisionPanel({
         <Metric
           label="TRIGGER TYPE"
           value={decision.triggerType}
+          subtitle={
+            decision.triggerType === "NONE" ? (
+              <span
+                title={decision.trigger?.reason || "Waiting for breakout/retest trigger"}
+                style={{
+                  display: "block",
+                  fontSize: 9,
+                  fontWeight: 600,
+                  color: "#adb5bd",
+                  lineHeight: 1.25,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {decision.trigger?.reason || "Waiting for breakout/retest trigger"}
+              </span>
+            ) : undefined
+          }
         />
 
         <Metric
           label="SNIPER READY"
           value={decision.triggerReady ? "YES" : "NO"}
           valueColor={decision.triggerReady ? "#20c997" : "#f59f00"}
+          subtitle={
+            !marketClosed && !decision.triggerReady
+              ? (() => {
+                  const blockerText =
+                    dataFreshness && !dataFreshness.isActionable
+                      ? Number.isFinite(dataFreshness.ageSeconds)
+                        ? `${dataFreshness.status} (${dataFreshness.ageSeconds}s)`
+                        : dataFreshness.status
+                      : executionPlan &&
+                          !executionPlan.isExecutable &&
+                          executionPlan.state !== "EXECUTION_READY"
+                        ? executionPlan.structureStatus &&
+                          executionPlan.structureStatus !== "NONE"
+                          ? `${executionPlan.state} (${executionPlan.structureStatus})`
+                          : executionPlan.state
+                        : optionPlan &&
+                            !optionPlan.isExecutable &&
+                            optionPlan.reason
+                          ? `${optionPlan.state}: ${optionPlan.reason}`
+                          : signalPersistence && !signalPersistence.isConfirmed
+                            ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
+                            : decision.trigger &&
+                                !decision.trigger.triggerReady &&
+                                decision.trigger.reason
+                              ? decision.trigger.reason
+                              : decision.reason || "Waiting for valid setup";
+                  const blockerTitle =
+                    dataFreshness && !dataFreshness.isActionable
+                      ? dataFreshness.reason
+                      : executionPlan &&
+                          !executionPlan.isExecutable &&
+                          executionPlan.reason
+                        ? executionPlan.reason
+                        : blockerText;
+                  return (
+                    <span
+                      title={`Blocked: ${blockerTitle}`}
+                      style={{
+                        display: "block",
+                        marginTop: 2,
+                        padding: "1px 6px",
+                        borderRadius: 4,
+                        fontSize: 9,
+                        fontWeight: 700,
+                        color:
+                          dataFreshness && !dataFreshness.isActionable
+                            ? "#ff8787"
+                            : "#ffd43b",
+                        background:
+                          dataFreshness && !dataFreshness.isActionable
+                            ? "rgba(224, 49, 49, 0.16)"
+                            : "rgba(245, 159, 0, 0.14)",
+                        border:
+                          dataFreshness && !dataFreshness.isActionable
+                            ? "1px solid rgba(224, 49, 49, 0.45)"
+                            : "1px solid rgba(245, 159, 0, 0.4)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      Blocked: {blockerText}
+                    </span>
+                  );
+                })()
+              : undefined
+          }
         />
 
         <Metric
