@@ -149,6 +149,7 @@ export interface StraddleMonitor {
   blockEnabled: boolean;
   isBlocked: boolean;
   writerTrapOverride?: boolean;
+  trendOverride?: boolean;
   reason: string;
 }
 

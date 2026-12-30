@@ -363,6 +363,8 @@ class SignalDecisionLogRequest(BaseModel):
     straddle: dict
     dualVwap: dict | None = None
     orb: dict | None = None
+    executionPlan: dict | None = None
+    gates: dict | None = None
 
 
 def _append_signal_decision_jsonl(record: dict) -> str:
