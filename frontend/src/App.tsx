@@ -31,6 +31,7 @@ import {
 
 import {
   calculateSniperTrigger,
+  MIN_RR,
   type SniperTriggerResult,
 } from "./components/sniperTriggerEngine";
 
@@ -2690,6 +2691,22 @@ export default function App() {
           triggerState: sniperTrigger?.state ?? null,
           triggerReady: Boolean(sniperTrigger?.triggerReady),
           triggerReason: sniperTrigger?.reason ?? null,
+          entryPrice: sniperTrigger?.entryPrice ?? null,
+          stopLoss: sniperTrigger?.stopLoss ?? null,
+          target1: sniperTrigger?.target1 ?? null,
+          riskReward1:
+            sniperTrigger?.entryPrice != null &&
+            sniperTrigger?.stopLoss != null &&
+            sniperTrigger?.target1 != null &&
+            Math.abs(sniperTrigger.entryPrice - sniperTrigger.stopLoss) > 0
+              ? Number(
+                  (
+                    Math.abs(sniperTrigger.target1 - sniperTrigger.entryPrice) /
+                    Math.abs(sniperTrigger.entryPrice - sniperTrigger.stopLoss)
+                  ).toFixed(6)
+                )
+              : (sniperTrigger?.riskReward1 ?? null),
+          minRr: MIN_RR,
           reason: sniperDecision.reason ?? null,
           selectedStrike,
         },
@@ -2758,6 +2775,10 @@ export default function App() {
     sniperTrigger?.state,
     sniperTrigger?.triggerReady,
     sniperTrigger?.reason,
+    sniperTrigger?.entryPrice,
+    sniperTrigger?.stopLoss,
+    sniperTrigger?.target1,
+    sniperTrigger?.riskReward1,
     sniperExecutionPlan?.state,
     sniperExecutionPlan?.isExecutable,
     sniperExecutionPlan?.reason,

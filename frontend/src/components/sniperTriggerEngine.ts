@@ -109,7 +109,7 @@ export interface SniperTriggerResult {
     factors: string[];
 }
 
-const MIN_RR = 1.5;
+export const MIN_RR = 1.5;
 const MAX_EXTENSION_ATR = 1.75;
 
 function isFinitePositive(value: number | null | undefined): value is number {
@@ -523,7 +523,7 @@ export function calculateSniperTrigger(
         );
     }
 
-    if (riskReward1 < MIN_RR) {
+    if (riskReward1 + 1e-9 < MIN_RR) {
         return {
             ...baseResult,
             state: "WAIT",

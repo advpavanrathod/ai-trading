@@ -424,4 +424,37 @@ describe("sniperTriggerEngine", () => {
       true
     );
   });
+
+  it("does not reject 1.5R trigger due to IEEE-754 rounding drift at 25190.05", () => {
+    const result = calculateSniperTrigger(
+      baseInput({
+        direction: "SHORT",
+        quality: {
+          ...baseInput().quality,
+          direction: "SHORT",
+          marketRegime: "TRENDING_DOWN",
+          structure15m: "BEARISH",
+          momentum5m: "BEARISH",
+          oiSignal: "SHORT_BUILDUP",
+          atmVwapBias: "BEARISH",
+          fourLegBias: "BEARISH",
+          breakoutRetest: "BEARISH",
+          breakoutRetestConfirmed: true,
+        },
+        currentPrice: 25190.05,
+        triggerPrice: 25190.05,
+        retestLow: 25190.05,
+        retestHigh: 25190.05,
+        atr: 10,
+        invalidationPrice: null,
+        triggerConfirmed: true,
+        retestConfirmed: true,
+        chaseRisk: false,
+      })
+    );
+
+    expect(result.state).toBe("ENTRY_READY");
+    expect(result.triggerReady).toBe(true);
+    expect(result.riskReward1).toBe(1.5);
+  });
 });
