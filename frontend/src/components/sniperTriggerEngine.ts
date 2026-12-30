@@ -545,8 +545,10 @@ export function calculateSniperTrigger(
     }
 
     if (
-        input.triggerConfirmed !== true &&
-        input.retestConfirmed !== true
+        triggerType === "BREAKOUT_RETEST"
+            ? input.retestConfirmed !== true
+            : input.triggerConfirmed !== true &&
+              input.retestConfirmed !== true
     ) {
         return {
             ...baseResult,

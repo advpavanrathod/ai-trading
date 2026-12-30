@@ -1562,8 +1562,7 @@ export default function App() {
             };
 
   const breakoutRetestConfirmed = priceAction.breakoutRetest
-    ? priceAction.breakoutRetest.state === "BREAKOUT_DETECTED" ||
-      priceAction.breakoutRetest.state === "RETEST_CONFIRMED" ||
+    ? priceAction.breakoutRetest.state === "RETEST_CONFIRMED" ||
       priceAction.breakoutRetest.state === "RESUMPTION_CONFIRMED" ||
       (priceAction.breakoutRetest.state as string) === "RETEST_HOLDING" ||
       priceAction.breakoutRetest.retestConfirmed ||
