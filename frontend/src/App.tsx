@@ -410,6 +410,7 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const lastChimeAtRef = useRef<number>(0);
   const prevSniperReadyRef = useRef<boolean>(false);
+  const prevTradeReadyRef = useRef<boolean>(false);
   const hasSeenLiveSnapshotRef = useRef<boolean>(false);
   const lastPostedJournalRef = useRef<{ key: string; tsMs: number } | null>(null);
   const lastSignalLogRef = useRef<{ key: string; tsMs: number } | null>(null);
@@ -2407,8 +2408,9 @@ export default function App() {
             ? "🔵"
             : "●";
 
+  const isTradeReadyNow = sniperDecision.state === "TRADE_READY";
   const isSniperReadyNow =
-    Boolean(sniperDecision.triggerReady) || sniperDecision.state === "TRADE_READY";
+    Boolean(sniperDecision.triggerReady) || isTradeReadyNow;
   const isMarketLive = Boolean(marketSession?.isLive);
   const isFeedStale =
     !isMarketClosedOrPost && lastReceivedAtSec !== null && !dataFreshness.isActionable;
@@ -2612,14 +2614,17 @@ export default function App() {
     if (isMarketLive && snapshotSeq > 0 && !hasSeenLiveSnapshotRef.current) {
       hasSeenLiveSnapshotRef.current = true;
       prevSniperReadyRef.current = isSniperReadyNow;
+      prevTradeReadyRef.current = isTradeReadyNow;
       return;
     }
 
     const wasReady = prevSniperReadyRef.current;
     prevSniperReadyRef.current = isSniperReadyNow;
+    const wasTradeReady = prevTradeReadyRef.current;
+    prevTradeReadyRef.current = isTradeReadyNow;
 
-    if (!wasReady && isSniperReadyNow) {
-      if (isMarketLive && effectiveRecommendedContract && sniperDecision.state === "TRADE_READY") {
+    if (!wasTradeReady && isTradeReadyNow) {
+      if (isMarketLive && effectiveRecommendedContract && isTradeReadyNow) {
         const direction =
           sniperDecision.direction === "LONG"
             ? "BULLISH"
@@ -2689,6 +2694,7 @@ export default function App() {
     }
   }, [
     isSniperReadyNow,
+    isTradeReadyNow,
     isMarketLive,
     soundEnabled,
     snapshotSeq,
