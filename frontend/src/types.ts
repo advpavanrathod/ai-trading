@@ -119,8 +119,9 @@ export interface DualVwapConfirmation {
   optionConfirmed: boolean;
   spotReason: string;
   optionReason: string;
-  missingLeg: "NONE" | "SPOT" | "OPTION" | "BOTH";
+  missingLeg: "NONE" | "SPOT" | "OPTION" | "BOTH" | "ORB";
   entryCutoffBlocked?: boolean;
+  orbBlocked?: boolean;
   squeezeActive?: boolean;
   squeezeBonus?: number;
   reason: string;

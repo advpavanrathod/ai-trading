@@ -361,6 +361,8 @@ class SignalDecisionLogRequest(BaseModel):
     sniperDecision: dict
     signalPersistence: dict
     straddle: dict
+    dualVwap: dict | None = None
+    orb: dict | None = None
 
 
 def _append_signal_decision_jsonl(record: dict) -> str:

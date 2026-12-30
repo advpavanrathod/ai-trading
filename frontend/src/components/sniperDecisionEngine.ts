@@ -195,9 +195,12 @@ function formatBlockingReason(
     dv &&
     dv.status !== "PASS" &&
     !baseLower.includes("missing spot") &&
-    !baseLower.includes("missing option vwap")
+    !baseLower.includes("missing option vwap") &&
+    !baseLower.includes("orb range")
   ) {
-    if (dv.missingLeg === "SPOT") {
+    if (dv.orbBlocked || dv.missingLeg === "ORB") {
+      additions.push("Spot inside 09:15–09:30 ORB range (awaiting breakout or writer squeeze)");
+    } else if (dv.missingLeg === "SPOT") {
       additions.push(`Missing Spot confirmation (${dv.spotReason})`);
     } else if (dv.missingLeg === "OPTION") {
       additions.push(`Missing Option VWAP confirmation (${dv.optionReason})`);

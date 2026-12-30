@@ -1871,7 +1871,7 @@ def evaluate_dual_vwap_confirmation(
         reason = "Late-session cutoff (15:10 IST): new SNIPER READY entries blocked after 03:10 PM."
     elif orb_blocked:
         status = "WAITING"
-        missing_leg = "SPOT"
+        missing_leg = "ORB"
         reason = "Spot inside 09:15–09:30 ORB range — awaiting breakout or writer squeeze."
     elif spot_confirmed and option_confirmed:
         status = "PASS"

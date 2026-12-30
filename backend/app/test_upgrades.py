@@ -1524,6 +1524,7 @@ class TestUpgrades(unittest.TestCase):
         )
         self.assertEqual(blocked["status"], "WAITING")
         self.assertTrue(blocked["orbBlocked"])
+        self.assertEqual(blocked["missingLeg"], "ORB")
         self.assertIn("ORB range", blocked["reason"])
 
         # With squeeze_active == True -> bypasses morning INSIDE_ORB block

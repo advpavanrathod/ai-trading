@@ -2698,6 +2698,25 @@ export default function App() {
           delta: effectiveStraddleMonitor?.netChange ?? null,
           deltaPct: effectiveStraddleMonitor?.pctChange ?? null,
         },
+        dualVwap: {
+          status: effectiveDualVwap.status,
+          spotConfirmed: effectiveDualVwap.spotConfirmed,
+          optionConfirmed: effectiveDualVwap.optionConfirmed,
+          orbBlocked: Boolean(effectiveDualVwap.orbBlocked),
+          missingLeg: effectiveDualVwap.missingLeg,
+          candidateContract: effectiveDualVwap.candidateContract,
+          candidateVwapStatus: effectiveDualVwap.candidateVwapStatus,
+          candidateVolumeRatio: effectiveDualVwap.candidateVolumeRatio,
+          ema20Slope: effectiveDualVwap.ema20Slope,
+          adx: effectiveDualVwap.adx,
+          regime: effectiveDualVwap.regime,
+          reason: effectiveDualVwap.reason,
+        },
+        orb: {
+          status: marketSignal?.orbStatus ?? null,
+          high: marketSignal?.orbHigh ?? null,
+          low: marketSignal?.orbLow ?? null,
+        },
       }),
     }).catch(() => {
       // Fire-and-forget: never disrupt trading UI on logger failure
@@ -2721,6 +2740,21 @@ export default function App() {
     effectiveStraddleMonitor?.straddleState,
     effectiveStraddleMonitor?.netChange,
     effectiveStraddleMonitor?.pctChange,
+    effectiveDualVwap.status,
+    effectiveDualVwap.spotConfirmed,
+    effectiveDualVwap.optionConfirmed,
+    effectiveDualVwap.orbBlocked,
+    effectiveDualVwap.missingLeg,
+    effectiveDualVwap.candidateContract,
+    effectiveDualVwap.candidateVwapStatus,
+    effectiveDualVwap.candidateVolumeRatio,
+    effectiveDualVwap.ema20Slope,
+    effectiveDualVwap.adx,
+    effectiveDualVwap.regime,
+    effectiveDualVwap.reason,
+    marketSignal?.orbStatus,
+    marketSignal?.orbHigh,
+    marketSignal?.orbLow,
   ]);
 
   const straddleTone =
