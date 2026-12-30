@@ -2435,11 +2435,17 @@ export default function App() {
     missedTicks: number;
     neutralSinceMs: number | null;
     lastReceiptSec: number | null;
+    pendingStrike: number | null;
+    pendingOptionType: "CE" | "PE" | null;
+    pendingStreak: number;
   }>({
     lastContract: null,
     missedTicks: 0,
     neutralSinceMs: null,
     lastReceiptSec: null,
+    pendingStrike: null,
+    pendingOptionType: null,
+    pendingStreak: 0,
   });
 
   useEffect(() => {
@@ -2455,12 +2461,17 @@ export default function App() {
         missedTicks: 0,
         neutralSinceMs: null,
         lastReceiptSec: lastReceivedAtSec,
+        pendingStrike: null,
+        pendingOptionType: null,
+        pendingStreak: 0,
       };
       setEffectiveRecommendedContract(null);
       return;
     }
 
     const grace = neutralContractGraceRef.current;
+    const isNewTick =
+      lastReceivedAtSec !== null && lastReceivedAtSec !== grace.lastReceiptSec;
 
     const conflictsWithSniperDirection = (contract: RecommendedContract): boolean =>
       (sniperDirection === "LONG" && contract.option_type !== "CE") ||
@@ -2473,18 +2484,59 @@ export default function App() {
           missedTicks: 0,
           neutralSinceMs: null,
           lastReceiptSec: lastReceivedAtSec,
+          pendingStrike: null,
+          pendingOptionType: null,
+          pendingStreak: 0,
         };
         setEffectiveRecommendedContract(null);
         return;
       }
 
-      // Immediately accept the new contract (including opposite-direction flips)
-      // with zero grace delay so an opposite-direction contract is never displayed.
+      // Same-direction strike hysteresis: require 2 consecutive ticks before
+      // switching to a different strike so single-tick noise doesn't flicker
+      // between adjacent strikes (e.g., 25150 PE ↔ 25100 PE).
+      // Opposite-direction flips still switch immediately with zero delay.
+      const prev = grace.lastContract;
+      const isSameDirectionStrikeChange =
+        prev !== null &&
+        prev.option_type === rawRecommendedContract.option_type &&
+        prev.strike !== rawRecommendedContract.strike;
+
+      if (isSameDirectionStrikeChange) {
+        const matchesPending =
+          grace.pendingStrike === rawRecommendedContract.strike &&
+          grace.pendingOptionType === rawRecommendedContract.option_type;
+        const nextStreak = matchesPending
+          ? isNewTick
+            ? grace.pendingStreak + 1
+            : grace.pendingStreak
+          : 1;
+
+        if (nextStreak < 2) {
+          neutralContractGraceRef.current = {
+            lastContract: prev,
+            missedTicks: 0,
+            neutralSinceMs: null,
+            lastReceiptSec: lastReceivedAtSec,
+            pendingStrike: rawRecommendedContract.strike,
+            pendingOptionType: rawRecommendedContract.option_type,
+            pendingStreak: nextStreak,
+          };
+          setEffectiveRecommendedContract(prev);
+          return;
+        }
+      }
+
+      // Accept the contract (same strike update, confirmed strike switch,
+      // or immediate opposite-direction flip).
       neutralContractGraceRef.current = {
         lastContract: rawRecommendedContract,
         missedTicks: 0,
         neutralSinceMs: null,
         lastReceiptSec: lastReceivedAtSec,
+        pendingStrike: null,
+        pendingOptionType: null,
+        pendingStreak: 0,
       };
       setEffectiveRecommendedContract(rawRecommendedContract);
       return;
@@ -2502,6 +2554,9 @@ export default function App() {
         missedTicks: 0,
         neutralSinceMs: null,
         lastReceiptSec: lastReceivedAtSec,
+        pendingStrike: null,
+        pendingOptionType: null,
+        pendingStreak: 0,
       };
       setEffectiveRecommendedContract(null);
       return;
@@ -2509,8 +2564,6 @@ export default function App() {
 
     const nowMs = Date.now();
     const neutralSince = grace.neutralSinceMs ?? nowMs;
-    const isNewTick =
-      lastReceivedAtSec !== null && lastReceivedAtSec !== grace.lastReceiptSec;
     const missedTicks = isNewTick ? grace.missedTicks + 1 : grace.missedTicks;
     const elapsedMs = nowMs - neutralSince;
 
@@ -2520,6 +2573,9 @@ export default function App() {
         missedTicks: 0,
         neutralSinceMs: null,
         lastReceiptSec: lastReceivedAtSec,
+        pendingStrike: null,
+        pendingOptionType: null,
+        pendingStreak: 0,
       };
       setEffectiveRecommendedContract(null);
     } else {
@@ -2528,6 +2584,9 @@ export default function App() {
         missedTicks,
         neutralSinceMs: neutralSince,
         lastReceiptSec: lastReceivedAtSec,
+        pendingStrike: null,
+        pendingOptionType: null,
+        pendingStreak: 0,
       };
       setEffectiveRecommendedContract(grace.lastContract);
     }

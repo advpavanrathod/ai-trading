@@ -1244,8 +1244,17 @@ export function OiTable({
               atmStrike !== undefined &&
               row.strike === atmStrike;
 
+            const isSqueezeActive = Boolean(row.key_takeaway?.squeeze_active);
+            const isNeutralRow =
+              !isRecommended &&
+              !isAtmStrike &&
+              !isExplosive &&
+              !isStrong &&
+              !isSqueezeActive &&
+              (!row.key_takeaway || row.key_takeaway.sentiment === "NEUTRAL");
+
             const rowBg = isRecommended
-              ? "rgba(32, 201, 151, 0.13)"
+              ? "rgba(32, 201, 151, 0.14)"
               : isExplosive
                 ? "rgba(220, 53, 69, 0.10)"
                 : isStrong
@@ -1281,7 +1290,7 @@ export function OiTable({
                       ? "2px solid #495057"
                       : "1px solid #2b2f33",
                   boxShadow: isRecommended
-                    ? "inset 3px 0 0 #20c997, inset 0 1px 0 rgba(32, 201, 151, 0.45), inset 0 -1px 0 rgba(32, 201, 151, 0.45)"
+                    ? "inset 4px 0 0 #20c997, inset 0 1px 0 rgba(32, 201, 151, 0.55), inset 0 -1px 0 rgba(32, 201, 151, 0.55), 0 0 12px rgba(32, 201, 151, 0.16)"
                     : isAtmStrike
                       ? row.optionType === "CE"
                         ? "inset 3px 0 0 #60a5fa, inset 0 1px 0 rgba(96, 165, 250, 0.4)"
@@ -1294,9 +1303,10 @@ export function OiTable({
                      ------------------------------------------ */
 
                   backgroundColor: rowBg,
+                  opacity: isNeutralRow ? 0.62 : 1,
 
                   transition:
-                    "background-color 0.2s ease",
+                    "background-color 0.2s ease, opacity 0.2s ease",
                 }}
               >
                 {/* STRIKE (STICKY LEFT) */}
@@ -1313,7 +1323,7 @@ export function OiTable({
                     whiteSpace: "nowrap",
                     backgroundColor: stickyBg,
                     borderLeft: isRecommended
-                      ? "3px solid #20c997"
+                      ? "4px solid #20c997"
                       : isAtmStrike
                         ? "3px solid #60a5fa"
                         : "3px solid transparent",
