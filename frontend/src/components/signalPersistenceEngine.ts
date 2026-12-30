@@ -10,6 +10,7 @@ export type HysteresisState =
   | "INITIALIZING"
   | "CONFIRMING"
   | "PERSISTING"
+  | "STALE_HOLD"
   | "REVERSING"
   | "INVALIDATED";
 
@@ -36,12 +37,14 @@ export interface SignalPersistenceConfig {
   REQUIRED_CONFIRMATIONS: number; // default: 2 consecutive snapshots
   MAX_OPPOSING_TOLERANCE: number;  // default: 1 transient opposing snapshot
   PERSISTENCE_TIMEOUT_SECONDS: number; // default: 15.0s
+  STALE_GRACE_SECONDS: number; // default: 25.0s max data age for transient STALE hold
 }
 
 export const DEFAULT_PERSISTENCE_CONFIG: SignalPersistenceConfig = {
   REQUIRED_CONFIRMATIONS: 2,
   MAX_OPPOSING_TOLERANCE: 1,
   PERSISTENCE_TIMEOUT_SECONDS: 15.0,
+  STALE_GRACE_SECONDS: 25.0,
 };
 
 export interface SignalPersistenceState {
@@ -147,6 +150,7 @@ export interface UpdatePersistenceInput {
   currentState: SignalPersistenceState;
   hasHardInvalidation?: boolean;
   invalidationReason?: string;
+  freshness?: FreshnessEvaluation;
   config?: SignalPersistenceConfig;
 }
 
@@ -162,11 +166,42 @@ export function updateSignalPersistence(
     timestamp,
     currentState,
     hasHardInvalidation = false,
+    freshness,
     config = DEFAULT_PERSISTENCE_CONFIG,
   } = input;
 
   // 1. SAFETY-CRITICAL OVERRIDE: Hard invalidation immediately clears candidate
   if (hasHardInvalidation) {
+    return {
+      candidateDirection: null,
+      candidateSince: 0,
+      confirmationCount: 0,
+      streakCount: 0,
+      opposingCount: 0,
+      lastEvidenceAt: timestamp,
+      hysteresisState: "INVALIDATED",
+      isConfirmed: false,
+    };
+  }
+
+  // 1b. Transient STALE grace window: freeze/hold confirmationCount while
+  // blocking confirmation/execution (isConfirmed = false); reset once past grace.
+  if (freshness?.status === "STALE") {
+    const withinStaleGrace =
+      Number.isFinite(freshness.ageSeconds) &&
+      freshness.ageSeconds <= config.STALE_GRACE_SECONDS;
+
+    if (withinStaleGrace) {
+      if (!currentState.candidateDirection) {
+        return currentState;
+      }
+      return {
+        ...currentState,
+        hysteresisState: "STALE_HOLD",
+        isConfirmed: false,
+      };
+    }
+
     return {
       candidateDirection: null,
       candidateSince: 0,

@@ -253,4 +253,64 @@ console.log("✅ ALL 20 STEP 43 SIGNAL FRESHNESS & PERSISTENCE TESTS PASSED");
 console.log("============================================================");
 
   });
+
+  it("holds confirmationCount during transient STALE inside grace window and resets past grace", () => {
+    // Build a confirmed LONG signal (2 snaps)
+    const snap1 = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime,
+      currentState: INITIAL_PERSISTENCE_STATE,
+    });
+    const confirmed = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime + 2,
+      currentState: snap1,
+    });
+    assert(confirmed.confirmationCount === 2, "setup: expected confirmationCount 2");
+    assert(confirmed.isConfirmed === true, "setup: expected confirmed");
+
+    // Transient STALE inside grace window (age = 18s <= 25s)
+    const transientStaleFreshness = evaluateDataFreshness(baseTime - 18, baseTime);
+    assert(transientStaleFreshness.status === "STALE", "expected STALE at 18s");
+    assert(transientStaleFreshness.isActionable === false, "execution must stay blocked (isActionable=false)");
+
+    const held = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime + 18,
+      currentState: confirmed,
+      freshness: transientStaleFreshness,
+    });
+    assert(held.confirmationCount === 2, `expected held confirmationCount 2, got ${held.confirmationCount}`);
+    assert(held.candidateDirection === "LONG", "expected candidateDirection LONG preserved");
+    assert(held.hysteresisState === "STALE_HOLD", `expected STALE_HOLD, got ${held.hysteresisState}`);
+    assert(held.isConfirmed === false, "expected isConfirmed=false while STALE_HOLD");
+
+    // Recovery on FRESH packet resumes confirming/persisting from held count
+    const recoveredFreshness = evaluateDataFreshness(baseTime + 19, baseTime + 20);
+    const recovered = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime + 20,
+      currentState: held,
+      freshness: recoveredFreshness,
+    });
+    assert(recovered.confirmationCount === 3, `expected resumed count 3, got ${recovered.confirmationCount}`);
+    assert(recovered.hysteresisState === "PERSISTING", `expected PERSISTING, got ${recovered.hysteresisState}`);
+    assert(recovered.isConfirmed === true, "expected confirmed again on FRESH packet");
+
+    // Extended STALE past grace window (age = 26s > 25s) resets to 0 / INVALIDATED
+    const extendedStaleFreshness = evaluateDataFreshness(baseTime - 26, baseTime);
+    assert(extendedStaleFreshness.status === "STALE", "expected STALE at 26s");
+    assert(extendedStaleFreshness.isActionable === false, "execution must stay blocked");
+
+    const reset = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime + 26,
+      currentState: held,
+      freshness: extendedStaleFreshness,
+    });
+    assert(reset.confirmationCount === 0, `expected reset count 0, got ${reset.confirmationCount}`);
+    assert(reset.candidateDirection === null, "expected candidateDirection null after extended STALE");
+    assert(reset.hysteresisState === "INVALIDATED", `expected INVALIDATED, got ${reset.hysteresisState}`);
+    assert(reset.isConfirmed === false, "expected isConfirmed=false after reset");
+  });
 });

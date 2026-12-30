@@ -1727,11 +1727,9 @@ export default function App() {
     lastUpdate === null ||
     rows.length < 4 ||
     priceHistory.length === 0;
-  const staleBeyondGrace =
-    !dataFreshness.isActionable && dataFreshness.ageSeconds > 25.0;
+  const isStale = dataFreshness.status === "STALE";
   const hasHardInvalidation =
     coreDataMissing ||
-    staleBeyondGrace ||
     isMarketClosedOrPost ||
     priceAction.cooldownRemainingSeconds > 0 ||
     (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
@@ -1740,25 +1738,29 @@ export default function App() {
     snapshotSeq > 0 &&
     snapshotSeq !== lastPersistenceSnapshotSeqRef.current;
 
+  const shouldUpdatePersistence =
+    hasHardInvalidation || isStale || isNewSnapshotForPersistence;
+
   const updatedPersistence =
-    hasHardInvalidation || isNewSnapshotForPersistence
+    shouldUpdatePersistence
       ? updateSignalPersistence({
           incomingDirection: rawDirection,
           timestamp: currentEvalTime,
           currentState: signalPersistenceRef.current,
           hasHardInvalidation,
+          freshness: dataFreshness,
           invalidationReason: hasHardInvalidation ? "Safety-critical invalidation active" : undefined,
         })
       : signalPersistenceRef.current;
 
   useEffect(() => {
-    if (hasHardInvalidation || isNewSnapshotForPersistence) {
+    if (shouldUpdatePersistence) {
       signalPersistenceRef.current = updatedPersistence;
       if (isNewSnapshotForPersistence) {
         lastPersistenceSnapshotSeqRef.current = snapshotSeq;
       }
     }
-  }, [hasHardInvalidation, isNewSnapshotForPersistence, snapshotSeq, updatedPersistence]);
+  }, [shouldUpdatePersistence, isNewSnapshotForPersistence, snapshotSeq, updatedPersistence]);
 
   // ==========================================================
   // STEP 38.6 — SNIPER QUALITY ENGINE
