@@ -8,6 +8,7 @@ import type { BreakoutRetestResult } from "./breakoutRetestEngine";
 import type { SniperTriggerResult } from "./sniperTriggerEngine";
 import type { FreshnessEvaluation } from "./signalPersistenceEngine";
 import type { SwingStructureResult } from "./swingStructureEngine";
+import type { DualVwapConfirmation, StraddleMonitor } from "../types";
 
 export type ExecutionState =
   | "WAITING_FOR_RETEST"
@@ -28,6 +29,9 @@ export interface SniperExecutionInput {
   explicitInvalidation?: number | null;
   hasHardInvalidation?: boolean;
   swingStructure?: SwingStructureResult | null;
+  qualityScore?: number | null;
+  dualVwap?: DualVwapConfirmation | null;
+  straddle?: StraddleMonitor | null;
 }
 
 export interface SniperExecutionResult {
@@ -211,8 +215,20 @@ export function calculateExecutionPlan(
 
   const brState = br?.state ?? "NO_BREAKOUT";
   const triggerReady = input.trigger?.triggerReady === true && input.trigger?.state === "ENTRY_READY";
+  const isMomentumBreakout = input.trigger?.triggerType === "MOMENTUM_BREAKOUT";
+  const isMomentumBreakoutEligible =
+    isMomentumBreakout &&
+    triggerReady &&
+    typeof input.qualityScore === "number" &&
+    Number.isFinite(input.qualityScore) &&
+    input.qualityScore >= 90 &&
+    input.dualVwap?.status === "PASS" &&
+    input.straddle?.isBlocked === false;
 
-  if (brState === "BREAKOUT_DETECTED" || brState === "PULLBACK") {
+  if (
+    (brState === "BREAKOUT_DETECTED" || brState === "PULLBACK") &&
+    !isMomentumBreakoutEligible
+  ) {
     state = "WAITING_FOR_RETEST";
     reason = "Breakout active: waiting for confirmed pullback/retest.";
   } else if (brState === "RETEST_CONFIRMED" && !triggerReady) {
@@ -222,10 +238,17 @@ export function calculateExecutionPlan(
     state = "READY_FOR_RESUMPTION";
     reason = "Resumption underway: awaiting final trigger readiness.";
   } else if (triggerReady) {
-    // Trigger is READY: Validate 5M structural requirement
-    if (hasValidStructure) {
+    if (isMomentumBreakout && !isMomentumBreakoutEligible) {
+      state = "WAIT";
+      reason = "Momentum breakout blocked: requires qualityScore >= 90, dualVwap PASS, and straddle unblocked.";
+    } else if (hasValidStructure) {
+      const momentumBypass =
+        (brState === "BREAKOUT_DETECTED" || brState === "PULLBACK") &&
+        isMomentumBreakoutEligible;
       state = "EXECUTION_READY";
-      reason = `Execution ready: confirmed ${input.direction} setup with structural SL at ${stopReferencePrice?.toFixed(2)} (Inval: ${invalidationPrice?.toFixed(2)}) and Target at ${target1?.toFixed(2)}.`;
+      reason = momentumBypass
+        ? `Execution ready (momentum breakout): confirmed ${input.direction} setup with structural SL at ${stopReferencePrice?.toFixed(2)} (Inval: ${invalidationPrice?.toFixed(2)}) and Target at ${target1?.toFixed(2)}.`
+        : `Execution ready: confirmed ${input.direction} setup with structural SL at ${stopReferencePrice?.toFixed(2)} (Inval: ${invalidationPrice?.toFixed(2)}) and Target at ${target1?.toFixed(2)}.`;
     } else {
       // NON-NEGOTIABLE NO-FALLBACK RULE: Must remain WAITING_FOR_STRUCTURE / WAIT
       state = "WAITING_FOR_STRUCTURE";

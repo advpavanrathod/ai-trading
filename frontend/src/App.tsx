@@ -2175,6 +2175,9 @@ export default function App() {
           freshness: dataFreshness,
           hasHardInvalidation,
           swingStructure: sniperSwingStructure,
+          qualityScore: sniperQuality?.score ?? null,
+          dualVwap: effectiveDualVwap,
+          straddle: effectiveStraddleMonitor,
         })
       : null;
 

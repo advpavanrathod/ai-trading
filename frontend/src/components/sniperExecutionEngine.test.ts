@@ -276,6 +276,123 @@ assert(ex1.stopReferencePrice === 24295, "Test 12: LONG stop reference price ret
 assert(ex2.stopReferencePrice === 24105, "Test 12: SHORT stop reference price retained exactly (24105)");
 console.log("✅ TEST 12 PASSED: Actual Swing Price Integrity (Never Clamped)");
 
+// ------------------------------------------------------------
+// TEST 13: MOMENTUM_BREAKOUT eligible bypasses WAITING_FOR_RETEST
+// ------------------------------------------------------------
+const passDualVwap = {
+  status: "PASS" as const,
+  spotConfirmed: true,
+  optionConfirmed: true,
+  spotReason: "Spot confirmed",
+  optionReason: "Option confirmed",
+  missingLeg: "NONE" as const,
+  reason: "Dual VWAP PASS",
+  ema20: 24300,
+  ema20Slope: 1,
+  adx: 25,
+  regime: "TRENDING",
+  candidateContract: "NIFTY24300CE",
+  candidateVwapStatus: "Above" as const,
+  candidateVolumeRatio: 1.5,
+};
+const unblockedStraddle = {
+  atmStrike: 24300,
+  combinedAtmPremium: 200,
+  ceLtp: 100,
+  peLtp: 100,
+  straddleState: "EXPANDING" as const,
+  decayRate: 0,
+  peakPremium: 210,
+  lowPremium: 190,
+  isBlocked: false,
+  reason: "Straddle clear",
+} as unknown as NonNullable<Parameters<typeof calculateExecutionPlan>[0]["straddle"]>;
+
+const ex13 = calculateExecutionPlan({
+  direction: "SHORT",
+  currentPrice: 24098,
+  atr: 10.0,
+  breakoutRetest: makeBreakoutResult("BREAKOUT_DETECTED", "BEARISH", 24100),
+  trigger: { ...makeTriggerResult(true, 24100), direction: "SHORT", triggerType: "MOMENTUM_BREAKOUT" },
+  swingStructure: makeMockSwingStructure("SHORT", 24105, 24108, 24080, true),
+  qualityScore: 100,
+  dualVwap: passDualVwap,
+  straddle: unblockedStraddle,
+});
+assert(ex13.isExecutable === true, "Test 13: eligible MOMENTUM_BREAKOUT must be executable");
+assert(ex13.state === "EXECUTION_READY", `Test 13: expected EXECUTION_READY, got ${ex13.state}`);
+console.log("✅ TEST 13 PASSED: Eligible MOMENTUM_BREAKOUT -> EXECUTION_READY");
+
+// ------------------------------------------------------------
+// TEST 14: MOMENTUM_BREAKOUT blocked when any gate fails
+// ------------------------------------------------------------
+const ex14a = calculateExecutionPlan({
+  direction: "SHORT",
+  currentPrice: 24098,
+  atr: 10.0,
+  breakoutRetest: makeBreakoutResult("BREAKOUT_DETECTED", "BEARISH", 24100),
+  trigger: { ...makeTriggerResult(true, 24100), direction: "SHORT", triggerType: "MOMENTUM_BREAKOUT" },
+  swingStructure: makeMockSwingStructure("SHORT", 24105, 24108, 24080, true),
+  qualityScore: 89,
+  dualVwap: passDualVwap,
+  straddle: unblockedStraddle,
+});
+assert(ex14a.isExecutable === false && ex14a.state === "WAITING_FOR_RETEST", "Test 14a: qualityScore < 90 must block");
+
+const ex14b = calculateExecutionPlan({
+  direction: "SHORT",
+  currentPrice: 24098,
+  atr: 10.0,
+  breakoutRetest: makeBreakoutResult("BREAKOUT_DETECTED", "BEARISH", 24100),
+  trigger: { ...makeTriggerResult(true, 24100), direction: "SHORT", triggerType: "MOMENTUM_BREAKOUT" },
+  swingStructure: makeMockSwingStructure("SHORT", 24105, 24108, 24080, true),
+  qualityScore: 95,
+  dualVwap: { ...passDualVwap, status: "WAITING" },
+  straddle: unblockedStraddle,
+});
+assert(ex14b.isExecutable === false && ex14b.state === "WAITING_FOR_RETEST", "Test 14b: dualVwap WAITING must block");
+
+const ex14c = calculateExecutionPlan({
+  direction: "SHORT",
+  currentPrice: 24098,
+  atr: 10.0,
+  breakoutRetest: makeBreakoutResult("BREAKOUT_DETECTED", "BEARISH", 24100),
+  trigger: { ...makeTriggerResult(true, 24100), direction: "SHORT", triggerType: "MOMENTUM_BREAKOUT" },
+  swingStructure: makeMockSwingStructure("SHORT", 24105, 24108, 24080, true),
+  qualityScore: 95,
+  dualVwap: passDualVwap,
+  straddle: { ...unblockedStraddle, isBlocked: true },
+});
+assert(ex14c.isExecutable === false && ex14c.state === "WAITING_FOR_RETEST", "Test 14c: straddle blocked must block");
+
+const ex14d = calculateExecutionPlan({
+  direction: "SHORT",
+  currentPrice: 24098,
+  atr: 10.0,
+  breakoutRetest: makeBreakoutResult("BREAKOUT_DETECTED", "BEARISH", 24100),
+  trigger: { ...makeTriggerResult(true, 24100), direction: "SHORT", triggerType: "BREAKOUT_RETEST" },
+  swingStructure: makeMockSwingStructure("SHORT", 24105, 24108, 24080, true),
+  qualityScore: 100,
+  dualVwap: passDualVwap,
+  straddle: unblockedStraddle,
+});
+assert(ex14d.isExecutable === false && ex14d.state === "WAITING_FOR_RETEST", "Test 14d: BREAKOUT_RETEST must still require pullback/retest");
+
+const ex14e = calculateExecutionPlan({
+  direction: "SHORT",
+  currentPrice: 24098,
+  atr: 10.0,
+  breakoutRetest: makeBreakoutResult("NO_BREAKOUT", "BEARISH", 24100),
+  trigger: { ...makeTriggerResult(true, 24100), direction: "SHORT", triggerType: "MOMENTUM_BREAKOUT" },
+  swingStructure: makeMockSwingStructure("SHORT", 24105, 24108, 24080, true),
+  qualityScore: 85,
+  dualVwap: passDualVwap,
+  straddle: unblockedStraddle,
+});
+assert(ex14e.isExecutable === false && ex14e.state === "WAIT", "Test 14e: MOMENTUM_BREAKOUT with quality < 90 must not be executable even without BREAKOUT_DETECTED");
+
+console.log("✅ TEST 14 PASSED: MOMENTUM_BREAKOUT & BREAKOUT_RETEST Gating Verified");
+
 console.log("============================================================");
 console.log("✅ ALL STEP 44 & 47D-B SNIPER EXECUTION INTEGRATION TESTS PASSED");
 console.log("============================================================");
