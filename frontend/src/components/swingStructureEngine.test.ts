@@ -272,11 +272,11 @@ console.log("✅ TEST 13 PASSED: Swing Too Close Rejected (Not Clamped)");
 
 // ------------------------------------------------------------
 // TEST 14: Swing Too Far -> TOO_FAR, NOT Clamped
-// Entry 24290, Swing Low 24250 -> Risk = 43 pts > maxRisk 25.0
+// Entry 24315, Swing Low 24250, Buffer 3.0 -> Risk = 68 pts > maxRisk 60.0
 // ------------------------------------------------------------
 const res14 = calculateSwingStructure({
   history: samples2,
-  currentPrice: 24290,
+  currentPrice: 24315,
   direction: "LONG",
   atr: 10.0,
   evaluationTime: evalTime2,

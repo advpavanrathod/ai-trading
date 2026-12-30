@@ -315,7 +315,9 @@ export function calculateSwingStructure(
 
   const buffer = roundPrice(clamp(0.30 * atr, 2.0, 6.0));
   const minRisk = Math.max(4.0, 0.50 * atr);
-  const maxRisk = Math.min(25.0, 2.50 * atr);
+  // atr is 1M ATR14 (~8-12 pts on NIFTY 50); 5M ATR scales ~sqrt(5)x (~2.24x).
+  // 6.0 * 1M ATR ≈ 2.7 * 5M ATR, capped at 60 pts so normal 5M pivots pass while extreme chases stay blocked.
+  const maxRisk = Math.min(60.0, 6.0 * atr);
 
   // ==========================================================
   // LONG / BUY STRUCTURE EVALUATION
