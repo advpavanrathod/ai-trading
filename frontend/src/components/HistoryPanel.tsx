@@ -230,6 +230,7 @@ export function HistoryPanel({
                 <button
                   type="button"
                   onClick={() => {
+                    strikeDirtyRef.current = true;
                     setStrike(String(atmStrike));
                   }}
                   style={presetButtonStyle}
@@ -239,6 +240,7 @@ export function HistoryPanel({
                 <button
                   type="button"
                   onClick={() => {
+                    strikeDirtyRef.current = true;
                     setStrike(String(atmStrike - 50));
                     setOptionType("CE");
                   }}
@@ -249,6 +251,7 @@ export function HistoryPanel({
                 <button
                   type="button"
                   onClick={() => {
+                    strikeDirtyRef.current = true;
                     setStrike(String(atmStrike + 50));
                     setOptionType("PE");
                   }}
@@ -262,6 +265,7 @@ export function HistoryPanel({
               <button
                 type="button"
                 onClick={() => {
+                  strikeDirtyRef.current = true;
                   setStrike(String(recommendedContract.strike));
                   setOptionType(recommendedContract.option_type);
                 }}

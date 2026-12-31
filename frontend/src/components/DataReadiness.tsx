@@ -149,33 +149,52 @@ export default function DataReadiness() {
   const [error, setError] =
     useState<string | null>(null);
 
-  async function loadReadiness() {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/api/readiness`
-      );
-
-      if (!response.ok) {
-        throw new Error(
-          `HTTP ${response.status}`
-        );
-      }
-
-      const json =
-        (await response.json()) as DataReadinessResponse;
-
-      setData(json);
-      setError(null);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to read readiness"
-      );
-    }
-  }
-
   useEffect(() => {
+    let active = true;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+
+    async function loadReadiness() {
+      if (inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/readiness`,
+          { signal: controller.signal }
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            `HTTP ${response.status}`
+          );
+        }
+
+        const json =
+          (await response.json()) as DataReadinessResponse;
+
+        if (!active) return;
+        setData(json);
+        setError(null);
+      } catch (err) {
+        if (
+          !active ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to read readiness"
+        );
+      } finally {
+        inFlight = false;
+        controller = null;
+      }
+    }
+
     loadReadiness();
 
     const timer = window.setInterval(
@@ -184,7 +203,9 @@ export default function DataReadiness() {
     );
 
     return () => {
+      active = false;
       window.clearInterval(timer);
+      controller?.abort();
     };
   }, []);
 

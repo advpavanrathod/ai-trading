@@ -47,6 +47,7 @@ function baseInput(
         },
 
         dataReady: true,
+        persistenceConfirmed: true,
 
         dangerousMarket: false,
         reversalCooldown: false,
