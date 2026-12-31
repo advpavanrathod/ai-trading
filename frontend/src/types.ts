@@ -323,6 +323,9 @@ export interface SnapshotMessage {
   // Current live NIFTY spot price
   spotPrice?: number | null;
 
+  // Previous trading day's NIFTY spot close (when available from broker feed)
+  prevClose?: number | null;
+
   // Unix timestamp (seconds) of the last genuine live NIFTY spot tick/poll
   spotTimestamp?: number | null;
 

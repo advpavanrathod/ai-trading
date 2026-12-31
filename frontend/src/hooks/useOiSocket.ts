@@ -208,6 +208,9 @@ export function useOiSocket(isMarketLive = false) {
   const [spotPrice, setSpotPrice] =
     useState<number | null>(null);
 
+  const [prevClose, setPrevClose] =
+    useState<number | null>(null);
+
   const [spotTimestamp, setSpotTimestamp] =
     useState<number | null>(null);
 
@@ -547,6 +550,17 @@ export function useOiSocket(isMarketLive = false) {
           ) {
             setSpotTimestamp(
               msg.spotTimestamp
+            );
+          }
+
+          if (
+            isFiniteNumber(
+              msg.prevClose
+            ) &&
+            msg.prevClose > 0
+          ) {
+            setPrevClose(
+              msg.prevClose
             );
           }
 
@@ -1005,6 +1019,7 @@ export function useOiSocket(isMarketLive = false) {
     straddleMonitor,
     recommendedContract,
     spotPrice,
+    prevClose,
     spotTimestamp,
     brokerLagActive,
     previousSpotPrice,

@@ -538,6 +538,7 @@ class OiFeedEngine:
 
         self.current_spot = None
         self.last_spot_tick_ts = 0.0
+        self.spot_prev_close: float | None = None
 
         self.spot_history: deque = deque()
 
@@ -992,6 +993,7 @@ class OiFeedEngine:
                 peak_day_items = list(self.peak_day_oi_map.items())
                 straddle_snapshot_list = list(self.straddle_history)
                 spot_snapshot_list = list(self.spot_history)
+                spot_prev_close_snap = self.spot_prev_close
                 orb_date_snap = self.orb_date
                 orb_high_snap = self.orb_high
                 orb_low_snap = self.orb_low
@@ -1075,6 +1077,7 @@ class OiFeedEngine:
                 "contract_history_map": contract_hist_serialized,
                 "straddle_history": straddle_serialized,
                 "spot_history": spot_serialized,
+                "spot_prev_close": spot_prev_close_snap,
                 "orb": {
                     "date": orb_date_snap,
                     "high": orb_high_snap,
@@ -1235,6 +1238,10 @@ class OiFeedEngine:
                 loaded_spot = len(restored_spot)
                 if self.current_spot is None:
                     self.current_spot = restored_spot[-1].price
+
+            prev_close_cached = _parse_optional_float(raw.get("spot_prev_close"))
+            if prev_close_cached is not None and prev_close_cached > 0.0:
+                self.spot_prev_close = prev_close_cached
 
             orb_raw = raw.get("orb")
             if isinstance(orb_raw, dict) and orb_raw.get("date") == today_ist:
@@ -1962,6 +1969,7 @@ class OiFeedEngine:
             atm_strike_snap = self.current_atm
             spot_price_snap = self.current_spot
             spot_timestamp_snap = self.last_spot_tick_ts
+            spot_prev_close_snap = self.spot_prev_close
             orb_high_snap = self.orb_high
             orb_low_snap = self.orb_low
             broker_lag_active_snap = bool(
@@ -2150,6 +2158,8 @@ class OiFeedEngine:
             "atmStrike": atm_strike_snap,
 
             "spotPrice": spot_price_snap,
+
+            "prevClose": spot_prev_close_snap,
 
             "spotTimestamp": spot_timestamp_snap,
 
@@ -2491,6 +2501,16 @@ class OiFeedEngine:
                 if not math.isfinite(spot) or spot <= 0.0:
                     return
 
+                prev_close_val: float | None = None
+                closed_price_raw = message.get("closed_price")
+                if closed_price_raw is not None:
+                    try:
+                        cand_prev_close = float(closed_price_raw) / 100.0
+                        if math.isfinite(cand_prev_close) and cand_prev_close > 0.0:
+                            prev_close_val = cand_prev_close
+                    except (TypeError, ValueError):
+                        pass
+
                 timestamp_raw = message.get(
                     "exchange_timestamp"
                 )
@@ -2543,6 +2563,8 @@ class OiFeedEngine:
                     )
                     self.current_spot = spot
                     self.last_spot_tick_ts = timestamp
+                    if prev_close_val is not None:
+                        self.spot_prev_close = prev_close_val
                     self._add_spot_history(
                         timestamp,
                         spot,

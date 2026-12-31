@@ -280,6 +280,7 @@ export default function App() {
     straddleMonitor,
     recommendedContract,
     spotPrice,
+    prevClose,
     spotTimestamp,
     brokerLagActive,
     previousSpotPrice,
@@ -604,6 +605,21 @@ export default function App() {
         : spotChange < 0
           ? "DOWN"
           : "FLAT";
+
+  const hasValidPrevClose =
+    prevClose !== null &&
+    Number.isFinite(prevClose) &&
+    prevClose > 0;
+
+  const dayChange =
+    spotPrice !== null && hasValidPrevClose
+      ? spotPrice - prevClose
+      : null;
+
+  const dayChangePct =
+    dayChange !== null && hasValidPrevClose
+      ? (dayChange / prevClose) * 100
+      : null;
 
 
   // ==========================================================
@@ -3081,11 +3097,26 @@ export default function App() {
               <strong className="tabular-nums" style={{ color: "#f8f9fa" }}>
                 {spotPrice !== null ? spotPrice.toFixed(2) : "--"}
               </strong>
-              {spotChange !== null && (
-                <span className="tabular-nums" style={{ color: spotDirectionColor, fontWeight: 700, fontSize: 12 }}>
-                  {spotChange > 0 ? "+" : ""}
-                  {spotChange.toFixed(2)} {spotDirectionSymbol}
+              {dayChange !== null && dayChangePct !== null ? (
+                <span
+                  className="tabular-nums"
+                  style={{
+                    color: dayChange >= 0 ? "#75b798" : "#ea868f",
+                    fontWeight: 700,
+                    fontSize: 12,
+                  }}
+                >
+                  {dayChange >= 0 ? "+" : ""}
+                  {dayChange.toFixed(2)} ({dayChange >= 0 ? "+" : ""}
+                  {dayChangePct.toFixed(2)}%)
                 </span>
+              ) : (
+                spotChange !== null && (
+                  <span className="tabular-nums" style={{ color: spotDirectionColor, fontWeight: 700, fontSize: 12 }}>
+                    {spotChange > 0 ? "+" : ""}
+                    {spotChange.toFixed(2)} {spotDirectionSymbol}
+                  </span>
+                )
               )}
             </div>
 
