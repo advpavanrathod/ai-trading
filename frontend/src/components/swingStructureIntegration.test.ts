@@ -185,6 +185,7 @@ const decision1 = calculateSniperDecision({
   executionPlan: execPlan1,
   optionExecutionPlan: optPlan1,
   dataReady: true,
+  persistenceConfirmed: true,
   dangerousMarket: false,
   reversalCooldown: false,
 });

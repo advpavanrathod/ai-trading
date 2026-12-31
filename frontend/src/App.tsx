@@ -626,11 +626,14 @@ export default function App() {
   // OVERALL NIFTY CALCULATION
   // ==========================================================
 
-  const overall =
-    calculateOverallNiftyBias(
-      rows,
-      atmStrike
-    );
+  const overall = useMemo(
+    () =>
+      calculateOverallNiftyBias(
+        rows,
+        atmStrike
+      ),
+    [rows, atmStrike]
+  );
 
   const backendTargetBias =
     dualVwapConfirmation?.effectiveBias ??
@@ -643,12 +646,15 @@ export default function App() {
       : overall.bias;
 
   // Diagnostic & Agreement confirmation from the target ATM option leg's 10M VWAP.
-  const atmVwapConfirmation =
-    calculateAtmVwapConfirmation(
-      rows,
-      atmStrike,
-      targetVwapBias
-    );
+  const atmVwapConfirmation = useMemo(
+    () =>
+      calculateAtmVwapConfirmation(
+        rows,
+        atmStrike,
+        targetVwapBias
+      ),
+    [rows, atmStrike, targetVwapBias]
+  );
   // ==========================================================
   // STEP 34.7
   // LIVE FOUR-LEG CORE DIAGNOSTIC
@@ -658,19 +664,25 @@ export default function App() {
   // Trade Readiness or Sniper.
   // ==========================================================
 
-  const fourLeg =
-    calculateFourLegConfirmation(
-      rows,
-      atmStrike,
-      targetVwapBias
-    );
+  const fourLeg = useMemo(
+    () =>
+      calculateFourLegConfirmation(
+        rows,
+        atmStrike,
+        targetVwapBias
+      ),
+    [rows, atmStrike, targetVwapBias]
+  );
 
-  const fourLegStability =
-    calculateFourLegStability({
-      previousState: fourLegStabilityRef.current,
-      direction: fourLeg.direction,
-      timestamp: lastUpdate,
-    });
+  const fourLegStability = useMemo(
+    () =>
+      calculateFourLegStability({
+        previousState: fourLegStabilityRef.current,
+        direction: fourLeg.direction,
+        timestamp: lastUpdate,
+      }),
+    [fourLeg.direction, lastUpdate]
+  );
 
   useEffect(() => {
     fourLegStabilityRef.current = fourLegStability.nextState;
@@ -775,33 +787,33 @@ export default function App() {
   // - Sniper Decision
   // ==========================================================
 
-  const previousRows =
-    previousFourLegRowsRef.current;
+  const fourLegTransition = useMemo<FourLegTransitionResult | null>(() => {
+    const previousRows =
+      previousFourLegRowsRef.current;
 
-  const previousAtm =
-    previousFourLegAtmRef.current;
+    const previousAtm =
+      previousFourLegAtmRef.current;
 
-  const canCompareFourLeg =
-    atmStrike !== null &&
-    previousAtm !== null &&
-    previousAtm === atmStrike &&
-    previousRows.length > 0;
+    const canCompareFourLeg =
+      atmStrike !== null &&
+      previousAtm !== null &&
+      previousAtm === atmStrike &&
+      previousRows.length > 0;
 
-  let fourLegTransition:
-    FourLegTransitionResult | null = null;
-
-  if (
-    canCompareFourLeg &&
-    atmStrike !== null
-  ) {
-    fourLegTransition =
-      calculateFourLegTransition(
+    if (
+      canCompareFourLeg &&
+      atmStrike !== null
+    ) {
+      return calculateFourLegTransition(
         rows,
         previousRows,
         atmStrike,
         targetVwapBias
       );
-  }
+    }
+
+    return null;
+  }, [rows, atmStrike, targetVwapBias]);
 
   // ==========================================================
   // STEP 35.8 — SAVE FOUR-LEG SNAPSHOT
@@ -1786,18 +1798,20 @@ export default function App() {
   // the Agreement Engine. It does not create a new signal.
   // ==========================================================
 
-  let sniperQuality:
-    | SniperQualityResult
-    | null = null;
+  const { sniperQuality, sniperTrigger } = useMemo<{
+    sniperQuality: SniperQualityResult | null;
+    sniperTrigger: SniperTriggerResult | null;
+  }>(() => {
+    if (
+      sniperAgreement === null ||
+      sniperDirection === null
+    ) {
+      return {
+        sniperQuality: null,
+        sniperTrigger: null,
+      };
+    }
 
-  let sniperTrigger:
-    | SniperTriggerResult
-    | null = null;
-
-  if (
-    sniperAgreement !== null &&
-    sniperDirection !== null
-  ) {
     const sniperQualityInput: SniperQualityInput = {
       direction:
         sniperDirection,
@@ -1891,7 +1905,7 @@ export default function App() {
         effectiveDualVwap.squeezeBonus ?? 0,
     };
 
-    sniperQuality =
+    const nextQuality =
       calculateSniperQuality(
         sniperQualityInput
       );
@@ -1926,7 +1940,7 @@ export default function App() {
 
     // Use a typed local object so the exact quality input passed
     // to the Trigger Engine remains visible and auditable.
-    sniperTrigger =
+    const nextTrigger =
       calculateSniperTrigger({
         direction:
           sniperDirection,
@@ -1969,7 +1983,13 @@ export default function App() {
 
         chaseRisk,
       });
-  }
+
+    return {
+      sniperQuality: nextQuality,
+      sniperTrigger: nextTrigger,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engineEpoch]);
 
   debugLog("========== SNIPER AGREEMENT DIAGNOSTIC ==========");
 
@@ -2164,59 +2184,71 @@ export default function App() {
   // STEP 47D — 5M SWING STRUCTURE ENGINE
   // ==========================================================
 
-  const sniperSwingStructure =
-    sniperDirection !== null
-      ? calculateSwingStructure({
-          history: priceHistory,
-          currentPrice: spotPrice,
-          direction: sniperDirection,
-          entryPrice: sniperTrigger?.entryPrice ?? spotPrice,
-          atr: priceAction.atr ?? null,
-          marketRegime: priceAction.marketRegime,
-          breakoutRetest: priceAction.breakoutRetest,
-          evaluationTime: latestSpotSample?.timestamp ?? lastUpdate,
-          timeframeAlignment: priceAction.timeframeAlignment,
-        })
-      : null;
+  const sniperSwingStructure = useMemo(
+    () =>
+      sniperDirection !== null
+        ? calculateSwingStructure({
+            history: priceHistory,
+            currentPrice: spotPrice,
+            direction: sniperDirection,
+            entryPrice: sniperTrigger?.entryPrice ?? spotPrice,
+            atr: priceAction.atr ?? null,
+            marketRegime: priceAction.marketRegime,
+            breakoutRetest: priceAction.breakoutRetest,
+            evaluationTime: latestSpotSample?.timestamp ?? lastUpdate,
+            timeframeAlignment: priceAction.timeframeAlignment,
+          })
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
+  );
 
   // ==========================================================
   // STEP 44 & 47D-B — SNIPER EXECUTION & STRUCTURAL PLAN
   // ==========================================================
 
-  const sniperExecutionPlan =
-    sniperDirection !== null
-      ? calculateExecutionPlan({
-          direction: sniperDirection,
-          currentPrice: spotPrice,
-          atr: priceAction.atr ?? null,
-          breakoutRetest: priceAction.breakoutRetest,
-          trigger: sniperTrigger,
-          freshness: dataFreshness,
-          hasHardInvalidation,
-          swingStructure: sniperSwingStructure,
-          qualityScore: sniperQuality?.score ?? null,
-          dualVwap: effectiveDualVwap,
-          straddle: effectiveStraddleMonitor,
-        })
-      : null;
+  const sniperExecutionPlan = useMemo(
+    () =>
+      sniperDirection !== null
+        ? calculateExecutionPlan({
+            direction: sniperDirection,
+            currentPrice: spotPrice,
+            atr: priceAction.atr ?? null,
+            breakoutRetest: priceAction.breakoutRetest,
+            trigger: sniperTrigger,
+            freshness: dataFreshness,
+            hasHardInvalidation,
+            swingStructure: sniperSwingStructure,
+            qualityScore: sniperQuality?.score ?? null,
+            dualVwap: effectiveDualVwap,
+            straddle: effectiveStraddleMonitor,
+          })
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
+  );
 
   // ==========================================================
   // STEP 47C — OPTION-BUYER EXECUTION PLAN (BUY CE / BUY PE)
   // ==========================================================
 
-  const sniperOptionExecutionPlan =
-    sniperDirection !== null
-      ? calculateOptionExecutionPlan({
-          direction: sniperDirection,
-          spotPrice,
-          atmStrike,
-          rows,
-          spotExecutionPlan: sniperExecutionPlan,
-          freshness: dataFreshness,
-          isTriggerReady: sniperTrigger?.triggerReady,
-          hasHardInvalidation,
-        })
-      : null;
+  const sniperOptionExecutionPlan = useMemo(
+    () =>
+      sniperDirection !== null
+        ? calculateOptionExecutionPlan({
+            direction: sniperDirection,
+            spotPrice,
+            atmStrike,
+            rows,
+            spotExecutionPlan: sniperExecutionPlan,
+            freshness: dataFreshness,
+            isTriggerReady: sniperTrigger?.triggerReady,
+            hasHardInvalidation,
+          })
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engineEpoch]
+  );
 
   // ==========================================================
   // STEP 39 — FINAL SNIPER DECISION
