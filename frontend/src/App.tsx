@@ -42,7 +42,10 @@ import {
 import SniperDecisionPanel from "./components/SniperDecisionPanel";
 
 import { useOiSocket } from "./hooks/useOiSocket";
-import { resolveSniperDirection } from "./components/sniperDirection";
+import {
+  resolveSniperDirection,
+  SNIPER_DIRECTION_CONFIG,
+} from "./components/sniperDirection";
 import { getCriticalOptionTimestampSec } from "./components/optionFreshness";
 import { calculateMaxPain } from "./components/maxPain";
 import { OiTable } from "./components/OiTable";
@@ -1426,7 +1429,14 @@ export default function App() {
     | null =
     resolveSniperDirection(
       backendAuthoritativeBias,
-      priceActionMatchesBackend
+      priceActionMatchesBackend,
+      {
+        fifteenMinDirection: priceAction.fifteenMinDirection,
+        fiveMinDirection: priceAction.fiveMinDirection,
+        optionConfirmed: effectiveDualVwap.optionConfirmed,
+        optionRvol: effectiveDualVwap.candidateVolumeRatio,
+        minRvol: SNIPER_DIRECTION_CONFIG.EARLY_ENTRY_MIN_RVOL,
+      }
     );
 
   // ==========================================================
@@ -1746,52 +1756,6 @@ export default function App() {
   );
 
   // ==========================================================
-  // STEP 43.2 — SIGNAL PERSISTENCE & HYSTERESIS EVALUATION
-  // ==========================================================
-
-  const rawDirection = sniperAgreement?.direction ?? null;
-  const coreDataMissing =
-    spotPrice === null ||
-    atmStrike === null ||
-    lastUpdate === null ||
-    rows.length < 4 ||
-    priceHistory.length === 0;
-  const isStale = dataFreshness.status === "STALE";
-  const hasHardInvalidation =
-    coreDataMissing ||
-    isMarketClosedOrPost ||
-    priceAction.cooldownRemainingSeconds > 0 ||
-    (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
-
-  const isNewSnapshotForPersistence =
-    snapshotSeq > 0 &&
-    snapshotSeq !== lastPersistenceSnapshotSeqRef.current;
-
-  const shouldUpdatePersistence =
-    hasHardInvalidation || isStale || isNewSnapshotForPersistence;
-
-  const updatedPersistence =
-    shouldUpdatePersistence
-      ? updateSignalPersistence({
-          incomingDirection: rawDirection,
-          timestamp: currentEvalTime,
-          currentState: signalPersistenceRef.current,
-          hasHardInvalidation,
-          freshness: dataFreshness,
-          invalidationReason: hasHardInvalidation ? "Safety-critical invalidation active" : undefined,
-        })
-      : signalPersistenceRef.current;
-
-  useEffect(() => {
-    if (shouldUpdatePersistence) {
-      signalPersistenceRef.current = updatedPersistence;
-      if (isNewSnapshotForPersistence) {
-        lastPersistenceSnapshotSeqRef.current = snapshotSeq;
-      }
-    }
-  }, [shouldUpdatePersistence, isNewSnapshotForPersistence, snapshotSeq, updatedPersistence]);
-
-  // ==========================================================
   // STEP 38.6 — SNIPER QUALITY ENGINE
   //
   // Quality receives the SAME upstream confirmations used by
@@ -1990,6 +1954,54 @@ export default function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engineEpoch]);
+
+  // ==========================================================
+  // STEP 43.2 — SIGNAL PERSISTENCE & HYSTERESIS EVALUATION
+  // ==========================================================
+
+  const rawDirection = sniperAgreement?.direction ?? null;
+  const coreDataMissing =
+    spotPrice === null ||
+    atmStrike === null ||
+    lastUpdate === null ||
+    rows.length < 4 ||
+    priceHistory.length === 0;
+  const isStale = dataFreshness.status === "STALE";
+  const hasHardInvalidation =
+    coreDataMissing ||
+    isMarketClosedOrPost ||
+    priceAction.cooldownRemainingSeconds > 0 ||
+    (priceAction.breakoutRetest?.state === "NO_BREAKOUT" && priceAction.breakoutRetest.reason.includes("invalidated"));
+
+  const isNewSnapshotForPersistence =
+    snapshotSeq > 0 &&
+    snapshotSeq !== lastPersistenceSnapshotSeqRef.current;
+
+  const shouldUpdatePersistence =
+    hasHardInvalidation || isStale || isNewSnapshotForPersistence;
+
+  const updatedPersistence =
+    shouldUpdatePersistence
+      ? updateSignalPersistence({
+          incomingDirection: rawDirection,
+          timestamp: currentEvalTime,
+          currentState: signalPersistenceRef.current,
+          hasHardInvalidation,
+          freshness: dataFreshness,
+          qualityScore: sniperQuality?.score ?? null,
+          optionRvol: effectiveDualVwap.candidateVolumeRatio ?? null,
+          invalidationReason: hasHardInvalidation ? "Safety-critical invalidation active" : undefined,
+        })
+      : signalPersistenceRef.current;
+
+  useEffect(() => {
+    if (shouldUpdatePersistence) {
+      signalPersistenceRef.current = updatedPersistence;
+      if (isNewSnapshotForPersistence) {
+        lastPersistenceSnapshotSeqRef.current = snapshotSeq;
+      }
+    }
+  }, [shouldUpdatePersistence, isNewSnapshotForPersistence, snapshotSeq, updatedPersistence]);
 
   debugLog("========== SNIPER AGREEMENT DIAGNOSTIC ==========");
 
@@ -2197,6 +2209,8 @@ export default function App() {
             breakoutRetest: priceAction.breakoutRetest,
             evaluationTime: latestSpotSample?.timestamp ?? lastUpdate,
             timeframeAlignment: priceAction.timeframeAlignment,
+            qualityScore: sniperQuality?.score ?? null,
+            agreementState: sniperAgreement?.state ?? null,
           })
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2219,6 +2233,7 @@ export default function App() {
             freshness: dataFreshness,
             hasHardInvalidation,
             swingStructure: sniperSwingStructure,
+            agreementState: sniperAgreement?.state ?? null,
             qualityScore: sniperQuality?.score ?? null,
             dualVwap: effectiveDualVwap,
             straddle: effectiveStraddleMonitor,

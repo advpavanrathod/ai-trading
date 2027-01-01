@@ -93,6 +93,31 @@ class Settings:
         os.getenv("OPTION_MIN_RVOL_RATIO", "1.0")
     )
 
+    # Option 10M VWAP over-extension caps (percentage above 10M VWAP)
+    OPTION_VWAP_MAX_EXTENSION_PCT = float(
+        os.getenv("OPTION_VWAP_MAX_EXTENSION_PCT", "20.0")
+    )
+
+    OPTION_VWAP_HIGH_RVOL_MAX_EXTENSION_PCT = float(
+        os.getenv("OPTION_VWAP_HIGH_RVOL_MAX_EXTENSION_PCT", "22.0")
+    )
+
+    OPTION_VWAP_HIGH_RVOL_THRESHOLD = float(
+        os.getenv("OPTION_VWAP_HIGH_RVOL_THRESHOLD", "2.0")
+    )
+
+    # Early-momentum ORB range bypass (requires strong option RVOL + OI/bias)
+    ORB_EARLY_MOMENTUM_BYPASS_ENABLED = (
+        os.getenv("ORB_EARLY_MOMENTUM_BYPASS_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+
+    ORB_EARLY_MOMENTUM_MIN_RVOL = float(
+        os.getenv("ORB_EARLY_MOMENTUM_MIN_RVOL", "1.5")
+    )
+
     STRADDLE_DECAY_BLOCK_ENABLED = (
         os.getenv("STRADDLE_DECAY_BLOCK_ENABLED", "true")
         .strip()

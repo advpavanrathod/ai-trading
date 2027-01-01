@@ -22,6 +22,36 @@ export type SniperDecisionDirection =
   | "SHORT"
   | null;
 
+export const EARLY_MOMENTUM_CONFIG = {
+  /** Allow SNIPER_ARMED + triggerReady entries even when Spot regime is still SIDEWAYS. */
+  DUAL_VWAP_SIDEWAYS_BYPASS_ENABLED: true,
+  /** Minimum quality score required to bypass the Dual-VWAP SIDEWAYS chop filter. */
+  MIN_QUALITY_SCORE: 85,
+};
+
+export function isEarlyMomentumSidewaysBypass(params: {
+  dualVwap?: DualVwapConfirmation | null;
+  agreementState?: AgreementState | null;
+  qualityScore?: number | null;
+  triggerReady?: boolean;
+}): boolean {
+  const { dualVwap: dv, agreementState, qualityScore, triggerReady } = params;
+  return (
+    EARLY_MOMENTUM_CONFIG.DUAL_VWAP_SIDEWAYS_BYPASS_ENABLED &&
+    Boolean(dv) &&
+    dv!.status !== "PASS" &&
+    dv!.missingLeg === "SPOT" &&
+    dv!.regime === "SIDEWAYS" &&
+    dv!.optionConfirmed === true &&
+    dv!.entryCutoffBlocked !== true &&
+    agreementState === "SNIPER_ARMED" &&
+    typeof qualityScore === "number" &&
+    Number.isFinite(qualityScore) &&
+    qualityScore >= EARLY_MOMENTUM_CONFIG.MIN_QUALITY_SCORE &&
+    triggerReady === true
+  );
+}
+
 export interface SniperDecisionInput {
   agreementState: AgreementState;
 
@@ -186,7 +216,8 @@ function enrichFactors(
 
 function formatBlockingReason(
   baseReason: string,
-  input?: SniperDecisionInput
+  input?: SniperDecisionInput,
+  dualVwapBypassed = false
 ): string {
   const baseLower = baseReason.toLowerCase();
   const additions: string[] = [];
@@ -194,6 +225,7 @@ function formatBlockingReason(
   if (
     dv &&
     dv.status !== "PASS" &&
+    !dualVwapBypassed &&
     !baseLower.includes("missing spot") &&
     !baseLower.includes("missing option vwap") &&
     !baseLower.includes("orb range")
@@ -244,7 +276,8 @@ function waitResult(
   direction: SniperDecisionDirection,
   reason: string,
   factors: SniperDecisionFactor[] = [],
-  input?: SniperDecisionInput
+  input?: SniperDecisionInput,
+  dualVwapBypassed = false
 ): SniperDecisionResult {
   const trigger = input?.trigger;
   const quality = input?.quality;
@@ -276,7 +309,7 @@ function waitResult(
 
     triggerType: trigger?.triggerType ?? "NONE",
 
-    reason: formatBlockingReason(reason, input),
+    reason: formatBlockingReason(reason, input, dualVwapBypassed),
     factors: enrichFactors(factors, input),
 
     agreement: agreement ?? null,
@@ -649,10 +682,15 @@ export function calculateSniperDecision(
    * ---------------------------------------------------------
    */
 
-  if (
-    input.dualVwapConfirmation &&
-    input.dualVwapConfirmation.status !== "PASS"
-  ) {
+  const dv = input.dualVwapConfirmation;
+  const earlyMomentumSidewaysBypass = isEarlyMomentumSidewaysBypass({
+    dualVwap: dv,
+    agreementState: input.agreementState,
+    qualityScore: input.quality.score,
+    triggerReady: input.trigger.triggerReady,
+  });
+
+  if (dv && dv.status !== "PASS" && !earlyMomentumSidewaysBypass) {
     return waitResult(
       direction,
       "WAIT — Dual-VWAP confirmation is incomplete.",
@@ -661,12 +699,22 @@ export function calculateSniperDecision(
     );
   }
 
+  if (earlyMomentumSidewaysBypass) {
+    factors.push({
+      key: "DUAL_VWAP",
+      label: "Dual-VWAP confirmation",
+      status: "PASS",
+      reason: `EARLY_MOMENTUM bypass active: quality ${input.quality.score}/100 >= ${EARLY_MOMENTUM_CONFIG.MIN_QUALITY_SCORE}, SNIPER_ARMED & triggerReady while Spot regime is SIDEWAYS (Option VWAP confirmed).`,
+    });
+  }
+
   if (input.straddleMonitor?.isBlocked) {
     return waitResult(
       direction,
       "WAIT — ATM Straddle is DECAYING (chop filter active).",
       factors,
-      input
+      input,
+      earlyMomentumSidewaysBypass
     );
   }
 
@@ -675,16 +723,21 @@ export function calculateSniperDecision(
       direction,
       "WAIT — late-session cutoff after 15:10 IST (new entries blocked).",
       factors,
-      input
+      input,
+      earlyMomentumSidewaysBypass
     );
   }
 
   if (input.executionPlan && input.executionPlan.isExecutable !== true) {
+    const planDetail = input.executionPlan.reason
+      ? ` — ${input.executionPlan.reason}`
+      : "";
     return waitResult(
       direction,
-      `WAIT — execution plan is not executable (${input.executionPlan.state}).`,
+      `WAIT — execution plan is not executable (${input.executionPlan.state})${planDetail}`,
       factors,
-      input
+      input,
+      earlyMomentumSidewaysBypass
     );
   }
 
@@ -693,7 +746,8 @@ export function calculateSniperDecision(
       direction,
       "WAIT — confirming signal persistence (requires 2 consecutive snapshots).",
       factors,
-      input
+      input,
+      earlyMomentumSidewaysBypass
     );
   }
 
@@ -702,7 +756,8 @@ export function calculateSniperDecision(
       direction,
       `WAIT — option execution plan is not executable (${input.optionExecutionPlan.state}).`,
       factors,
-      input
+      input,
+      earlyMomentumSidewaysBypass
     );
   }
 

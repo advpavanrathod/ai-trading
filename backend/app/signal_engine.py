@@ -118,7 +118,14 @@ class SignalEngineConfig:
     SPOT_EMA_PERIOD: int = 20
     SPOT_ADX_PERIOD: int = 14
     SPOT_ADX_MIN: float = 18.0
+    EARLY_MOMENTUM_MIN_ADX: float = 15.0
+    EARLY_MOMENTUM_ADX_MIN_RVOL: float = 1.5
     OPTION_MIN_RVOL_RATIO: float = 1.0
+    OPTION_VWAP_MAX_EXTENSION_PCT: float = 20.0
+    OPTION_VWAP_HIGH_RVOL_MAX_EXTENSION_PCT: float = 22.0
+    OPTION_VWAP_HIGH_RVOL_THRESHOLD: float = 2.0
+    ORB_EARLY_MOMENTUM_BYPASS_ENABLED: bool = True
+    ORB_EARLY_MOMENTUM_MIN_RVOL: float = 1.5
     STRIKE_STEP: int = 50
     STRADDLE_DECAY_BLOCK_ENABLED: bool = True
     NIFTY_LOT_SIZE: int = 65
@@ -1451,9 +1458,38 @@ def calculate_spot_regime(
     net_move = abs(latest_price - prior_price)
     efficiency = (net_move / range_size) if range_size > 0.0 else 0.0
 
-    if range_size < 10.0 or efficiency < 0.30 or (range_size <= 40.0 and efficiency < 0.55):
-        return "SIDEWAYS"
-    return "TRENDING"
+    raw_chop = range_size < 10.0 or efficiency < 0.30 or (range_size <= 40.0 and efficiency < 0.55)
+    if not raw_chop:
+        return "TRENDING"
+
+    # Mirror frontend priceActionEngine.ts pullbackProtectedTrend:
+    # rangeSize >= 35 && 5M aligned with 15M && |5M| >= 9.0 pts
+    fifteen_min_change = latest_price - prior_price
+    five_min_start = now_ts - 300.0
+    five_min_pts = [p for p in window_pts if p[0] >= five_min_start]
+    five_min_change = (latest_price - five_min_pts[0][1]) if len(five_min_pts) >= 2 else 0.0
+    momentum_5m_aligned = (
+        ((fifteen_min_change > 0.0 and five_min_change > 0.0) or (fifteen_min_change < 0.0 and five_min_change < 0.0))
+        and abs(five_min_change) >= 9.0
+    )
+    pullback_protected_trend = range_size >= 35.0 and momentum_5m_aligned
+
+    # Mirror frontend priceActionEngine.ts Kaufman Efficiency Ratio (KER) over 1-minute bars:
+    # rangeSize >= 10.0 && KER >= 0.4
+    bars_1m = build_ohlc_bars(
+        [{"ts": ts, "price": pr} for ts, pr in window_pts],
+        interval_seconds=60,
+        value_attrs=("price",),
+    )
+    sum_1m_abs_changes = sum(
+        abs(bars_1m[i]["close"] - bars_1m[i - 1]["close"])
+        for i in range(1, len(bars_1m))
+    )
+    kaufman_efficiency_ratio = (net_move / sum_1m_abs_changes) if sum_1m_abs_changes > 0.0 else 0.0
+
+    if pullback_protected_trend or (range_size >= 10.0 and kaufman_efficiency_ratio >= 0.4):
+        return "TRENDING"
+    return "SIDEWAYS"
 
 
 def calculate_spot_15m_range(
@@ -1762,18 +1798,35 @@ def evaluate_dual_vwap_confirmation(
         if not candidates:
             option_reason = f"Candidate ATM/1-ITM {opt_type} contracts unavailable."
         else:
+            def _max_ext_pct(rvol_val: Optional[float], sq_active: bool) -> float:
+                if sq_active or (
+                    rvol_val is not None
+                    and rvol_val >= config.OPTION_VWAP_HIGH_RVOL_THRESHOLD
+                ):
+                    return float(config.OPTION_VWAP_HIGH_RVOL_MAX_EXTENSION_PCT)
+                return float(config.OPTION_VWAP_MAX_EXTENSION_PCT)
+
             confirmed_row = None
             for cand in candidates:
                 ltp = _safe_float(cand.get("ltp"))
                 vwap = _safe_float(cand.get("vwap10m"))
                 rvol = _safe_float(cand.get("volumeRatio"))
+                c_kt = cand.get("key_takeaway") if isinstance(cand.get("key_takeaway"), dict) else {}
+                c_sq = bool(
+                    c_kt.get("squeeze_active")
+                    and (
+                        c_kt.get("sentiment") == effective_bias
+                        or c_kt.get("squeeze_side") == opt_type
+                    )
+                )
+                ext_mult = 1.0 + (_max_ext_pct(rvol, c_sq) / 100.0)
                 if (
                     ltp is not None
                     and ltp > 0.0
                     and vwap is not None
                     and vwap > 0.0
                     and ltp > vwap
-                    and ltp <= vwap * 1.15
+                    and ltp <= vwap * ext_mult
                     and rvol is not None
                     and rvol >= config.OPTION_MIN_RVOL_RATIO
                 ):
@@ -1796,6 +1849,9 @@ def evaluate_dual_vwap_confirmation(
                 squeeze_active = True
                 squeeze_bonus = 10
 
+            chosen_max_ext_pct = _max_ext_pct(c_rvol, squeeze_active)
+            chosen_ext_mult = 1.0 + (chosen_max_ext_pct / 100.0)
+
             if c_vwap is None or c_vwap <= 0.0:
                 candidate_vwap_status = "Warming"
                 option_reason = f"{candidate_contract} 10M VWAP is warming up."
@@ -1807,11 +1863,11 @@ def evaluate_dual_vwap_confirmation(
                         f"{candidate_contract} LTP {c_ltp:.2f} > 10M VWAP {c_vwap:.2f} "
                         f"(Above) with RVOL {c_rvol:.2f}x >= {config.OPTION_MIN_RVOL_RATIO:.1f}x."
                     )
-                elif c_ltp > c_vwap * 1.15:
+                elif c_ltp > c_vwap * chosen_ext_mult:
                     stretch_pct = ((c_ltp - c_vwap) / c_vwap) * 100.0
                     option_reason = (
                         f"{candidate_contract} is over-extended (+{stretch_pct:.1f}% above "
-                        f"10M VWAP {c_vwap:.2f}; max +15.0% allowed)."
+                        f"10M VWAP {c_vwap:.2f}; max +{chosen_max_ext_pct:.1f}% allowed)."
                     )
                 else:
                     rvol_txt = f"{c_rvol:.2f}x" if c_rvol is not None else "N/A"
@@ -1829,6 +1885,33 @@ def evaluate_dual_vwap_confirmation(
 
             if squeeze_active:
                 option_reason += " [SQUEEZE IN PROGRESS +10]"
+
+    early_momentum_adx_override = (
+        not spot_confirmed
+        and not market_closed
+        and option_confirmed
+        and candidate_rvol is not None
+        and candidate_rvol >= config.EARLY_MOMENTUM_ADX_MIN_RVOL
+        and effective_bias in (BIAS_BULLISH, BIAS_BEARISH)
+        and regime not in ("SIDEWAYS", "WARMING_UP")
+        and ema20_slope is not None
+        and (
+            (effective_bias == BIAS_BULLISH and ema20_slope > 0.0)
+            or (effective_bias == BIAS_BEARISH and ema20_slope < 0.0)
+        )
+        and adx is not None
+        and adx >= config.EARLY_MOMENTUM_MIN_ADX
+        and adx <= config.SPOT_ADX_MIN
+    )
+    if early_momentum_adx_override:
+        spot_confirmed = True
+        spot_reason = (
+            f"Spot confirmed via EARLY_MOMENTUM ADX allowance: "
+            f"{config.SPOT_EMA_PERIOD} EMA slope {ema20_slope:+.2f}, "
+            f"ADX {adx:.1f} >= {config.EARLY_MOMENTUM_MIN_ADX:.1f} "
+            f"(option RVOL {candidate_rvol:.2f}x >= {config.EARLY_MOMENTUM_ADX_MIN_RVOL:.1f}x), "
+            f"regime {regime}."
+        )
 
     eval_epoch = current_time if current_time is not None else time.time()
     entry_cutoff_blocked = False
@@ -1854,12 +1937,20 @@ def evaluate_dual_vwap_confirmation(
 
     if not market_closed:
         ist_dt = datetime.fromtimestamp(eval_epoch, tz=IST_TZ)
+        orb_momentum_override = (
+            config.ORB_EARLY_MOMENTUM_BYPASS_ENABLED
+            and option_confirmed
+            and effective_bias in (BIAS_BULLISH, BIAS_BEARISH)
+            and candidate_rvol is not None
+            and candidate_rvol >= config.ORB_EARLY_MOMENTUM_MIN_RVOL
+        )
         if ist_dt.time() >= ENTRY_CUTOFF_TIME:
             entry_cutoff_blocked = True
         elif (
             resolved_orb_status == "INSIDE_ORB"
             and ORB_END_TIME <= ist_dt.time() < dt_time(11, 0)
             and not squeeze_active
+            and not orb_momentum_override
         ):
             orb_blocked = True
 
@@ -2259,11 +2350,22 @@ def select_best_option_contract(
             return None
         vwap = _safe_float(row.get("vwap10m"))
         rvol = _safe_float(row.get("volumeRatio"))
+        row_kt = row.get("key_takeaway") if isinstance(row.get("key_takeaway"), dict) else {}
+        row_squeeze = bool(row_kt.get("squeeze_active"))
+        max_ext_pct = (
+            float(config.OPTION_VWAP_HIGH_RVOL_MAX_EXTENSION_PCT)
+            if (
+                row_squeeze
+                or (rvol is not None and rvol >= config.OPTION_VWAP_HIGH_RVOL_THRESHOLD)
+            )
+            else float(config.OPTION_VWAP_MAX_EXTENSION_PCT)
+        )
+        ext_mult = 1.0 + (max_ext_pct / 100.0)
         vwap_confirmed = (
             vwap is not None
             and vwap > 0.0
             and ltp > vwap
-            and ltp <= vwap * 1.15
+            and ltp <= vwap * ext_mult
             and rvol is not None
             and rvol >= config.OPTION_MIN_RVOL_RATIO
         )
@@ -2274,6 +2376,8 @@ def select_best_option_contract(
             "ltp": ltp,
             "vwap10m": vwap,
             "rvol": rvol,
+            "max_ext_pct": max_ext_pct,
+            "ext_mult": ext_mult,
             "vwap_confirmed": vwap_confirmed,
         }
 
@@ -2341,11 +2445,15 @@ def select_best_option_contract(
             f"10M VWAP confirmed (LTP {chosen['ltp']:.2f} > {chosen['vwap10m']:.2f}, "
             f"RVOL {chosen['rvol']:.2f}x)."
         )
-    elif chosen["vwap10m"] is not None and chosen["vwap10m"] > 0.0 and chosen["ltp"] > chosen["vwap10m"] * 1.15:
+    elif (
+        chosen["vwap10m"] is not None
+        and chosen["vwap10m"] > 0.0
+        and chosen["ltp"] > chosen["vwap10m"] * chosen["ext_mult"]
+    ):
         stretch_pct = ((chosen["ltp"] - chosen["vwap10m"]) / chosen["vwap10m"]) * 100.0
         vwap_note = (
             f"Over-extended (+{stretch_pct:.1f}% above 10M VWAP {chosen['vwap10m']:.2f}; "
-            "max +15.0% allowed)."
+            f"max +{chosen['max_ext_pct']:.1f}% allowed)."
         )
     else:
         vwap_note = "Option 10M VWAP/RVOL confirmation still pending."

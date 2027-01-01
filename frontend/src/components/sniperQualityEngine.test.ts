@@ -94,7 +94,7 @@ describe("sniperQualityEngine", () => {
 
     expect(result.state).toBe("WATCH");
     expect(result.triggerReady).toBe(false);
-    expect(result.score).toBe(80);
+    expect(result.score).toBe(85);
   });
 
   it("hard-vetoes AVOID agreement state", () => {

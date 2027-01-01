@@ -49,6 +49,7 @@ export type PriceActionInput = {
   history: PriceSample[];
   confirmationState?: PriceActionConfirmationState | null;
   marketClosed?: boolean;
+  directionReversalBuffer?: number;
 };
 
 export type PriceActionResult = {
@@ -98,8 +99,10 @@ export const PRICE_ACTION_CONFIG = {
   ABSOLUTE_CHOP_EFFICIENCY: 0.3,
   MIN_MEANINGFUL_RANGE: 10,
   CHOP_RANGE_POINTS: 40,
-  DIRECTION_REVERSAL_BUFFER: 2,
-  REVERSAL_COOLDOWN_SECONDS: 5 * 60,
+  DIRECTION_REVERSAL_BUFFER: 0.5,
+  REVERSAL_COOLDOWN_SECONDS: 2 * 60,
+  REVERSAL_COOLDOWN_STRONG_BREAKOUT_BYPASS: true,
+  REVERSAL_COOLDOWN_BYPASS_MOVE_MULT: 1.5,
   ATR_PERIOD: 14,
 };
 
@@ -442,14 +445,25 @@ export function calculatePriceActionConfirmation(input: PriceActionInput): Price
       fifteenMinChange <= -thresholds.fifteenMin ? "BEARISH" : "NEUTRAL";
 
   // Extra buffer prevents a marginal 5M reversal from immediately switching direction.
+  const directionReversalBuffer =
+    typeof input.directionReversalBuffer === "number" &&
+    Number.isFinite(input.directionReversalBuffer)
+      ? input.directionReversalBuffer
+      : PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER;
+
   const fiveMinDirection: PriceActionBias =
-    fiveMinChange >= thresholds.fiveMin + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER ? "BULLISH" :
-      fiveMinChange <= -(thresholds.fiveMin + PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER) ? "BEARISH" : "NEUTRAL";
+    fiveMinChange >= thresholds.fiveMin + directionReversalBuffer ? "BULLISH" :
+      fiveMinChange <= -(thresholds.fiveMin + directionReversalBuffer) ? "BEARISH" : "NEUTRAL";
 
   const timeframeAlignment = calculateTimeframeAlignment(fifteenMinDirection, fiveMinDirection, oneMinDirection);
 
-  const cooldownRemainingSeconds = confirmationState && opposite(confirmationState.lastConfirmedBias, overallBias)
+  const rawCooldownRemainingSeconds = confirmationState && opposite(confirmationState.lastConfirmedBias, overallBias)
     ? Math.max(0, PRICE_ACTION_CONFIG.REVERSAL_COOLDOWN_SECONDS - (timestamp - confirmationState.lastConfirmedAt)) : 0;
+  const strongBreakoutBypass =
+    PRICE_ACTION_CONFIG.REVERSAL_COOLDOWN_STRONG_BREAKOUT_BYPASS &&
+    ((overallBias === "BULLISH" && breakout) || (overallBias === "BEARISH" && breakdown)) &&
+    Math.abs(fiveMinChange) >= thresholds.fiveMin * PRICE_ACTION_CONFIG.REVERSAL_COOLDOWN_BYPASS_MOVE_MULT;
+  const cooldownRemainingSeconds = strongBreakoutBypass ? 0 : rawCooldownRemainingSeconds;
 
   const details = {
     currentPrice,

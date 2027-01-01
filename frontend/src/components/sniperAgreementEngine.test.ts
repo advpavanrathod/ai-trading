@@ -56,7 +56,7 @@ describe("sniperAgreementEngine", () => {
 
     expect(result.state).toBe("SNIPER_ARMED");
     expect(result.agreementCount).toBe(7);
-    expect(result.score).toBe(90);
+    expect(result.score).toBe(95);
   });
 
   it("does not arm 6/8 even when score is otherwise respectable", () => {

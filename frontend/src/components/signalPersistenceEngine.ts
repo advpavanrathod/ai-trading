@@ -38,13 +38,21 @@ export interface SignalPersistenceConfig {
   MAX_OPPOSING_TOLERANCE: number;  // default: 1 transient opposing snapshot
   PERSISTENCE_TIMEOUT_SECONDS: number; // default: 15.0s
   STALE_GRACE_SECONDS: number; // default: 25.0s max data age for transient STALE hold
+  FAST_PATH_ENABLED?: boolean; // default: true
+  FAST_PATH_REQUIRED_CONFIRMATIONS?: number; // default: 1 snapshot
+  FAST_PATH_MIN_QUALITY_SCORE?: number; // default: 90
+  FAST_PATH_MIN_OPTION_RVOL?: number; // default: 2.0
 }
 
 export const DEFAULT_PERSISTENCE_CONFIG: SignalPersistenceConfig = {
   REQUIRED_CONFIRMATIONS: 2,
   MAX_OPPOSING_TOLERANCE: 1,
   PERSISTENCE_TIMEOUT_SECONDS: 15.0,
-  STALE_GRACE_SECONDS: 25.0,
+  STALE_GRACE_SECONDS: 60.0,
+  FAST_PATH_ENABLED: true,
+  FAST_PATH_REQUIRED_CONFIRMATIONS: 1,
+  FAST_PATH_MIN_QUALITY_SCORE: 90,
+  FAST_PATH_MIN_OPTION_RVOL: 2.0,
 };
 
 export interface SignalPersistenceState {
@@ -54,6 +62,7 @@ export interface SignalPersistenceState {
   streakCount: number;
   opposingCount: number;
   lastEvidenceAt: number;
+  staleSince?: number | null;
   hysteresisState: HysteresisState;
   isConfirmed: boolean;
 }
@@ -65,6 +74,7 @@ export const INITIAL_PERSISTENCE_STATE: SignalPersistenceState = {
   streakCount: 0,
   opposingCount: 0,
   lastEvidenceAt: 0,
+  staleSince: null,
   hysteresisState: "INITIALIZING",
   isConfirmed: false,
 };
@@ -151,6 +161,8 @@ export interface UpdatePersistenceInput {
   hasHardInvalidation?: boolean;
   invalidationReason?: string;
   freshness?: FreshnessEvaluation;
+  qualityScore?: number | null;
+  optionRvol?: number | null;
   config?: SignalPersistenceConfig;
 }
 
@@ -167,8 +179,39 @@ export function updateSignalPersistence(
     currentState,
     hasHardInvalidation = false,
     freshness,
+    qualityScore,
+    optionRvol,
     config = DEFAULT_PERSISTENCE_CONFIG,
   } = input;
+
+  const fastPathEnabled =
+    config.FAST_PATH_ENABLED ?? DEFAULT_PERSISTENCE_CONFIG.FAST_PATH_ENABLED ?? true;
+  const fastPathConfirmations =
+    config.FAST_PATH_REQUIRED_CONFIRMATIONS ??
+    DEFAULT_PERSISTENCE_CONFIG.FAST_PATH_REQUIRED_CONFIRMATIONS ??
+    1;
+  const fastPathMinQuality =
+    config.FAST_PATH_MIN_QUALITY_SCORE ??
+    DEFAULT_PERSISTENCE_CONFIG.FAST_PATH_MIN_QUALITY_SCORE ??
+    90;
+  const fastPathMinRvol =
+    config.FAST_PATH_MIN_OPTION_RVOL ??
+    DEFAULT_PERSISTENCE_CONFIG.FAST_PATH_MIN_OPTION_RVOL ??
+    2.0;
+
+  const isFastPathEligible =
+    fastPathEnabled &&
+    freshness?.status === "FRESH" &&
+    typeof qualityScore === "number" &&
+    Number.isFinite(qualityScore) &&
+    qualityScore >= fastPathMinQuality &&
+    typeof optionRvol === "number" &&
+    Number.isFinite(optionRvol) &&
+    optionRvol >= fastPathMinRvol;
+
+  const effectiveRequiredConfirmations = isFastPathEligible
+    ? Math.min(config.REQUIRED_CONFIRMATIONS, fastPathConfirmations)
+    : config.REQUIRED_CONFIRMATIONS;
 
   // 1. SAFETY-CRITICAL OVERRIDE: Hard invalidation immediately clears candidate
   if (hasHardInvalidation) {
@@ -179,6 +222,7 @@ export function updateSignalPersistence(
       streakCount: 0,
       opposingCount: 0,
       lastEvidenceAt: timestamp,
+      staleSince: null,
       hysteresisState: "INVALIDATED",
       isConfirmed: false,
     };
@@ -187,9 +231,15 @@ export function updateSignalPersistence(
   // 1b. Transient STALE grace window: freeze/hold confirmationCount while
   // blocking confirmation/execution (isConfirmed = false); reset once past grace.
   if (freshness?.status === "STALE") {
+    const staleSince =
+      typeof currentState.staleSince === "number" && currentState.staleSince > 0
+        ? currentState.staleSince
+        : timestamp;
+    const staleOutageSeconds = Math.max(0, timestamp - staleSince);
     const withinStaleGrace =
       Number.isFinite(freshness.ageSeconds) &&
-      freshness.ageSeconds <= config.STALE_GRACE_SECONDS;
+      freshness.ageSeconds <= config.STALE_GRACE_SECONDS &&
+      staleOutageSeconds <= config.STALE_GRACE_SECONDS;
 
     if (withinStaleGrace) {
       if (!currentState.candidateDirection) {
@@ -197,6 +247,7 @@ export function updateSignalPersistence(
       }
       return {
         ...currentState,
+        staleSince,
         hysteresisState: "STALE_HOLD",
         isConfirmed: false,
       };
@@ -209,13 +260,36 @@ export function updateSignalPersistence(
       streakCount: 0,
       opposingCount: 0,
       lastEvidenceAt: timestamp,
+      staleSince: null,
       hysteresisState: "INVALIDATED",
       isConfirmed: false,
     };
   }
 
+  const recoveringFromStale = currentState.hysteresisState === "STALE_HOLD";
+  const staleOutageOnRecovery =
+    typeof currentState.staleSince === "number" && currentState.staleSince > 0
+      ? Math.max(0, timestamp - currentState.staleSince)
+      : 0;
+
   // 2. Incoming direction is neutral or null
   if (!incomingDirection) {
+    // Preserve STALE_HOLD count on the first fresh/aging tick inside the grace window
+    // instead of wiping solely because lastEvidenceAt aged during the STALE pause.
+    if (
+      recoveringFromStale &&
+      currentState.candidateDirection &&
+      staleOutageOnRecovery <= config.STALE_GRACE_SECONDS
+    ) {
+      return {
+        ...currentState,
+        staleSince: null,
+        opposingCount: 0,
+        lastEvidenceAt: timestamp,
+        isConfirmed: false,
+      };
+    }
+
     // If neutral persists beyond timeout -> reset
     if (
       currentState.candidateDirection &&
@@ -230,6 +304,7 @@ export function updateSignalPersistence(
     // Retain candidate within timeout, but mark unconfirmed for new arming
     return {
       ...currentState,
+      staleSince: null,
       opposingCount: 0,
       isConfirmed: false,
     };
@@ -237,7 +312,7 @@ export function updateSignalPersistence(
 
   // 3. First candidate initialization
   if (!currentState.candidateDirection) {
-    const isConfirmed = config.REQUIRED_CONFIRMATIONS <= 1;
+    const isConfirmed = effectiveRequiredConfirmations <= 1;
     return {
       candidateDirection: incomingDirection,
       candidateSince: timestamp,
@@ -245,21 +320,23 @@ export function updateSignalPersistence(
       streakCount: 1,
       opposingCount: 0,
       lastEvidenceAt: timestamp,
+      staleSince: null,
       hysteresisState: isConfirmed ? "PERSISTING" : "CONFIRMING",
       isConfirmed,
     };
   }
 
-  // 4. Same direction continues
+  // 4. Same direction continues (including recovery from STALE_HOLD)
   if (incomingDirection === currentState.candidateDirection) {
     const newConfirmationCount = currentState.confirmationCount + 1;
-    const isConfirmed = newConfirmationCount >= config.REQUIRED_CONFIRMATIONS;
+    const isConfirmed = newConfirmationCount >= effectiveRequiredConfirmations;
     return {
       ...currentState,
       confirmationCount: newConfirmationCount,
       streakCount: currentState.streakCount + 1,
       opposingCount: 0,
       lastEvidenceAt: timestamp,
+      staleSince: null,
       hysteresisState: isConfirmed ? "PERSISTING" : "CONFIRMING",
       isConfirmed,
     };
@@ -270,6 +347,7 @@ export function updateSignalPersistence(
     // Transient fluctuation absorbed by hysteresis
     return {
       ...currentState,
+      staleSince: null,
       opposingCount: currentState.opposingCount + 1,
       hysteresisState: currentState.hysteresisState,
       isConfirmed: currentState.isConfirmed,
@@ -277,7 +355,7 @@ export function updateSignalPersistence(
   }
 
   // Sustained opposing direction exceeds tolerance -> Genuine Reversal
-  const isConfirmed = config.REQUIRED_CONFIRMATIONS <= 1;
+  const isConfirmed = effectiveRequiredConfirmations <= 1;
   return {
     candidateDirection: incomingDirection,
     candidateSince: timestamp,
@@ -285,6 +363,7 @@ export function updateSignalPersistence(
     streakCount: 1,
     opposingCount: 0,
     lastEvidenceAt: timestamp,
+    staleSince: null,
     hysteresisState: isConfirmed ? "PERSISTING" : "REVERSING",
     isConfirmed,
   };

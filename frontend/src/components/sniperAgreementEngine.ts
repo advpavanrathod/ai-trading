@@ -170,20 +170,41 @@ export interface SniperAgreementResult {
 }
 
 /**
+ * Exported 8-leg scoring weights (shared with sniperQualityEngine).
+ * Total must equal 100.
+ *
+ * Rebalanced slightly toward leading OI / Option Flow:
+ * - STRUCTURE_15M:   15 -> 10 (-5, lagging Spot)
+ * - BREAKOUT_RETEST: 10 -> 5  (-5, lagging Spot)
+ * - OI_PRICE:        15 -> 20 (+5, leading OI/Flow)
+ * - ATM_VWAP:        10 -> 15 (+5, leading OI/Flow)
+ */
+export const SNIPER_LEG_WEIGHTS: Record<AgreementLegKey, number> = {
+  MARKET_REGIME: 15,
+  STRUCTURE_15M: 10,
+  MOMENTUM_5M: 15,
+  OI_PRICE: 20,
+  VOLUME: 10,
+  ATM_VWAP: 15,
+  FOUR_LEG_STABILITY: 10,
+  BREAKOUT_RETEST: 5,
+} as const;
+
+/**
  * ==========================================================
  * SNIPER AGREEMENT CONFIGURATION
  * ==========================================================
  *
- * Max-point model:
+ * Max-point model (from SNIPER_LEG_WEIGHTS):
  *
  * MARKET REGIME        15
- * 15M STRUCTURE        15
+ * 15M STRUCTURE        10
  * 5M MOMENTUM          15
- * OI + PRICE           15
+ * OI + PRICE           20
  * VOLUME               10
- * ATM OPTION VWAP      10
+ * ATM OPTION VWAP      15
  * FOUR-LEG STABILITY   10
- * BREAKOUT / RETEST    10
+ * BREAKOUT / RETEST    5
  *
  * TOTAL                100
  *
@@ -214,6 +235,8 @@ export const SNIPER_AGREEMENT_CONFIG = {
   MAX_VERTICAL_VOLUME_RATIO: 4.5,
 
   MIN_VOLUME_RATIO: 1.0,
+
+  LEG_WEIGHTS: SNIPER_LEG_WEIGHTS,
 
   /**
    * These four legs are mandatory directional gates.
@@ -383,6 +406,8 @@ function makeLeg(
 function buildLegs(
   input: SniperAgreementInput
 ): AgreementLeg[] {
+  const w = SNIPER_LEG_WEIGHTS;
+
   /**
    * --------------------------------------------------------
    * MARKET REGIME
@@ -447,10 +472,11 @@ function buildLegs(
     if (impulse3m.status === "FAIL") {
       if (regime.status === "PASS" && structure.status === "PASS") {
         // Minor 3M counter-pullback inside aligned 15M + 5M trend -> partial credit
+        const partialPoints = Math.ceil(w.MOMENTUM_5M / 2);
         momentumStatus = "NEUTRAL";
         momentumDirection = input.direction;
-        momentumPoints = 8;
-        momentumReason = `5M and 15M align in TRENDING regime; partial credit (8/15) during minor 3M counter-pullback (${impulse3mDir}).`;
+        momentumPoints = partialPoints;
+        momentumReason = `5M and 15M align in TRENDING regime; partial credit (${partialPoints}/${w.MOMENTUM_5M}) during minor 3M counter-pullback (${impulse3mDir}).`;
       } else {
         // 3M counter-impulse opposes 5M momentum -> conflict blocks momentum confirmation
         momentumStatus = "NEUTRAL";
@@ -462,7 +488,7 @@ function buildLegs(
       // Both 5M momentum and 3M impulse agree -> strong aligned momentum
       momentumStatus = "PASS";
       momentumDirection = input.direction;
-      momentumPoints = 15;
+      momentumPoints = w.MOMENTUM_5M;
       momentumReason = `5M momentum and 3M impulse confirm ${input.direction}${
         impulse3mChange !== null
           ? ` (${impulse3mChange > 0 ? "+" : ""}${impulse3mChange.toFixed(1)} pts${impulse3mStrength ? `, ${impulse3mStrength}` : ""})`
@@ -472,7 +498,7 @@ function buildLegs(
       // 5M agrees, 3M is neutral/warming up
       momentumStatus = "PASS";
       momentumDirection = input.direction;
-      momentumPoints = 15;
+      momentumPoints = w.MOMENTUM_5M;
       momentumReason = "5-minute momentum agrees.";
     }
   } else if (momentum5m.status === "NEUTRAL") {
@@ -481,7 +507,7 @@ function buildLegs(
       // 3M early impulse active while 15M structure is not opposing
       momentumStatus = "PASS";
       momentumDirection = input.direction;
-      momentumPoints = 15;
+      momentumPoints = w.MOMENTUM_5M;
       momentumReason = `Early 3-minute impulse confirms ${input.direction}${
         impulse3mChange !== null
           ? ` (${impulse3mChange > 0 ? "+" : ""}${impulse3mChange.toFixed(1)} pts${impulse3mStrength ? `, ${impulse3mStrength}` : ""})`
@@ -513,7 +539,7 @@ function buildLegs(
     if (impulse3m.status === "PASS" && structure.status !== "FAIL") {
       momentumStatus = "PASS";
       momentumDirection = input.direction;
-      momentumPoints = 15;
+      momentumPoints = w.MOMENTUM_5M;
       momentumReason = `Early 3-minute impulse confirms ${input.direction}.`;
     } else {
       momentumStatus = "NOT_READY";
@@ -576,7 +602,7 @@ function buildLegs(
       SNIPER_AGREEMENT_CONFIG.MIN_VOLUME_RATIO
     ) {
       volumeStatus = "PASS";
-      volumePoints = 10;
+      volumePoints = w.VOLUME;
       volumeReason = `Participation confirmed (${volumeRatio.toFixed(2)}x RVOL${
         rvolLevel ? ` — ${rvolLevel}` : ""
       }).`;
@@ -587,7 +613,7 @@ function buildLegs(
     }
   } else if (input.volumeConfirmed === true) {
     volumeStatus = "PASS";
-    volumePoints = 10;
+    volumePoints = w.VOLUME;
     volumeReason = "Participation is confirmed.";
   } else if (input.volumeConfirmed === false) {
     volumeStatus = "NEUTRAL";
@@ -702,15 +728,15 @@ function buildLegs(
    */
   return [
     /**
-     * 1. MARKET REGIME — 15
+     * 1. MARKET REGIME
      */
     makeLeg(
       "MARKET_REGIME",
       "Market Regime",
-      15,
+      w.MARKET_REGIME,
       regime.status,
       regime.direction,
-      regime.status === "PASS" ? 15 : 0,
+      regime.status === "PASS" ? w.MARKET_REGIME : 0,
       regime.status === "PASS"
         ? "Market regime supports the proposed direction."
         : regime.status === "NEUTRAL"
@@ -721,15 +747,15 @@ function buildLegs(
     ),
 
     /**
-     * 2. 15M STRUCTURE — 15
+     * 2. 15M STRUCTURE
      */
     makeLeg(
       "STRUCTURE_15M",
       "15M Structure",
-      15,
+      w.STRUCTURE_15M,
       structure.status,
       structure.direction,
-      structure.status === "PASS" ? 15 : 0,
+      structure.status === "PASS" ? w.STRUCTURE_15M : 0,
       structure.status === "PASS"
         ? "15-minute structure agrees."
         : structure.status === "NEUTRAL"
@@ -740,12 +766,12 @@ function buildLegs(
     ),
 
     /**
-     * 3. 5M MOMENTUM — 15
+     * 3. 5M MOMENTUM
      */
     makeLeg(
       "MOMENTUM_5M",
       "5M Momentum",
-      15,
+      w.MOMENTUM_5M,
       momentumStatus,
       momentumDirection,
       momentumPoints,
@@ -753,15 +779,15 @@ function buildLegs(
     ),
 
     /**
-     * 4. OI + PRICE — 15
+     * 4. OI + PRICE
      */
     makeLeg(
       "OI_PRICE",
       "OI + Price",
-      15,
+      w.OI_PRICE,
       oiStatus,
       oiDir,
-      oiStatus === "PASS" ? 15 : 0,
+      oiStatus === "PASS" ? w.OI_PRICE : 0,
       oiStatus === "PASS"
         ? input.oiPriceReason ??
           "OI and price confirm the direction."
@@ -773,12 +799,12 @@ function buildLegs(
     ),
 
     /**
-     * 5. VOLUME — 10
+     * 5. VOLUME
      */
     makeLeg(
       "VOLUME",
       "Volume / Participation",
-      10,
+      w.VOLUME,
       volumeStatus,
       volumeStatus === "PASS"
         ? input.direction
@@ -788,15 +814,15 @@ function buildLegs(
     ),
 
     /**
-     * 6. ATM VWAP — 10
+     * 6. ATM VWAP
      */
     makeLeg(
       "ATM_VWAP",
       "ATM CE/PE VWAP",
-      10,
+      w.ATM_VWAP,
       vwapStatus,
       vwap.direction,
-      vwapStatus === "PASS" ? 10 : 0,
+      vwapStatus === "PASS" ? w.ATM_VWAP : 0,
       vwapStatus === "PASS"
         ? "ATM option VWAP confirmation agrees."
         : vwapStatus === "NEUTRAL"
@@ -807,15 +833,15 @@ function buildLegs(
     ),
 
     /**
-     * 7. FOUR-LEG STABILITY — 10
+     * 7. FOUR-LEG STABILITY
      */
     makeLeg(
       "FOUR_LEG_STABILITY",
       "Four-Leg + Stability",
-      10,
+      w.FOUR_LEG_STABILITY,
       fourStatus,
       fourDir,
-      fourStatus === "PASS" ? 10 : 0,
+      fourStatus === "PASS" ? w.FOUR_LEG_STABILITY : 0,
       fourStatus === "PASS"
         ? "Four-leg confirmation is aligned and stable."
         : fourStatus === "NEUTRAL"
@@ -826,15 +852,15 @@ function buildLegs(
     ),
 
     /**
-     * 8. BREAKOUT / RETEST — 10
+     * 8. BREAKOUT / RETEST
      */
     makeLeg(
       "BREAKOUT_RETEST",
       "Breakout / Retest",
-      10,
+      w.BREAKOUT_RETEST,
       retestStatus,
       retest.direction,
-      retestStatus === "PASS" ? 10 : 0,
+      retestStatus === "PASS" ? w.BREAKOUT_RETEST : 0,
       retestStatus === "PASS"
         ? "Directional breakout/retest is confirmed."
         : retestStatus === "NEUTRAL"

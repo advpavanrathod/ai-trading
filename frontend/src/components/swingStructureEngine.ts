@@ -40,6 +40,8 @@ export interface SwingStructureInput {
   breakoutRetest?: BreakoutRetestResult | null;
   evaluationTime?: number | null;
   timeframeAlignment?: string | null;
+  qualityScore?: number | null;
+  agreementState?: string | null;
 }
 
 export interface SwingStructureResult {
@@ -71,6 +73,15 @@ export interface SwingStructureResult {
 }
 
 export const MAX_SWING_AGE_SECONDS = 1800; // 30 minutes (L=2, R=2 confirmation already consumes 600s)
+
+export const SWING_STRUCTURE_CONFIG = {
+  MAX_RISK_CAP: 60.0,
+  MAX_RISK_ATR_MULT: 6.0,
+  /** Higher structural risk allowance when SNIPER_ARMED setup has high quality score. */
+  EARLY_MOMENTUM_MIN_QUALITY: 85,
+  EARLY_MOMENTUM_MAX_RISK_CAP: 100.0,
+  EARLY_MOMENTUM_MAX_RISK_ATR_MULT: 10.0,
+};
 
 function clamp(val: number, min: number, max: number): number {
   return Math.min(Math.max(val, min), max);
@@ -316,8 +327,19 @@ export function calculateSwingStructure(
   const buffer = roundPrice(clamp(0.30 * atr, 2.0, 6.0));
   const minRisk = Math.max(4.0, 0.50 * atr);
   // atr is 1M ATR14 (~8-12 pts on NIFTY 50); 5M ATR scales ~sqrt(5)x (~2.24x).
-  // 6.0 * 1M ATR ≈ 2.7 * 5M ATR, capped at 60 pts so normal 5M pivots pass while extreme chases stay blocked.
-  const maxRisk = Math.min(60.0, 6.0 * atr);
+  // 6.0 * 1M ATR ≈ 2.7 * 5M ATR, capped at 60 pts by default.
+  // Allow relaxed structural risk when SNIPER_ARMED with high quality (>= 85).
+  const isEarlyMomentumHighQuality =
+    input.agreementState === "SNIPER_ARMED" &&
+    typeof input.qualityScore === "number" &&
+    input.qualityScore >= SWING_STRUCTURE_CONFIG.EARLY_MOMENTUM_MIN_QUALITY;
+  const maxRiskCap = isEarlyMomentumHighQuality
+    ? SWING_STRUCTURE_CONFIG.EARLY_MOMENTUM_MAX_RISK_CAP
+    : SWING_STRUCTURE_CONFIG.MAX_RISK_CAP;
+  const maxRiskMult = isEarlyMomentumHighQuality
+    ? SWING_STRUCTURE_CONFIG.EARLY_MOMENTUM_MAX_RISK_ATR_MULT
+    : SWING_STRUCTURE_CONFIG.MAX_RISK_ATR_MULT;
+  const maxRisk = Math.min(maxRiskCap, maxRiskMult * atr);
 
   // ==========================================================
   // LONG / BUY STRUCTURE EVALUATION

@@ -2,6 +2,7 @@ import { describe, it } from "vitest";
 import {
   calculatePriceActionConfirmation,
   calculateTimeframeAlignment,
+  PRICE_ACTION_CONFIG,
   type PriceSample,
 } from "./priceActionEngine";
 
@@ -125,8 +126,9 @@ assert(sideways.status === "WAIT", "expected sideways market to wait");
 assert(sideways.marketRegime === "SIDEWAYS", "expected sideways regime");
 
 // ------------------------------------------------------------
-// TEST 6: Reversal Cooldown
-// An aligned reversal is still held during the cooldown after an opposite confirmation.
+// TEST 6: Reversal Cooldown (Strong Breakout Bypass)
+// With REVERSAL_COOLDOWN_STRONG_BREAKOUT_BYPASS enabled, a strong 1.5x+ breakdown
+// bypasses the cooldown immediately.
 // ------------------------------------------------------------
 const bearishHistory = samples(Array.from({ length: 16 }, (_, index) => 24_030 - index * 3));
 const cooldown = calculatePriceActionConfirmation({
@@ -138,8 +140,14 @@ const cooldown = calculatePriceActionConfirmation({
     lastConfirmedAt: start + 14 * 60,
   },
 });
-assert(cooldown.status === "WAIT", "expected reversal cooldown to block the immediate flip");
-assert(cooldown.cooldownRemainingSeconds > 0, "expected active cooldown");
+assert(
+  cooldown.status === "CONFIRMED",
+  `expected REVERSAL_COOLDOWN_STRONG_BREAKOUT_BYPASS to confirm strong breakdown, got ${cooldown.status} (${cooldown.reason})`
+);
+assert(
+  cooldown.cooldownRemainingSeconds === 0,
+  `expected cooldown bypass to zero out remaining seconds, got ${cooldown.cooldownRemainingSeconds}`
+);
 
 // ============================================================
 // STEP 40: DYNAMIC VOLATILITY & ATR UNIT TESTS
@@ -216,5 +224,42 @@ const noiseResult = calculatePriceActionConfirmation({
 assert(noiseResult.volatilityState === "HIGH", "expected HIGH volatility state");
 assert(noiseResult.thresholds?.oneMin && noiseResult.thresholds.oneMin >= 8.0, "expected 1M threshold >= 8.0");
 assert(noiseResult.oneMinDirection === "NEUTRAL", "expected +5 pt move under high volatility to be treated as NEUTRAL noise");
+  });
+
+  it("uses reduced configurable DIRECTION_REVERSAL_BUFFER (default 0.5) for earlier 5M turns", () => {
+    assert(
+      PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER === 0.5,
+      `expected default DIRECTION_REVERSAL_BUFFER to be 0.5, got ${PRICE_ACTION_CONFIG.DIRECTION_REVERSAL_BUFFER}`
+    );
+
+    // 16 samples with small variance so 15M/5M history is built cleanly;
+    // ATR=3.0 => low-vol bounded 5M threshold is 6.0 pts.
+    // With buffer 0.5, a +7.0 pt 5M move should turn BULLISH (whereas +2.0 buffer needed >= 8.0).
+    const basePrices = [
+      24_000, 24_003, 24_006, 24_009, 24_012, 24_015, 24_018, 24_021,
+      24_024, 24_027, 24_030, 24_031, 24_032, 24_033, 24_035, 24_037,
+    ];
+    const history = samples(basePrices); // 5M change: 24037 - 24030 = +7.0
+
+    const defaultResult = calculatePriceActionConfirmation({
+      overallBias: "BULLISH",
+      currentPrice: 24_037,
+      history,
+    });
+    assert(
+      defaultResult.fiveMinDirection === "BULLISH",
+      `expected 5M direction BULLISH with 0.5 buffer on +7.0 move (threshold ${defaultResult.thresholds?.fiveMin}), got ${defaultResult.fiveMinDirection}`
+    );
+
+    const widerBufferResult = calculatePriceActionConfirmation({
+      overallBias: "BULLISH",
+      currentPrice: 24_037,
+      history,
+      directionReversalBuffer: 2,
+    });
+    assert(
+      widerBufferResult.fiveMinDirection === "NEUTRAL",
+      `expected 5M direction NEUTRAL with 2.0 buffer on +7.0 move (threshold ${widerBufferResult.thresholds?.fiveMin}), got ${widerBufferResult.fiveMinDirection}`
+    );
   });
 });

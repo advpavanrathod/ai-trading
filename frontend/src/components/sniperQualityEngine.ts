@@ -1,4 +1,7 @@
 import type { OiSignal } from "../types";
+import { SNIPER_LEG_WEIGHTS } from "./sniperAgreementEngine";
+
+export { SNIPER_LEG_WEIGHTS };
 
 export type QualityDirection = "LONG" | "SHORT";
 
@@ -329,6 +332,7 @@ export function calculateSniperQuality(
    * ============================================================
    */
 
+  const w = SNIPER_LEG_WEIGHTS;
   const factors: SniperQualityFactor[] = [];
 
   let score = 0;
@@ -352,21 +356,21 @@ export function calculateSniperQuality(
       makeFactor(
         "MARKET_REGIME",
         "Market regime",
-        15,
-        15,
+        w.MARKET_REGIME,
+        w.MARKET_REGIME,
         "PASS",
         `Market regime supports ${direction}.`
       )
     );
 
-    score += 15;
+    score += w.MARKET_REGIME;
   } else if (marketRegime === "SIDEWAYS") {
     factors.push(
       makeFactor(
         "MARKET_REGIME",
         "Market regime",
         0,
-        15,
+        w.MARKET_REGIME,
         "NEUTRAL",
         "Sideways market; directional edge is insufficient."
       )
@@ -377,7 +381,7 @@ export function calculateSniperQuality(
         "MARKET_REGIME",
         "Market regime",
         0,
-        15,
+        w.MARKET_REGIME,
         "FAIL",
         `Market regime does not support ${direction}.`
       )
@@ -404,21 +408,21 @@ export function calculateSniperQuality(
       makeFactor(
         "STRUCTURE_15M",
         "15M structure",
-        15,
-        15,
+        w.STRUCTURE_15M,
+        w.STRUCTURE_15M,
         "PASS",
         `15M structure is aligned ${structure15m}.`
       )
     );
 
-    score += 15;
+    score += w.STRUCTURE_15M;
   } else if (structure15m === "NEUTRAL") {
     factors.push(
       makeFactor(
         "STRUCTURE_15M",
         "15M structure",
         0,
-        15,
+        w.STRUCTURE_15M,
         "NEUTRAL",
         "15M structure is neutral."
       )
@@ -429,7 +433,7 @@ export function calculateSniperQuality(
         "STRUCTURE_15M",
         "15M structure",
         0,
-        15,
+        w.STRUCTURE_15M,
         "FAIL",
         `15M structure opposes ${direction}.`
       )
@@ -462,6 +466,8 @@ export function calculateSniperQuality(
     impulse3mDir !== "NEUTRAL" &&
     !impulse3mMatches;
 
+  const partialMomentumPoints = Math.ceil(w.MOMENTUM_5M / 2);
+
   if (
     momentum5m !== "UNKNOWN" &&
     momentum5m !== "NEUTRAL" &&
@@ -473,20 +479,20 @@ export function calculateSniperQuality(
           makeFactor(
             "MOMENTUM_5M",
             "5M momentum & 3M impulse",
-            8,
-            15,
+            partialMomentumPoints,
+            w.MOMENTUM_5M,
             "NEUTRAL",
-            `5M and 15M align in TRENDING regime; partial credit (8/15) during minor 3M counter-pullback (${impulse3mDir}).`
+            `5M and 15M align in TRENDING regime; partial credit (${partialMomentumPoints}/${w.MOMENTUM_5M}) during minor 3M counter-pullback (${impulse3mDir}).`
           )
         );
-        score += 8;
+        score += partialMomentumPoints;
       } else {
         factors.push(
           makeFactor(
             "MOMENTUM_5M",
             "5M momentum & 3M impulse",
             0,
-            15,
+            w.MOMENTUM_5M,
             "NEUTRAL",
             `5M momentum supports ${direction}, but 3M impulse opposes (${impulse3mDir}; counter-impulse conflict).`
           )
@@ -497,8 +503,8 @@ export function calculateSniperQuality(
         makeFactor(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
-          15,
-          15,
+          w.MOMENTUM_5M,
+          w.MOMENTUM_5M,
           "PASS",
           impulse3mMatches
             ? `5M momentum and 3M impulse support ${direction}.`
@@ -506,7 +512,7 @@ export function calculateSniperQuality(
         )
       );
 
-      score += 15;
+      score += w.MOMENTUM_5M;
     }
   } else if (momentum5m === "NEUTRAL") {
     if (impulse3mMatches && structureMatches) {
@@ -514,21 +520,21 @@ export function calculateSniperQuality(
         makeFactor(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
-          15,
-          15,
+          w.MOMENTUM_5M,
+          w.MOMENTUM_5M,
           "PASS",
           `Early 3M impulse supports ${direction}.`
         )
       );
 
-      score += 15;
+      score += w.MOMENTUM_5M;
     } else if (impulse3mMatches && !structureMatches) {
       factors.push(
         makeFactor(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
           0,
-          15,
+          w.MOMENTUM_5M,
           "NEUTRAL",
           "3M impulse cannot override opposing 15M structure."
         )
@@ -539,7 +545,7 @@ export function calculateSniperQuality(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
           0,
-          15,
+          w.MOMENTUM_5M,
           "FAIL",
           `3M impulse opposes ${direction}.`
         )
@@ -550,7 +556,7 @@ export function calculateSniperQuality(
           "MOMENTUM_5M",
           "5M momentum & 3M impulse",
           0,
-          15,
+          w.MOMENTUM_5M,
           "NEUTRAL",
           "5M momentum and 3M impulse are neutral."
         )
@@ -562,7 +568,7 @@ export function calculateSniperQuality(
         "MOMENTUM_5M",
         "5M momentum & 3M impulse",
         0,
-        15,
+        w.MOMENTUM_5M,
         "FAIL",
         `5M momentum opposes ${direction}.`
       )
@@ -584,22 +590,22 @@ export function calculateSniperQuality(
       makeFactor(
         "OI_PRICE",
         "OI + price",
-        15,
-        15,
+        w.OI_PRICE,
+        w.OI_PRICE,
         "PASS",
         input.oiPriceReason ||
           `${oiSignal} provides directional confirmation for ${direction}.`
       )
     );
 
-    score += 15;
+    score += w.OI_PRICE;
   } else {
     factors.push(
       makeFactor(
         "OI_PRICE",
         "OI + price",
         0,
-        15,
+        w.OI_PRICE,
         "NEUTRAL",
         input.oiPriceReason ||
           "Directional OI + price confirmation is not established."
@@ -624,8 +630,8 @@ export function calculateSniperQuality(
       makeFactor(
         "VOLUME",
         "Volume / Participation",
-        10,
-        10,
+        w.VOLUME,
+        w.VOLUME,
         "PASS",
         `Volume participation is confirmed${
           typeof volRatio === "number"
@@ -635,14 +641,14 @@ export function calculateSniperQuality(
       )
     );
 
-    score += 10;
+    score += w.VOLUME;
   } else {
     factors.push(
       makeFactor(
         "VOLUME",
         "Volume / Participation",
         0,
-        10,
+        w.VOLUME,
         "NEUTRAL",
         typeof volRatio === "number" && Number.isFinite(volRatio)
           ? `Relative volume is below normal (${volRatio.toFixed(2)}x average).`
@@ -673,14 +679,14 @@ export function calculateSniperQuality(
       makeFactor(
         "ATM_VWAP",
         "ATM VWAP",
-        10,
-        10,
+        w.ATM_VWAP,
+        w.ATM_VWAP,
         "PASS",
         `ATM VWAP confirms ${direction}.`
       )
     );
 
-    score += 10;
+    score += w.ATM_VWAP;
   } else if (
     atmVwapConfirmed === true &&
     (atmVwapBias === "BULLISH" || atmVwapBias === "BEARISH")
@@ -690,7 +696,7 @@ export function calculateSniperQuality(
         "ATM_VWAP",
         "ATM VWAP",
         0,
-        10,
+        w.ATM_VWAP,
         "FAIL",
         `ATM VWAP opposes ${direction}.`
       )
@@ -701,7 +707,7 @@ export function calculateSniperQuality(
         "ATM_VWAP",
         "ATM VWAP",
         0,
-        10,
+        w.ATM_VWAP,
         "NEUTRAL",
         "ATM VWAP is not directionally confirmed."
       )
@@ -729,14 +735,14 @@ export function calculateSniperQuality(
       makeFactor(
         "FOUR_LEG_STABILITY",
         "Four-leg stability",
-        10,
-        10,
+        w.FOUR_LEG_STABILITY,
+        w.FOUR_LEG_STABILITY,
         "PASS",
         `Four-leg confirmation supports ${direction}.`
       )
     );
 
-    score += 10;
+    score += w.FOUR_LEG_STABILITY;
   } else if (
     fourLegConfirmed === true &&
     (fourLegBias === "BULLISH" ||
@@ -751,7 +757,7 @@ export function calculateSniperQuality(
         "FOUR_LEG_STABILITY",
         "Four-leg stability",
         0,
-        10,
+        w.FOUR_LEG_STABILITY,
         "FAIL",
         `Four-leg confirmation opposes ${direction}.`
       )
@@ -762,7 +768,7 @@ export function calculateSniperQuality(
         "FOUR_LEG_STABILITY",
         "Four-leg stability",
         0,
-        10,
+        w.FOUR_LEG_STABILITY,
         "NEUTRAL",
         "Four-leg confirmation is not established."
       )
@@ -789,14 +795,14 @@ export function calculateSniperQuality(
       makeFactor(
         "BREAKOUT_RETEST",
         "Breakout / retest",
-        10,
-        10,
+        w.BREAKOUT_RETEST,
+        w.BREAKOUT_RETEST,
         "PASS",
         `Breakout/retest confirms ${direction}.`
       )
     );
 
-    score += 10;
+    score += w.BREAKOUT_RETEST;
   } else if (
     breakoutRetestConfirmed === true &&
     (breakoutRetest === "BULLISH" ||
@@ -811,7 +817,7 @@ export function calculateSniperQuality(
         "BREAKOUT_RETEST",
         "Breakout / retest",
         0,
-        10,
+        w.BREAKOUT_RETEST,
         "FAIL",
         `Breakout/retest confirmation opposes ${direction}.`
       )
@@ -822,7 +828,7 @@ export function calculateSniperQuality(
         "BREAKOUT_RETEST",
         "Breakout / retest",
         0,
-        10,
+        w.BREAKOUT_RETEST,
         "NEUTRAL",
         "No confirmed breakout/retest entry."
       )

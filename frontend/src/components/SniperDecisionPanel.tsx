@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { OiRow, RecommendedContract } from "../types";
 import type { SniperDecisionResult } from "./sniperDecisionEngine";
-import type { LegStatus } from "./sniperAgreementEngine";
+import { SNIPER_LEG_WEIGHTS, type AgreementLegKey, type LegStatus } from "./sniperAgreementEngine";
 import type { PriceActionResult } from "./priceActionEngine";
 import type { FreshnessEvaluation, SignalPersistenceState } from "./signalPersistenceEngine";
 import type { SniperExecutionResult } from "./sniperExecutionEngine";
@@ -120,6 +120,28 @@ function getLiquidityColor(state: string | undefined): string {
   }
 }
 
+const QUALITY_FACTOR_SHORT_LABELS: Record<AgreementLegKey, string> = {
+  MARKET_REGIME: "Regime",
+  STRUCTURE_15M: "15M",
+  MOMENTUM_5M: "5M",
+  OI_PRICE: "OI",
+  VOLUME: "Vol",
+  ATM_VWAP: "VWAP",
+  FOUR_LEG_STABILITY: "4-Leg",
+  BREAKOUT_RETEST: "BO",
+};
+
+const QUALITY_FACTOR_ORDER: AgreementLegKey[] = [
+  "MARKET_REGIME",
+  "STRUCTURE_15M",
+  "MOMENTUM_5M",
+  "OI_PRICE",
+  "VOLUME",
+  "ATM_VWAP",
+  "FOUR_LEG_STABILITY",
+  "BREAKOUT_RETEST",
+];
+
 function getFactorShortLabel(label: string): string {
   switch (label) {
     case "Sniper agreement":
@@ -193,7 +215,7 @@ export function SniperDecisionPanel({
   dataFreshness,
   brokerLagActive = false,
   signalPersistence,
-  signalQuality,
+  signalQuality: _signalQuality,
   executionPlan,
   optionPlan,
   recommendedContract,
@@ -461,8 +483,30 @@ export function SniperDecisionPanel({
           label="QUALITY SCORE"
           value={`${formatNumber(decision.score)} / 100`}
           valueColor={decision.score >= 75 ? "#20c997" : decision.score >= 60 ? "#f59f00" : "#adb5bd"}
-          subtitle={
-            signalQuality && signalQuality.scoreBreakdown.total > 0 ? (
+          subtitle={(() => {
+            const factors = decision.quality?.factors ?? [];
+            const factorMap = new Map(factors.map((f) => [f.key, f]));
+            const hasEightLegBreakdown = QUALITY_FACTOR_ORDER.every((key) =>
+              factorMap.has(key)
+            );
+            if (!hasEightLegBreakdown) {
+              return (
+                <span
+                  style={{
+                    fontSize: 9,
+                    fontWeight: 600,
+                    color: "#868e96",
+                    lineHeight: 1.25,
+                  }}
+                >
+                  {`8-leg allocation pending (${QUALITY_FACTOR_ORDER.map(
+                    (key) =>
+                      `${QUALITY_FACTOR_SHORT_LABELS[key]} ${SNIPER_LEG_WEIGHTS[key]}`
+                  ).join(" · ")})`}
+                </span>
+              );
+            }
+            return (
               <span
                 style={{
                   fontSize: 9,
@@ -471,22 +515,13 @@ export function SniperDecisionPanel({
                   lineHeight: 1.25,
                 }}
               >
-                {`Step 37 Signal model (${signalQuality.scoreBreakdown.total}): Base ${signalQuality.scoreBreakdown.base} · MTF ${signalQuality.scoreBreakdown.timeframeAlignment} · OI ${signalQuality.scoreBreakdown.oiConfidence} · BO ${signalQuality.scoreBreakdown.breakout} · 4-Leg ${signalQuality.scoreBreakdown.fourLeg} `}
-                <strong style={{ color: "#e9ecef" }}>{`[${signalQuality.grade}]`}</strong>
+                {QUALITY_FACTOR_ORDER.map((key) => {
+                  const f = factorMap.get(key)!;
+                  return `${QUALITY_FACTOR_SHORT_LABELS[key]} ${f.points}/${f.maxPoints}`;
+                }).join(" · ")}
               </span>
-            ) : (
-              <span
-                style={{
-                  fontSize: 9,
-                  fontWeight: 600,
-                  color: "#868e96",
-                  lineHeight: 1.25,
-                }}
-              >
-                No signal-model breakdown yet
-              </span>
-            )
-          }
+            );
+          })()}
         />
 
         <Metric

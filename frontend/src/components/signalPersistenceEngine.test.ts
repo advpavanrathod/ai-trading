@@ -1,5 +1,6 @@
 import { describe, it } from "vitest";
 import {
+  DEFAULT_PERSISTENCE_CONFIG,
   evaluateDataFreshness,
   updateSignalPersistence,
   INITIAL_PERSISTENCE_STATE,
@@ -297,14 +298,37 @@ console.log("============================================================");
     assert(recovered.hysteresisState === "PERSISTING", `expected PERSISTING, got ${recovered.hysteresisState}`);
     assert(recovered.isConfirmed === true, "expected confirmed again on FRESH packet");
 
-    // Extended STALE past grace window (age = 26s > 25s) resets to 0 / INVALIDATED
-    const extendedStaleFreshness = evaluateDataFreshness(baseTime - 26, baseTime);
-    assert(extendedStaleFreshness.status === "STALE", "expected STALE at 26s");
+    // STALE at 26s is still inside the 60s grace window -> stays in STALE_HOLD
+    const midStaleFreshness = evaluateDataFreshness(baseTime - 26, baseTime);
+    const heldMid = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime + 26,
+      currentState: held,
+      freshness: midStaleFreshness,
+    });
+    assert(heldMid.confirmationCount === 2, `expected held count 2 at 26s, got ${heldMid.confirmationCount}`);
+    assert(heldMid.hysteresisState === "STALE_HOLD", `expected STALE_HOLD at 26s, got ${heldMid.hysteresisState}`);
+    assert(heldMid.isConfirmed === false, "expected isConfirmed=false while STALE_HOLD at 26s");
+
+    // Recovery on AGING packet after transient null direction preserves held count
+    const recoveredAgingFreshness = evaluateDataFreshness(baseTime + 26 - 8, baseTime + 26);
+    const recoveredNull = updateSignalPersistence({
+      incomingDirection: null,
+      timestamp: baseTime + 26,
+      currentState: heldMid,
+      freshness: recoveredAgingFreshness,
+    });
+    assert(recoveredNull.confirmationCount === 2, `expected preserved count 2 on null recovery, got ${recoveredNull.confirmationCount}`);
+    assert(recoveredNull.candidateDirection === "LONG", "expected LONG preserved on null recovery");
+
+    // Extended STALE past grace window (age = 61s > 60s) resets to 0 / INVALIDATED
+    const extendedStaleFreshness = evaluateDataFreshness(baseTime - 61, baseTime);
+    assert(extendedStaleFreshness.status === "STALE", "expected STALE at 61s");
     assert(extendedStaleFreshness.isActionable === false, "execution must stay blocked");
 
     const reset = updateSignalPersistence({
       incomingDirection: "LONG",
-      timestamp: baseTime + 26,
+      timestamp: baseTime + 61,
       currentState: held,
       freshness: extendedStaleFreshness,
     });
@@ -312,5 +336,73 @@ console.log("============================================================");
     assert(reset.candidateDirection === null, "expected candidateDirection null after extended STALE");
     assert(reset.hysteresisState === "INVALIDATED", `expected INVALIDATED, got ${reset.hysteresisState}`);
     assert(reset.isConfirmed === false, "expected isConfirmed=false after reset");
+  });
+
+  it("allows 1-snap fast persistence only on FRESH, qualityScore >= 90, and optionRvol >= 2.0", () => {
+    assert(DEFAULT_PERSISTENCE_CONFIG.REQUIRED_CONFIRMATIONS === 2, "default REQUIRED_CONFIRMATIONS must remain 2");
+
+    const fresh = evaluateDataFreshness(baseTime - 1, baseTime);
+    const aging = evaluateDataFreshness(baseTime - 8, baseTime);
+
+    // Qualifies: FRESH + quality >= 90 + optionRvol >= 2.0
+    const fast = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime,
+      currentState: INITIAL_PERSISTENCE_STATE,
+      freshness: fresh,
+      qualityScore: 90,
+      optionRvol: 2.0,
+    });
+    assert(fast.confirmationCount === 1, `expected count 1, got ${fast.confirmationCount}`);
+    assert(fast.isConfirmed === true, "expected 1-snap fast-path confirmation");
+    assert(fast.hysteresisState === "PERSISTING", `expected PERSISTING, got ${fast.hysteresisState}`);
+
+    // Blocked when AGING
+    const blockedAging = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime,
+      currentState: INITIAL_PERSISTENCE_STATE,
+      freshness: aging,
+      qualityScore: 95,
+      optionRvol: 3.0,
+    });
+    assert(blockedAging.isConfirmed === false, "must require 2 snaps when AGING");
+
+    // Blocked when qualityScore < 90
+    const blockedQuality = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime,
+      currentState: INITIAL_PERSISTENCE_STATE,
+      freshness: fresh,
+      qualityScore: 89,
+      optionRvol: 3.0,
+    });
+    assert(blockedQuality.isConfirmed === false, "must require 2 snaps when qualityScore < 90");
+
+    // Blocked when optionRvol < 2.0
+    const blockedRvol = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime,
+      currentState: INITIAL_PERSISTENCE_STATE,
+      freshness: fresh,
+      qualityScore: 95,
+      optionRvol: 1.99,
+    });
+    assert(blockedRvol.isConfirmed === false, "must require 2 snaps when optionRvol < 2.0");
+
+    // Blocked when fast-path is disabled via config
+    const blockedDisabled = updateSignalPersistence({
+      incomingDirection: "LONG",
+      timestamp: baseTime,
+      currentState: INITIAL_PERSISTENCE_STATE,
+      freshness: fresh,
+      qualityScore: 95,
+      optionRvol: 3.0,
+      config: {
+        ...DEFAULT_PERSISTENCE_CONFIG,
+        FAST_PATH_ENABLED: false,
+      },
+    });
+    assert(blockedDisabled.isConfirmed === false, "must require 2 snaps when FAST_PATH_ENABLED is false");
   });
 });

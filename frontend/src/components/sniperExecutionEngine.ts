@@ -3,11 +3,12 @@
 // dynamic volatility-aware invalidation, and structural target references.
 // NO-FALLBACK RULE: Valid 5M Swing Structure is mandatory for trade execution.
 
-import type { AgreementDirection } from "./sniperAgreementEngine";
+import type { AgreementDirection, AgreementState } from "./sniperAgreementEngine";
 import type { BreakoutRetestResult } from "./breakoutRetestEngine";
 import type { SniperTriggerResult } from "./sniperTriggerEngine";
 import type { FreshnessEvaluation } from "./signalPersistenceEngine";
 import type { SwingStructureResult } from "./swingStructureEngine";
+import { isEarlyMomentumSidewaysBypass } from "./sniperDecisionEngine";
 import type { DualVwapConfirmation, StraddleMonitor } from "../types";
 
 export type ExecutionState =
@@ -29,6 +30,7 @@ export interface SniperExecutionInput {
   explicitInvalidation?: number | null;
   hasHardInvalidation?: boolean;
   swingStructure?: SwingStructureResult | null;
+  agreementState?: AgreementState | null;
   qualityScore?: number | null;
   dualVwap?: DualVwapConfirmation | null;
   straddle?: StraddleMonitor | null;
@@ -215,14 +217,21 @@ export function calculateExecutionPlan(
   const brState = br?.state ?? "NO_BREAKOUT";
   const triggerReady = input.trigger?.triggerReady === true && input.trigger?.state === "ENTRY_READY";
   const isMomentumBreakout = input.trigger?.triggerType === "MOMENTUM_BREAKOUT";
+  const earlyMomentumSidewaysBypass = isEarlyMomentumSidewaysBypass({
+    dualVwap: input.dualVwap,
+    agreementState: input.agreementState,
+    qualityScore: input.qualityScore,
+    triggerReady,
+  });
   const isMomentumBreakoutEligible =
     isMomentumBreakout &&
     triggerReady &&
-    typeof input.qualityScore === "number" &&
-    Number.isFinite(input.qualityScore) &&
-    input.qualityScore >= 90 &&
-    input.dualVwap?.status === "PASS" &&
-    input.straddle?.isBlocked === false;
+    input.straddle?.isBlocked === false &&
+    (earlyMomentumSidewaysBypass ||
+      (typeof input.qualityScore === "number" &&
+        Number.isFinite(input.qualityScore) &&
+        input.qualityScore >= 90 &&
+        input.dualVwap?.status === "PASS"));
 
   if (
     (brState === "BREAKOUT_DETECTED" || brState === "PULLBACK") &&
@@ -239,7 +248,7 @@ export function calculateExecutionPlan(
   } else if (triggerReady) {
     if (isMomentumBreakout && !isMomentumBreakoutEligible) {
       state = "WAIT";
-      reason = "Momentum breakout blocked: requires qualityScore >= 90, dualVwap PASS, and straddle unblocked.";
+      reason = "Momentum breakout blocked: requires (qualityScore >= 90 & dualVwap PASS) or EARLY_MOMENTUM bypass (qualityScore >= 85, SNIPER_ARMED, optionConfirmed), and straddle unblocked.";
     } else if (hasValidStructure) {
       const momentumBypass =
         (brState === "BREAKOUT_DETECTED" || brState === "PULLBACK") &&
