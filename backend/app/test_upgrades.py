@@ -2286,6 +2286,66 @@ class TestUpgrades(unittest.TestCase):
 
         asyncio.run(run_dedup())
 
+    def test_startup_backfill_preserves_cache_restored_day_open_oi(self):
+        from types import SimpleNamespace
+
+        feed = OiFeedEngine()
+        feed.current_atm = 25200.0
+        feed.current_spot = 25210.0
+
+        # Simulate a cache-restored strike: day_open_oi is set, day_open_oi_ts is None, history is empty
+        cached_state = TokenState(
+            strike=25200.0,
+            option_type="CE",
+            token="25200_CE",
+            day_open_date="2026-12-17",
+            day_open_oi=6_281_600.0,
+            day_open_oi_ts=None,
+            peak_day_oi=6_281_600.0,
+        )
+        feed.token_states["25200_CE"] = cached_state
+        feed.day_open_oi_map[(25200.0, "CE")] = ("2026-12-17", 6_281_600.0)
+
+        feed.smart_api = SimpleNamespace(
+            getCandleData=lambda params: {
+                "data": [
+                    ["2026-12-17T09:15:00+05:30", 120.0, 125.0, 118.0, 122.0, 50],
+                ]
+            },
+            getOIData=lambda params: {
+                "data": [
+                    {"time": "2026-12-17T09:15:00+05:30", "oi": 7_513_935},
+                ]
+            },
+        )
+
+        mock_now = datetime(2026, 12, 17, 13, 1, 0, tzinfo=IST)
+        with patch("app.market_feed.datetime") as mock_dt, \
+             patch("app.market_feed.BACKFILL_CALL_DELAY_SECONDS", 0.0):
+            mock_dt.now.return_value = mock_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+            mock_dt.strptime.side_effect = datetime.strptime
+            # Startup backfill (targeted_only=False)
+            feed._backfill_intraday_history_sync(target_tokens=None)
+
+        # Cache-restored baseline must remain untouched
+        self.assertEqual(cached_state.day_open_oi, 6_281_600.0)
+        self.assertIsNone(cached_state.day_open_oi_ts)
+        self.assertEqual(
+            feed.day_open_oi_map[(25200.0, "CE")],
+            ("2026-12-17", 6_281_600.0),
+        )
+        # Even targeted backfill must not overwrite a baseline with day_open_oi_ts=None
+        ts_open = datetime(2026, 12, 17, 9, 15, 50, tzinfo=IST).timestamp()
+        self.assertFalse(
+            cached_state.record_day_open_oi(
+                Snapshot(ts=ts_open, ltp=122.0, oi=7_513_935.0, volume=1000.0),
+                allow_earlier_overwrite=True,
+            )
+        )
+        self.assertEqual(cached_state.day_open_oi, 6_281_600.0)
+
 
 if __name__ == "__main__":
     unittest.main()

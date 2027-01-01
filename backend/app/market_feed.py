@@ -364,7 +364,7 @@ class TokenState:
                 self.day_open_oi_ts = snap.ts
                 locked_open = True
             elif allow_earlier_overwrite and (
-                self.day_open_oi_ts is None or snap.ts < self.day_open_oi_ts
+                self.day_open_oi_ts is not None and snap.ts < self.day_open_oi_ts
             ):
                 self.day_open_oi = snap.oi
                 self.day_open_oi_ts = snap.ts
@@ -2117,7 +2117,7 @@ class OiFeedEngine:
                             state.record_day_open_oi(
                                 snap,
                                 contract_history_map=self.contract_history_map,
-                                allow_earlier_overwrite=True,
+                                allow_earlier_overwrite=targeted_only,
                             )
                             key = (state.strike, state.option_type)
                             if state.day_open_oi is not None and state.day_open_date is not None:
