@@ -40,7 +40,7 @@ function wsDebugWarn(...args: unknown[]) {
 
 const RECONNECT_BASE_DELAY_MS = 2000;
 const RECONNECT_MAX_DELAY_MS = 15_000;
-const RECONNECT_JITTER_MS = 500;
+const RECONNECT_JITTER_RATIO = 0.2;
 const WS_IDLE_CHECK_INTERVAL_MS = 10_000;
 const WS_IDLE_TIMEOUT_MS = 45_000;
 const MAX_PRICE_HISTORY = 1200;
@@ -50,8 +50,9 @@ function computeNextReconnectDelay(attempt: number): number {
     RECONNECT_MAX_DELAY_MS,
     RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt)
   );
-  const jitter = Math.floor(Math.random() * RECONNECT_JITTER_MS);
-  return Math.min(RECONNECT_MAX_DELAY_MS + RECONNECT_JITTER_MS, expDelay + jitter);
+  const jitterFactor =
+    1 + (Math.random() * 2 - 1) * RECONNECT_JITTER_RATIO;
+  return Math.round(expDelay * jitterFactor);
 }
 
 /**

@@ -36,9 +36,40 @@ logging.basicConfig(
     level=settings.LOG_LEVEL,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-_log_dir = Path(__file__).resolve().parent.parent / "logs" / datetime.now(tz=IST).date().isoformat()
-_log_dir.mkdir(parents=True, exist_ok=True)
-_file_handler = logging.FileHandler(_log_dir / "app.log", encoding="utf-8")
+class _DailyIstFileHandler(logging.FileHandler):
+    """File handler that rolls over to logs/<YYYY-MM-DD>/app.log on IST date change."""
+
+    def __init__(self, logs_root: Path, filename: str = "app.log", encoding: str = "utf-8"):
+        self._logs_root = logs_root
+        self._filename = filename
+        self._current_date = datetime.now(tz=IST).date().isoformat()
+        target = self._resolve_target(self._current_date)
+        super().__init__(target, encoding=encoding)
+
+    def _resolve_target(self, date_str: str) -> Path:
+        day_dir = self._logs_root / date_str
+        day_dir.mkdir(parents=True, exist_ok=True)
+        return day_dir / self._filename
+
+    def emit(self, record: logging.LogRecord) -> None:
+        today = datetime.now(tz=IST).date().isoformat()
+        if today != self._current_date:
+            self.acquire()
+            try:
+                if today != self._current_date:
+                    if self.stream:
+                        self.stream.close()
+                        self.stream = None  # type: ignore[assignment]
+                    self._current_date = today
+                    self.baseFilename = str(self._resolve_target(today))
+                    self.stream = self._open()
+            finally:
+                self.release()
+        super().emit(record)
+
+
+_LOGS_ROOT = Path(__file__).resolve().parent.parent / "logs"
+_file_handler = _DailyIstFileHandler(_LOGS_ROOT, "app.log", encoding="utf-8")
 _file_handler.setLevel(logging.WARNING)
 _file_handler.setFormatter(SecretRedactingFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
 logging.getLogger("oi_app").addHandler(_file_handler)
@@ -352,7 +383,6 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
 # ============================================================
 
 _signal_log_lock = threading.Lock()
-_LOGS_ROOT = Path(__file__).resolve().parent.parent / "logs"
 MAX_SIGNAL_LOG_BYTES = 128 * 1024  # 128 KiB per event
 
 

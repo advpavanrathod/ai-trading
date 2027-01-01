@@ -63,6 +63,17 @@ body {
   gap: 5px;
 }
 
+@media (max-width: 900px) {
+  .decision-factors-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sticky-top-bar-inner {
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+}
+
 @media (min-width: 1024px) {
   .cockpit-grid {
     grid-template-columns: repeat(12, minmax(0, 1fr));

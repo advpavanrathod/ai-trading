@@ -1080,13 +1080,19 @@ def calculate_signal_score_and_confidence(
 # 7. KEY TAKEAWAY, SPOT EMA/ADX, DUAL-VWAP & STRADDLE DECAY
 # ============================================================
 
+SQUEEZE_MIN_PEAK_BUILD_PCT = 0.10
+SQUEEZE_MIN_PEAK_UNWIND_PCT = 0.03
+SQUEEZE_MIN_15M_UNWIND_PCT = 0.005
+SQUEEZE_MIN_VWAP_BUFFER_PCT = 0.005
+
+
 def _check_writer_squeeze_leg(row: Optional[Dict[str, Any]]) -> Tuple[bool, float, float]:
     """
     Detect writer squeeze fuel on an option leg:
       - Previously added >= 10% OI above day_open_oi (tracked via peak_day_oi)
       - Now unwound >= 3% from peak_day_oi
-      - 15M delta OI < 0
-      - LTP > 10M VWAP
+      - 15M delta OI < -max(1, abs(current_oi) * SQUEEZE_MIN_15M_UNWIND_PCT)
+      - LTP >= 10M VWAP * (1 + SQUEEZE_MIN_VWAP_BUFFER_PCT)
     """
     if not isinstance(row, dict):
         return False, 0.0, 0.0
@@ -1106,17 +1112,17 @@ def _check_writer_squeeze_leg(row: Optional[Dict[str, Any]]) -> Tuple[bool, floa
         or current_oi is None
         or current_oi < 0.0
         or delta_15m is None
-        or delta_15m >= 0.0
         or ltp is None
         or vwap is None
         or vwap <= 0.0
-        or ltp <= vwap
+        or delta_15m >= -max(1.0, abs(current_oi) * SQUEEZE_MIN_15M_UNWIND_PCT)
+        or ltp < vwap * (1.0 + SQUEEZE_MIN_VWAP_BUFFER_PCT)
     ):
         return False, 0.0, 0.0
 
     added_pct = (peak_day_oi - day_open_oi) / day_open_oi
     unwound_pct = (peak_day_oi - current_oi) / peak_day_oi
-    if added_pct >= 0.10 and unwound_pct >= 0.03:
+    if added_pct >= SQUEEZE_MIN_PEAK_BUILD_PCT and unwound_pct >= SQUEEZE_MIN_PEAK_UNWIND_PCT:
         return True, added_pct, unwound_pct
     return False, added_pct, unwound_pct
 
