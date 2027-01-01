@@ -327,6 +327,7 @@ class TokenState:
     )
 
     day_open_oi: float | None = None
+    day_open_oi_ts: float | None = None
     day_open_date: str | None = None
     peak_day_oi: float | None = None
     last_ws_tick_ts: float = 0.0
@@ -341,22 +342,32 @@ class TokenState:
         self,
         snap: Snapshot,
         contract_history_map: dict[tuple[float, str], deque] | None = None,
-    ) -> None:
+        *,
+        allow_earlier_overwrite: bool = False,
+    ) -> bool:
         if snap.oi is None or snap.oi < 0:
-            return
+            return False
         ist_dt = datetime.fromtimestamp(snap.ts, tz=IST)
         ist_date = ist_dt.date().isoformat()
         if ist_dt.time() < LIVE_START:
-            return
+            return False
         locked_open = False
         if self.day_open_date != ist_date:
             self.day_open_date = ist_date
             self.day_open_oi = snap.oi
+            self.day_open_oi_ts = snap.ts
             self.peak_day_oi = snap.oi
             locked_open = True
         else:
             if self.day_open_oi is None:
                 self.day_open_oi = snap.oi
+                self.day_open_oi_ts = snap.ts
+                locked_open = True
+            elif allow_earlier_overwrite and (
+                self.day_open_oi_ts is None or snap.ts < self.day_open_oi_ts
+            ):
+                self.day_open_oi = snap.oi
+                self.day_open_oi_ts = snap.ts
                 locked_open = True
             if self.peak_day_oi is None or snap.oi > self.peak_day_oi:
                 self.peak_day_oi = snap.oi
@@ -364,6 +375,7 @@ class TokenState:
             key = (self.strike, self.option_type)
             if not contract_history_map.get(key):
                 contract_history_map[key] = deque([snap])
+        return locked_open
 
     def add(
         self,
@@ -698,6 +710,8 @@ class OiFeedEngine:
         self._ws_thread: threading.Thread | None = None
         self._run_task: asyncio.Task | None = None
         self._backfill_task: asyncio.Task | None = None
+        self._token_backfill_tasks: set[asyncio.Task] = set()
+        self._backfill_in_flight_tokens: set[str] = set()
         self._strikes_load_task: asyncio.Task | None = None
         self._next_strikes_load_ts: float = 0.0
         self._ws_generation: int = 0
@@ -1783,15 +1797,23 @@ class OiFeedEngine:
             sorted_hist = sorted(self.straddle_history, key=lambda s: s.ts)
             self.straddle_history = deque(sorted_hist)
 
-    def _backfill_intraday_history_sync(self) -> None:
+    def _backfill_intraday_history_sync(
+        self,
+        target_tokens: set[str] | None = None,
+    ) -> None:
         """
         Backfill today's 1-minute NIFTY spot and all tracked option tokens from 09:15 IST
         on startup so 20 EMA, 14 ADX, Day ΔOI, 15M ΔOI, 10M VWAP, and ATM Straddle
         evaluate immediately without a post-restart warming delay.
+
+        When `target_tokens` is provided, runs a targeted option-only backfill for just
+        those tokens (e.g. strikes entering the ATM window mid-session) and allows
+        earlier >= 09:15 IST snapshots to replace a provisional mid-session day_open_oi.
         """
         if self.smart_api is None or not hasattr(self.smart_api, "getCandleData"):
             return
 
+        targeted_only = target_tokens is not None
         now_ist = datetime.now(tz=IST)
         if now_ist.weekday() >= 5 or now_ist.time() < dt_time(9, 16):
             logger.info("Skipping intraday backfill: market not yet open today.")
@@ -1878,12 +1900,13 @@ class OiFeedEngine:
 
             # 1. Backfill NIFTY spot 1M candles (dedicated 6.0s timeout with 1 automatic retry)
             with self._state_lock:
-                spot_is_fresh = (
+                spot_is_fresh = targeted_only or (
                     len(self.spot_history) >= 20
                     and (now_epoch - self.spot_history[-1].ts) <= BACKFILL_FRESH_SKIP_SECONDS
                 )
             if spot_is_fresh:
-                logger.info("Skipping spot historical backfill: cached spot_history is fresh.")
+                if not targeted_only:
+                    logger.info("Skipping spot historical backfill: cached spot_history is fresh.")
             else:
                 try:
                     spot_params = {
@@ -1950,7 +1973,14 @@ class OiFeedEngine:
             retention_cutoff = now_epoch - settings.HISTORY_RETENTION_SECONDS
             with self._state_lock:
                 atm = self.current_atm
-                token_items = list(self.token_states.items())
+                if targeted_only:
+                    token_items = [
+                        (tok, st)
+                        for tok, st in self.token_states.items()
+                        if tok in target_tokens
+                    ]
+                else:
+                    token_items = list(self.token_states.items())
             atm_closes: dict[str, dict[int, float]] = {"CE": {}, "PE": {}}
             backfilled_tokens = 0
 
@@ -1970,7 +2000,8 @@ class OiFeedEngine:
 
                 with self._state_lock:
                     token_is_fresh = (
-                        state.day_open_date == today_ist
+                        not targeted_only
+                        and state.day_open_date == today_ist
                         and state.day_open_oi is not None
                         and bool(state.history)
                         and (now_epoch - state.history[-1].ts) <= BACKFILL_FRESH_SKIP_SECONDS
@@ -2061,6 +2092,7 @@ class OiFeedEngine:
                         existing_mins = {int(s.ts // 60) * 60 for s in state.history}
                         last_known_oi: float | None = None
                         cum_vol = 0.0
+                        prev_day_open_oi = state.day_open_oi
 
                         for b_min, c_px, bar_vol, oi_num in parsed_bars:
                             cum_vol += bar_vol * lot_size_mult
@@ -2080,8 +2112,13 @@ class OiFeedEngine:
                                 oi=eff_oi,
                                 volume=cum_vol,
                             )
-                            # Lock day_open_oi from the earliest >= 09:15 IST snapshot even if older than retention window
-                            state.record_day_open_oi(snap, contract_history_map=self.contract_history_map)
+                            # Lock day_open_oi from the earliest >= 09:15 IST snapshot even if older than retention window,
+                            # replacing a provisional mid-session day_open_oi when backfilling earlier bars.
+                            state.record_day_open_oi(
+                                snap,
+                                contract_history_map=self.contract_history_map,
+                                allow_earlier_overwrite=True,
+                            )
                             key = (state.strike, state.option_type)
                             if state.day_open_oi is not None and state.day_open_date is not None:
                                 self.day_open_oi_map[key] = (state.day_open_date, state.day_open_oi)
@@ -2091,6 +2128,16 @@ class OiFeedEngine:
                             if snap.ts >= retention_cutoff and b_min not in existing_mins:
                                 state.history.append(snap)
                                 existing_mins.add(b_min)
+
+                        if prev_day_open_oi is not None and state.day_open_oi != prev_day_open_oi:
+                            logger.info(
+                                "Corrected provisional day_open_oi for %s %s (token=%s): %.0f -> %.0f",
+                                state.strike,
+                                state.option_type,
+                                token,
+                                prev_day_open_oi,
+                                state.day_open_oi,
+                            )
 
                         if state.history:
                             trimmed = [
@@ -2119,7 +2166,7 @@ class OiFeedEngine:
                 logger.info("Backfilled option histories for %d/%d tracked tokens", backfilled_tokens, len(self.token_states))
 
             # 3. Seed ATM Straddle 1M bars directly from fetched ATM CE & PE closes
-            if atm is not None and atm_closes["CE"] and atm_closes["PE"]:
+            if not targeted_only and atm is not None and atm_closes["CE"] and atm_closes["PE"]:
                 with self._state_lock:
                     existing_straddle_mins = {
                         int(s.ts // 60) * 60
@@ -3619,6 +3666,7 @@ class OiFeedEngine:
         )
 
         with self._state_lock:
+            is_mid_session_shift = self.current_atm is not None
             if (
                 atm == self.current_atm
                 and self.token_states
@@ -3637,6 +3685,7 @@ class OiFeedEngine:
             )
 
             new_states = {}
+            newly_added_tokens: list[str] = []
 
             for strike in target_strikes:
 
@@ -3705,6 +3754,8 @@ class OiFeedEngine:
                                 else (cached_open[1] if cached_open is not None else None)
                             ),
                         )
+                        if cached_open is None and existing.day_open_oi is None:
+                            newly_added_tokens.append(token)
 
                     new_states[token] = existing
 
@@ -3735,6 +3786,9 @@ class OiFeedEngine:
                 None,
                 self._subscribe_websocket_tokens,
             )
+
+        if is_mid_session_shift and newly_added_tokens and not self._stop.is_set():
+            self._schedule_token_backfill(newly_added_tokens, loop=loop)
 
 
     # ========================================================
@@ -4315,6 +4369,56 @@ class OiFeedEngine:
         except Exception as exc:
             logger.warning("Background historical backfill failed: %s", exc)
 
+    def _schedule_token_backfill(
+        self,
+        tokens: list[str],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> asyncio.Task | None:
+        if self.smart_api is None or not hasattr(self.smart_api, "getCandleData"):
+            return None
+        with self._state_lock:
+            to_backfill = [
+                str(tok)
+                for tok in tokens
+                if str(tok) not in self._backfill_in_flight_tokens
+            ]
+            if not to_backfill:
+                return None
+            self._backfill_in_flight_tokens.update(to_backfill)
+
+        target_set = set(to_backfill)
+
+        async def _run_targeted() -> None:
+            current_task = asyncio.current_task()
+            try:
+                await asyncio.to_thread(
+                    self._backfill_intraday_history_sync,
+                    target_set,
+                )
+                await asyncio.to_thread(self._save_session_cache)
+                self.last_cache_save_ts = time.time()
+            except Exception as exc:
+                logger.warning(
+                    "Targeted mid-session backfill failed for tokens=%s: %s",
+                    sorted(target_set),
+                    exc,
+                )
+            finally:
+                with self._state_lock:
+                    self._backfill_in_flight_tokens.difference_update(target_set)
+                    if current_task is not None:
+                        self._token_backfill_tasks.discard(current_task)
+
+        target_loop = loop or asyncio.get_running_loop()
+        task = target_loop.create_task(
+            _run_targeted(),
+            name=f"oi-backfill-targeted-{len(target_set)}",
+        )
+        with self._state_lock:
+            self._token_backfill_tasks.add(task)
+        return task
+
     async def _load_strikes_map_background(self) -> None:
         try:
             loaded = await asyncio.to_thread(
@@ -4431,9 +4535,16 @@ class OiFeedEngine:
         self.stop(save_cache=False)
         await asyncio.to_thread(self._save_session_cache)
 
+        with self._state_lock:
+            targeted_tasks = list(self._token_backfill_tasks)
         tasks = [
             task
-            for task in (self._run_task, self._backfill_task, self._strikes_load_task)
+            for task in (
+                self._run_task,
+                self._backfill_task,
+                self._strikes_load_task,
+                *targeted_tasks,
+            )
             if task is not None and not task.done()
         ]
         for task in tasks:
@@ -4451,6 +4562,9 @@ class OiFeedEngine:
         self._run_task = None
         self._backfill_task = None
         self._strikes_load_task = None
+        with self._state_lock:
+            self._token_backfill_tasks.clear()
+            self._backfill_in_flight_tokens.clear()
 
 
 # ============================================================

@@ -2162,6 +2162,130 @@ class TestUpgrades(unittest.TestCase):
                 finally:
                     handler.close()
 
+    def test_mid_session_backfill_replaces_provisional_day_open_oi(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        feed = OiFeedEngine()
+        feed.current_atm = 25300.0
+        feed.current_spot = 25275.5
+
+        # Pre-existing strike already has a valid 09:15 IST baseline
+        existing = TokenState(strike=25300.0, option_type="CE", token="25300_CE")
+        ts_open = datetime(2026, 12, 17, 9, 15, 50, tzinfo=IST).timestamp()
+        feed._record_option_snapshot(
+            existing,
+            Snapshot(ts=ts_open, ltp=140.0, oi=6_459_050.0, volume=10_000.0),
+        )
+        feed.token_states["25300_CE"] = existing
+
+        # New strike enters mid-session without day_open_oi_map entry
+        new_state = TokenState(strike=25400.0, option_type="CE", token="25400_CE")
+        feed.token_states["25400_CE"] = new_state
+
+        # Live mid-session tick arrives first and locks a provisional baseline
+        ts_mid = datetime(2026, 12, 17, 11, 30, 10, tzinfo=IST).timestamp()
+        feed._record_option_snapshot(
+            new_state,
+            Snapshot(ts=ts_mid, ltp=82.0, oi=10_023_065.0, volume=200_000.0),
+        )
+        # Subsequent unwind drops below provisional open OI (sign flip)
+        ts_now = datetime(2026, 12, 17, 13, 0, 10, tzinfo=IST).timestamp()
+        feed._record_option_snapshot(
+            new_state,
+            Snapshot(ts=ts_now, ltp=75.0, oi=8_540_000.0, volume=320_000.0),
+        )
+        self.assertEqual(new_state.day_open_oi, 10_023_065.0)
+        self.assertEqual(new_state.get_day_delta_oi(), -1_483_065.0)
+
+        called_tokens = []
+
+        def fake_get_candle_data(params):
+            called_tokens.append((params.get("exchange"), str(params.get("symboltoken"))))
+            return {
+                "data": [
+                    ["2026-12-17T09:15:00+05:30", 90.0, 92.0, 88.0, 91.0, 100],
+                    ["2026-12-17T10:00:00+05:30", 95.0, 97.0, 94.0, 96.0, 120],
+                    ["2026-12-17T12:55:00+05:30", 76.0, 77.0, 74.0, 75.0, 80],
+                ]
+            }
+
+        def fake_get_oi_data(params):
+            return {
+                "data": [
+                    {"time": "2026-12-17T09:15:00+05:30", "oi": 6_920_000},
+                    {"time": "2026-12-17T10:00:00+05:30", "oi": 13_604_305},
+                    {"time": "2026-12-17T12:55:00+05:30", "oi": 8_540_000},
+                ]
+            }
+
+        feed.smart_api = SimpleNamespace(
+            getCandleData=fake_get_candle_data,
+            getOIData=fake_get_oi_data,
+        )
+
+        mock_now = datetime(2026, 12, 17, 13, 1, 0, tzinfo=IST)
+        with patch("app.market_feed.datetime") as mock_dt, \
+             patch("app.market_feed.BACKFILL_CALL_DELAY_SECONDS", 0.0):
+            mock_dt.now.return_value = mock_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+            mock_dt.strptime.side_effect = datetime.strptime
+            feed._backfill_intraday_history_sync(target_tokens={"25400_CE"})
+
+        # Only the targeted option token was queried (no spot, no already-tracked strike)
+        self.assertEqual(called_tokens, [("NFO", "25400_CE")])
+        # True 09:15 IST baseline replaced the mid-session provisional value
+        self.assertEqual(new_state.day_open_oi, 6_920_000.0)
+        self.assertEqual(new_state.peak_day_oi, 13_604_305.0)
+        self.assertEqual(
+            feed.day_open_oi_map[(25400.0, "CE")],
+            ("2026-12-17", 6_920_000.0),
+        )
+        # Day ΔOI sign flipped from -1,483,065 to +1,620,000
+        self.assertEqual(new_state.get_day_delta_oi(), 1_620_000.0)
+
+        # Verify _recompute_strikes mid-session queues only new tokens missing day_open_oi
+        # and deduplicates in-flight tokens
+        feed2 = OiFeedEngine()
+        feed2.current_atm = 25200.0
+        feed2.current_spot = 25275.5
+        feed2.smart_api = SimpleNamespace(getCandleData=fake_get_candle_data, getOIData=fake_get_oi_data)
+        feed2.strikes_map = {
+            25250.0: {"CE": {"token": "CE_25250"}, "PE": {"token": "PE_25250"}},
+            25300.0: {"CE": {"token": "CE_25300"}, "PE": {"token": "PE_25300"}},
+            25350.0: {"CE": {"token": "CE_25350"}, "PE": {"token": "PE_25350"}},
+            25400.0: {"CE": {"token": "CE_25400"}, "PE": {"token": "PE_25400"}},
+        }
+        # Mark 25300 CE as already having a cached day_open_oi
+        feed2.day_open_oi_map[(25300.0, "CE")] = ("2026-12-17", 6_459_050.0)
+        scheduled = []
+
+        def fake_schedule(tokens, loop=None):
+            scheduled.append(list(tokens))
+            return None
+
+        async def run_recompute():
+            with patch.object(feed2, "_schedule_token_backfill", side_effect=fake_schedule):
+                await feed2._recompute_strikes(force=True)
+
+        asyncio.run(run_recompute())
+        self.assertEqual(len(scheduled), 1)
+        self.assertNotIn("CE_25300", scheduled[0])
+        self.assertIn("CE_25400", scheduled[0])
+        self.assertIn("PE_25400", scheduled[0])
+
+        # Verify in-flight guard blocks duplicate task scheduling for same token
+        async def run_dedup():
+            feed2._backfill_in_flight_tokens.add("CE_25400")
+            with patch.object(feed2, "_backfill_intraday_history_sync") as mock_bf, \
+                 patch.object(feed2, "_save_session_cache"):
+                t = feed2._schedule_token_backfill(["CE_25400"])
+                self.assertIsNone(t)
+                mock_bf.assert_not_called()
+
+        asyncio.run(run_dedup())
+
 
 if __name__ == "__main__":
     unittest.main()
