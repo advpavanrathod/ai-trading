@@ -3221,16 +3221,37 @@ export default function App() {
                 NIFTY OI
               </span>
 
-              <span
-                title={`WebSocket feed: ${status}`}
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: "50%",
-                  backgroundColor: STATUS_COLORS[status] ?? "#868e96",
-                  display: "inline-block",
-                }}
-              />
+              {(() => {
+                const isFeedClosed =
+                  isMarketClosedOrPost ||
+                  (dataFreshness.status as string) === "CLOSED";
+                const topBarDotColor = isFeedClosed
+                  ? "#94a3b8"
+                  : status === "closed" ||
+                      status === "error" ||
+                      dataFreshness.status === "STALE"
+                    ? "#e74c3c"
+                    : status === "connecting" || dataFreshness.status === "AGING"
+                      ? "#f0ad4e"
+                      : marketSession?.isLive && dataFreshness.status === "FRESH"
+                        ? "#2ecc71"
+                        : STATUS_COLORS[status] ?? "#868e96";
+                const topBarDotTitle = isFeedClosed
+                  ? "Feed paused (market closed)"
+                  : `WebSocket feed: ${status} · Data: ${dataFreshness.status}`;
+                return (
+                  <span
+                    title={topBarDotTitle}
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: "50%",
+                      backgroundColor: topBarDotColor,
+                      display: "inline-block",
+                    }}
+                  />
+                );
+              })()}
 
               <span
                 title={marketSession?.description ?? "Checking market session..."}
@@ -4167,8 +4188,9 @@ export default function App() {
           {/* Market Regime */}
           <span
             style={{
-              color:
-                priceAction.marketRegime === "TRENDING"
+              color: isMarketClosedOrPost
+                ? "#94a3b8"
+                : priceAction.marketRegime === "TRENDING"
                   ? "#75b798"
                   : priceAction.marketRegime === "SIDEWAYS"
                     ? "#f0ad4e"
@@ -4177,7 +4199,7 @@ export default function App() {
             }}
           >
             Regime:{" "}
-            {priceAction.marketRegime}
+            {isMarketClosedOrPost ? "PAUSED" : priceAction.marketRegime}
           </span>
 
           {/* ATM Straddle Decay Check (Chop Filter) */}

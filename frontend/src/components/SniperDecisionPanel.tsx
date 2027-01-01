@@ -96,6 +96,8 @@ function getFactorColor(
       return "#e03131";
 
     case "PAUSED":
+      return "#94a3b8";
+
     case "NOT_READY":
     case "WAITING":
       return "#f59f00";
@@ -170,6 +172,7 @@ function getShortFactorReason(
     return "Resumes 09:15 IST";
   }
   if (key === "DUAL_VWAP") {
+    if (lower.includes("market closed")) return "Resumes 09:15 IST";
     if (lower.includes("sideways")) return "Spot SIDEWAYS";
     if (lower.includes("orb")) return "Inside ORB range";
     if (lower.includes("15:10")) return "After 15:10 IST";
@@ -187,6 +190,7 @@ function getShortFactorReason(
     if (lower.includes("neutral")) return "Straddle NEUTRAL";
   }
   if (key === "SIGNAL_PERSISTENCE") {
+    if (lower.includes("market closed")) return "Resumes 09:15 IST";
     const req =
       typeof requiredConfirmations === "number" &&
       Number.isFinite(requiredConfirmations) &&
@@ -325,6 +329,11 @@ export function SniperDecisionPanel({
       // Ignore clipboard failures safely
     }
   };
+
+  const isMarketClosed =
+    marketClosed || (dataFreshness?.status as string | undefined) === "CLOSED";
+  const closedDecisionReason =
+    "Market is closed — live signals paused until 09:15 IST.";
 
   const stateColor = getStateColor(decision.state);
 
@@ -1554,7 +1563,11 @@ export function SniperDecisionPanel({
         <SectionTitle title="DECISION REASON" />
 
         <div
-          title={decision.reason || "No decision reason available."}
+          title={
+            isMarketClosed
+              ? closedDecisionReason
+              : decision.reason || "No decision reason available."
+          }
           style={{
             padding: "8px 12px",
             borderRadius: 9,
@@ -1568,11 +1581,13 @@ export function SniperDecisionPanel({
             overflow: "hidden",
           }}
         >
-          {(decision.reason || "No decision reason available.")
-            .split("|")
-            .map((part) => part.trim().replace(/\.+$/, ""))
-            .filter(Boolean)
-            .join("; ")}
+          {isMarketClosed
+            ? closedDecisionReason
+            : (decision.reason || "No decision reason available.")
+                .split("|")
+                .map((part) => part.trim().replace(/\.+$/, ""))
+                .filter(Boolean)
+                .join("; ")}
         </div>
       </div>
 
@@ -1588,18 +1603,27 @@ export function SniperDecisionPanel({
             {decision.factors.map(
               (factor, index) => {
                 const isClosedDataReady =
-                  marketClosed && factor.key === "DATA_READY";
+                  isMarketClosed && factor.key === "DATA_READY";
                 const isClosedSession =
-                  marketClosed && factor.key === "SESSION_CUTOFF";
+                  isMarketClosed && factor.key === "SESSION_CUTOFF";
+                const isClosedDualVwap =
+                  isMarketClosed && factor.key === "DUAL_VWAP";
+                const isClosedPersistence =
+                  isMarketClosed && factor.key === "SIGNAL_PERSISTENCE";
                 const displayStatus =
-                  isClosedDataReady || isClosedSession
+                  isClosedDataReady ||
+                  isClosedSession ||
+                  isClosedDualVwap ||
+                  isClosedPersistence
                     ? ("PAUSED" as const)
                     : factor.status;
                 const displayReason = isClosedDataReady
                   ? "Market closed — live stream resumes at 09:15 IST"
                   : isClosedSession
                     ? "Market closed — resumes 09:15 IST"
-                    : factor.reason;
+                    : isClosedDualVwap || isClosedPersistence
+                      ? "Market closed — paused until 09:15 IST"
+                      : factor.reason;
                 const factorColor = getFactorColor(displayStatus);
                 const isPass = displayStatus === "PASS";
 
