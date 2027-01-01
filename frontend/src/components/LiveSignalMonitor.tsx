@@ -570,14 +570,25 @@ export default function LiveSignalMonitor({
   const [lastFrontendChange, setLastFrontendChange] =
     useState<number | null>(null);
 
+  const previousMarketClosedRef = useRef<boolean>(marketClosed);
+
   /*
    * Lightweight one-second clock.
    * This does NOT create market data.
    * It only updates the freshness display.
    */
   useEffect(() => {
+    const wasClosed = previousMarketClosedRef.current;
+    previousMarketClosedRef.current = marketClosed;
+
     if (marketClosed) {
       return;
+    }
+
+    const nowMs = Date.now();
+    setClock(nowMs);
+    if (wasClosed) {
+      setLastFrontendChange(nowMs);
     }
 
     const timer = window.setInterval(() => {

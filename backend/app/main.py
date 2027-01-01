@@ -57,12 +57,24 @@ class _DailyIstFileHandler(logging.FileHandler):
             self.acquire()
             try:
                 if today != self._current_date:
-                    if self.stream:
-                        self.stream.close()
-                        self.stream = None  # type: ignore[assignment]
+                    new_target = self._resolve_target(today)
+                    old_filename = self.baseFilename
+                    self.baseFilename = str(new_target)
+                    try:
+                        new_stream = self._open()
+                    except Exception:
+                        self.baseFilename = old_filename
+                        raise
+                    old_stream = self.stream
+                    self.stream = new_stream
                     self._current_date = today
-                    self.baseFilename = str(self._resolve_target(today))
-                    self.stream = self._open()
+                    if old_stream:
+                        try:
+                            old_stream.close()
+                        except Exception:
+                            self.handleError(record)
+            except Exception:
+                self.handleError(record)
             finally:
                 self.release()
         super().emit(record)

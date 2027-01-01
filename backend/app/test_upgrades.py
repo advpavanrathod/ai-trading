@@ -1986,6 +1986,182 @@ class TestUpgrades(unittest.TestCase):
         # Monday during market hours -> LIVE
         self.assertEqual(get_market_session(datetime(2026, 12, 21, 10, 30, 0, tzinfo=IST)), MarketSession.LIVE)
 
+    def test_writer_squeeze_leg_respects_new_floors(self):
+        from app.signal_engine import (
+            SQUEEZE_MIN_15M_UNWIND_PCT,
+            SQUEEZE_MIN_VWAP_BUFFER_PCT,
+            _check_writer_squeeze_leg,
+        )
+
+        # Base valid row: +20% peak build above day open, 10% unwound from peak
+        base_row = {
+            "day_open_oi": 100_000.0,
+            "peak_day_oi": 120_000.0,
+            "oi": 108_000.0,
+            "delta_oi_15m": -600.0,  # > 0.5% of 108_000 (= 540)
+            "ltp": 100.50,           # >= 100.0 * (1 + 0.005)
+            "vwap10m": 100.0,
+        }
+        self.assertEqual(SQUEEZE_MIN_15M_UNWIND_PCT, 0.005)
+        self.assertEqual(SQUEEZE_MIN_VWAP_BUFFER_PCT, 0.005)
+        active, added, unwound = _check_writer_squeeze_leg(base_row)
+        self.assertTrue(active)
+        self.assertAlmostEqual(added, 0.20, places=4)
+        self.assertAlmostEqual(unwound, 0.10, places=4)
+
+        # 15M unwind right at -0.5% floor is suppressed (strict < required)
+        at_unwind_floor = dict(base_row, delta_oi_15m=-540.0)
+        self.assertFalse(_check_writer_squeeze_leg(at_unwind_floor)[0])
+
+        # LTP just below VWAP * (1 + 0.5%) is suppressed
+        below_vwap_buffer = dict(base_row, ltp=100.49)
+        self.assertFalse(_check_writer_squeeze_leg(below_vwap_buffer)[0])
+
+        # None / NaN / zero VWAP / negative OI are safely rejected
+        for bad in (
+            dict(base_row, day_open_oi=0.0),
+            dict(base_row, peak_day_oi=0.0),
+            dict(base_row, oi=-1.0),
+            dict(base_row, vwap10m=0.0),
+            dict(base_row, ltp=float("nan")),
+            dict(base_row, delta_oi_15m=None),
+        ):
+            self.assertFalse(_check_writer_squeeze_leg(bad)[0])
+
+    def test_parse_iso_ts_ist_handles_malformed_values(self):
+        from app.market_feed import _parse_iso_ts_ist
+        self.assertEqual(_parse_iso_ts_ist(None), 0.0)
+        self.assertEqual(_parse_iso_ts_ist(""), 0.0)
+        self.assertEqual(_parse_iso_ts_ist("   "), 0.0)
+        self.assertEqual(_parse_iso_ts_ist("corrupt-timestamp"), 0.0)
+
+    def test_trade_journal_disk_seed_dedup_and_corrupt_trailing_row(self):
+        import csv
+        import tempfile
+        from datetime import datetime as _dt, timedelta as _td
+        from pathlib import Path
+        from app.market_feed import TRADE_JOURNAL_COLUMNS, read_today_trade_journal
+        from app.signal_engine import MarketSignalResult
+
+        def _make_sig(symbol: str = "NIFTY 25650 CE", direction: str = "BULLISH") -> MarketSignalResult:
+            return MarketSignalResult(
+                direction=direction,
+                bias=direction,
+                score=85.0,
+                confidence=90.0,
+                structure5m={},
+                impulse3m={},
+                execution1m={},
+                alignment="STRONG_ALIGNMENT",
+                oiFlow={},
+                relativeVolume={"ratio": 1.4},
+                reason="Test",
+                breakdown={},
+                dualVwapConfirmation={"status": "PASS", "adx": 25.0, "effectiveBias": direction},
+                straddleMonitor={"straddleState": "EXPANDING", "isBlocked": False},
+                recommendedContract={
+                    "strike": 25650.0,
+                    "option_type": "CE",
+                    "symbol": symbol,
+                    "moneyness": "1-ITM",
+                    "entry_price": 150.0,
+                    "stop_loss": 135.0,
+                    "target_1": 175.0,
+                    "target_2": 190.0,
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            csv_path = Path(tmp_dir) / "trade_journal.csv"
+            base_dt = _dt.now(tz=IST).replace(hour=11, minute=0, second=0, microsecond=0)
+            sig = _make_sig()
+
+            # Write initial entry with engine instance 1
+            feed1 = OiFeedEngine()
+            logged1, _ = feed1._log_trade_journal_row_with_reason(
+                base_dt.timestamp(), 25680.0, sig, journal_path=csv_path
+            )
+            self.assertTrue(logged1)
+
+            # Simulate restart with fresh engine (empty _last_logged_signal_key)
+            feed2 = OiFeedEngine()
+            logged2, reason2 = feed2._log_trade_journal_row_with_reason(
+                (base_dt + _td(seconds=120)).timestamp(), 25685.0, sig, journal_path=csv_path
+            )
+            self.assertFalse(logged2)
+            self.assertIn("seeded from disk", reason2 or "")
+
+            # Append a corrupt trailing row with invalid timestamp_ist
+            with csv_path.open("a", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=TRADE_JOURNAL_COLUMNS)
+                writer.writerow(
+                    {
+                        "timestamp_ist": "corrupt-ts",
+                        "date_ist": base_dt.date().isoformat(),
+                        "symbol": "NIFTY 25650 CE",
+                        "direction": "BULLISH",
+                    }
+                )
+
+            # Fresh engine must survive the corrupt row and still append cleanly
+            feed3 = OiFeedEngine()
+            logged3, _ = feed3._log_trade_journal_row_with_reason(
+                (base_dt + _td(seconds=180)).timestamp(), 25690.0, sig, journal_path=csv_path
+            )
+            self.assertTrue(logged3)
+            journal = read_today_trade_journal(journal_path=csv_path, target_date=base_dt.date().isoformat())
+            self.assertEqual(journal["count"], 3)
+
+    def test_daily_ist_file_handler_rollover_preserves_stream_on_permission_error(self):
+        import logging
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.main import _DailyIstFileHandler
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            logs_root = Path(tmp_dir)
+            day1_dt = datetime(2026, 12, 31, 23, 59, 55, tzinfo=IST)
+            day2_dt = datetime(2027, 1, 1, 0, 0, 5, tzinfo=IST)
+
+            with patch("app.main.datetime") as mock_dt:
+                mock_dt.now.return_value = day1_dt
+                handler = _DailyIstFileHandler(logs_root, "app.log", encoding="utf-8")
+                try:
+                    handler.setFormatter(logging.Formatter("%(message)s"))
+                    old_stream = handler.stream
+                    old_filename = handler.baseFilename
+
+                    # Roll over to day 2 but fail _open() with PermissionError
+                    mock_dt.now.return_value = day2_dt
+                    record = logging.LogRecord(
+                        name="oi_app.test",
+                        level=logging.WARNING,
+                        pathname=__file__,
+                        lineno=1,
+                        msg="rollover test",
+                        args=(),
+                        exc_info=None,
+                    )
+                    with patch.object(handler, "_open", side_effect=PermissionError("locked")), \
+                         patch.object(handler, "handleError") as mock_handle_error:
+                        handler.emit(record)
+                        mock_handle_error.assert_called_once_with(record)
+
+                    # Old stream, filename, and date remain intact for retry
+                    self.assertIs(handler.stream, old_stream)
+                    self.assertFalse(handler.stream.closed)
+                    self.assertEqual(handler.baseFilename, old_filename)
+                    self.assertEqual(handler._current_date, "2026-12-31")
+
+                    # Subsequent rollover once PermissionError clears succeeds
+                    handler.emit(record)
+                    self.assertEqual(handler._current_date, "2027-01-01")
+                    self.assertTrue(old_stream.closed)
+                    self.assertIn("2027-01-01", handler.baseFilename)
+                finally:
+                    handler.close()
+
 
 if __name__ == "__main__":
     unittest.main()

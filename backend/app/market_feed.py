@@ -85,7 +85,12 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 
 
 def _parse_iso_ts_ist(raw: Any) -> float:
-    dt = datetime.fromisoformat(str(raw))
+    if raw is None or not str(raw).strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(str(raw).strip())
+    except (ValueError, TypeError):
+        return 0.0
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=IST)
     return dt.timestamp()
@@ -1517,34 +1522,41 @@ class OiFeedEngine:
                 with self._state_lock:
                     needs_disk_seed = not self._last_logged_signal_key
                 if needs_disk_seed and target.exists() and target.stat().st_size > 0:
-                    last_row: dict[str, str] | None = None
-                    with target.open("r", encoding="utf-8", newline="") as read_handle:
-                        for row in csv.DictReader(read_handle):
-                            last_row = row
-                    if isinstance(last_row, dict):
-                        last_date = str(last_row.get("date_ist") or "").strip()
-                        last_ts = _parse_iso_ts_ist(last_row.get("timestamp_ist"))
-                        last_key = (
-                            str(last_row.get("symbol") or "").strip(),
-                            str(last_row.get("direction") or "").strip().upper(),
-                        )
-                        if last_date == row_data["date_ist"] and last_ts > 0.0 and last_key[0]:
-                            with self._state_lock:
-                                if not self._last_logged_signal_key:
-                                    self._last_logged_signal_key = last_key
-                                    self._last_logged_signal_ts = last_ts
-                            if (
-                                last_key == signal_key
-                                and 0.0 <= (timestamp - last_ts) < TRADE_JOURNAL_DEDUP_SECONDS
-                            ):
-                                skip_reason = (
-                                    f"Skipping duplicate trade journal entry for {symbol} ({direction}) "
-                                    f"within {TRADE_JOURNAL_DEDUP_SECONDS:.0f}s window (seeded from disk)."
-                                )
+                    try:
+                        last_row: dict[str, str] | None = None
+                        with target.open("r", encoding="utf-8", newline="") as read_handle:
+                            for row in csv.DictReader(read_handle):
+                                last_row = row
+                        if isinstance(last_row, dict):
+                            last_date = str(last_row.get("date_ist") or "").strip()
+                            last_ts = _parse_iso_ts_ist(last_row.get("timestamp_ist"))
+                            last_key = (
+                                str(last_row.get("symbol") or "").strip(),
+                                str(last_row.get("direction") or "").strip().upper(),
+                            )
+                            if last_date == row_data["date_ist"] and last_ts > 0.0 and last_key[0]:
                                 with self._state_lock:
-                                    self.last_journal_skip_reason = skip_reason
-                                logger.debug("%s", skip_reason)
-                                return False, skip_reason
+                                    if not self._last_logged_signal_key:
+                                        self._last_logged_signal_key = last_key
+                                        self._last_logged_signal_ts = last_ts
+                                if (
+                                    last_key == signal_key
+                                    and 0.0 <= (timestamp - last_ts) < TRADE_JOURNAL_DEDUP_SECONDS
+                                ):
+                                    skip_reason = (
+                                        f"Skipping duplicate trade journal entry for {symbol} ({direction}) "
+                                        f"within {TRADE_JOURNAL_DEDUP_SECONDS:.0f}s window (seeded from disk)."
+                                    )
+                                    with self._state_lock:
+                                        self.last_journal_skip_reason = skip_reason
+                                    logger.debug("%s", skip_reason)
+                                    return False, skip_reason
+                    except Exception as seed_exc:
+                        logger.warning(
+                            "Failed to seed trade journal dedup state from %s; continuing with append: %s",
+                            target,
+                            seed_exc,
+                        )
 
                 write_header = (not target.exists()) or target.stat().st_size == 0
                 with target.open("a", encoding="utf-8", newline="") as handle:
