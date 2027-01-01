@@ -1610,6 +1610,10 @@ export default function App() {
       priceAction.breakoutRetest.resumptionConfirmed
     : undefined;
 
+  const isDangerousMarket =
+    marketSignal?.alignment === "REVERSAL_CONFLICT" ||
+    marketSignal?.direction === "CONFLICT";
+
   // ==========================================================
   // STEP 38.6 — SNIPER AGREEMENT ENGINE
   // ==========================================================
@@ -1696,17 +1700,12 @@ export default function App() {
             dataReady:
               sniperDataReady,
 
-            // TODO: Wire to real market-safety signal or remove hard-coded disabled flag
             dangerousMarket:
-              false,
+              isDangerousMarket,
 
             reversalCooldown:
               priceAction.cooldownRemainingSeconds >
               0,
-
-            // TODO: Wire to explicit upstream veto or remove hard-coded disabled flag
-            existingEngineVeto:
-              false,
 
             squeezeBonus:
               effectiveDualVwap.squeezeBonus ?? 0,
@@ -1867,9 +1866,8 @@ export default function App() {
       dataReady:
         sniperDataReady,
 
-      // TODO: Wire to real market-safety signal or remove hard-coded disabled flag
       dangerousMarket:
-        false,
+        isDangerousMarket,
 
       reversalCooldown:
         priceAction.cooldownRemainingSeconds >
@@ -2315,7 +2313,7 @@ export default function App() {
           sniperDataReady,
 
         dangerousMarket:
-          false,
+          isDangerousMarket,
 
         reversalCooldown:
           priceAction.cooldownRemainingSeconds >
