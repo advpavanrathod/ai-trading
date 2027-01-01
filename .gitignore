@@ -61,3 +61,5 @@ backend/data/oi_session_cache.json
 backend/data/.*.tmp
 *.timestamp-*.mjs
 backend/cache/
+
+backend/data/*.tmp
