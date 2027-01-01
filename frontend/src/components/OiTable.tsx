@@ -309,14 +309,36 @@ function VwapCell({
 function DeltaOiCell({
   value,
   warmingWhenNull = false,
+  marketClosed = false,
   maxAbsValue,
 }: {
   value: number | null | undefined;
   warmingWhenNull?: boolean;
+  marketClosed?: boolean;
   maxAbsValue?: number;
 }) {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     if (warmingWhenNull) {
+      if (marketClosed) {
+        return (
+          <td style={{ padding: "6px 6px", whiteSpace: "nowrap" }}>
+            <span
+              style={{
+                display: "inline-block",
+                padding: "2px 6px",
+                borderRadius: 4,
+                fontSize: 10,
+                fontWeight: 700,
+                color: "#94a3b8",
+                backgroundColor: "rgba(148, 163, 184, 0.12)",
+                border: "1px solid rgba(148, 163, 184, 0.3)",
+              }}
+            >
+              CLOSED
+            </span>
+          </td>
+        );
+      }
       return (
         <td style={{ padding: "6px 6px", whiteSpace: "nowrap" }}>
           <span
@@ -1439,6 +1461,7 @@ export function OiTable({
                 <DeltaOiCell
                   value={row.delta_oi_15m}
                   warmingWhenNull
+                  marketClosed={marketClosed}
                 />
 
                 {/* VOLUME */}

@@ -3204,8 +3204,9 @@ export default function App() {
             style={{
               display: "flex",
               alignItems: "center",
-              gap: 6,
-              flexWrap: "nowrap",
+              gap: "4px 5px",
+              flexWrap: "wrap",
+              minWidth: 0,
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -3527,7 +3528,7 @@ export default function App() {
           </div>
 
           {/* Right: Today's Signals, Sound Alert & Focus Mode Controls */}
-          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "nowrap", flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "nowrap", flexShrink: 0, marginLeft: "auto" }}>
             <button
               type="button"
               onClick={() => {
@@ -3541,7 +3542,7 @@ export default function App() {
               }}
               title="View today's automatically logged SNIPER READY signals (GET /api/journal)"
               style={{
-                padding: "4px 8px",
+                padding: "3px 7px",
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 700,
@@ -3575,7 +3576,7 @@ export default function App() {
               }}
               title="Toggle two-tone audio alert when SNIPER READY flips to YES during live market hours"
               style={{
-                padding: "4px 8px",
+                padding: "3px 7px",
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 700,
@@ -3610,7 +3611,7 @@ export default function App() {
                   setFocusMode(true);
                 }}
                 style={{
-                  padding: "3px 8px",
+                  padding: "3px 7px",
                   borderRadius: 999,
                   border: "none",
                   fontSize: 11,
@@ -3632,7 +3633,7 @@ export default function App() {
                   setFocusMode(false);
                 }}
                 style={{
-                  padding: "3px 8px",
+                  padding: "3px 7px",
                   borderRadius: 999,
                   border: "none",
                   fontSize: 11,

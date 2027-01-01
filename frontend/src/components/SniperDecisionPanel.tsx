@@ -179,6 +179,9 @@ function getShortFactorReason(
     if (lower.includes("missing option")) return "Option leg pending";
   }
   if (key === "STRADDLE_DECAY") {
+    if (lower.includes("market is closed") || lower.includes("market closed")) {
+      return "Market closed; paused";
+    }
     if (lower.includes("decaying")) return "Straddle DECAYING";
     if (lower.includes("warming")) return "Warming up";
     if (lower.includes("neutral")) return "Straddle NEUTRAL";
@@ -492,8 +495,16 @@ export function SniperDecisionPanel({
 
         <Metric
           label="QUALITY SCORE"
-          value={`${formatNumber(decision.score)} / 100`}
-          valueColor={decision.score >= 75 ? "#20c997" : decision.score >= 60 ? "#f59f00" : "#adb5bd"}
+          value={marketClosed ? "— / 100" : `${formatNumber(decision.score)} / 100`}
+          valueColor={
+            marketClosed
+              ? "#94a3b8"
+              : decision.score >= 75
+                ? "#20c997"
+                : decision.score >= 60
+                  ? "#f59f00"
+                  : "#adb5bd"
+          }
           subtitle={(() => {
             const factors = decision.quality?.factors ?? [];
             const factorMap = new Map(factors.map((f) => [f.key, f]));
@@ -544,23 +555,30 @@ export function SniperDecisionPanel({
           label="TRIGGER TYPE"
           value={decision.triggerType}
           subtitle={
-            decision.triggerType === "NONE" ? (
-              <span
-                title={decision.trigger?.reason || "Waiting for breakout/retest trigger"}
-                style={{
-                  display: "block",
-                  fontSize: 9,
-                  fontWeight: 600,
-                  color: "#adb5bd",
-                  lineHeight: 1.25,
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
-                {decision.trigger?.reason || "Waiting for breakout/retest trigger"}
-              </span>
-            ) : undefined
+            decision.triggerType === "NONE" ? (() => {
+              const rawTriggerReason =
+                decision.trigger?.reason || "Waiting for breakout/retest trigger";
+              const shortTriggerReason = rawTriggerReason
+                .toLowerCase()
+                .startsWith("waiting for breakout/retest")
+                ? "Waiting for trigger"
+                : rawTriggerReason;
+              return (
+                <span
+                  title={rawTriggerReason}
+                  style={{
+                    display: "block",
+                    fontSize: 9,
+                    fontWeight: 600,
+                    color: "#adb5bd",
+                    lineHeight: 1.25,
+                    overflowWrap: "break-word",
+                  }}
+                >
+                  {shortTriggerReason}
+                </span>
+              );
+            })() : undefined
           }
         />
 
@@ -738,21 +756,25 @@ export function SniperDecisionPanel({
         <Metric
           label="PERSISTENCE"
           value={
-            signalPersistence
-              ? `${signalPersistence.confirmationCount} snaps (${signalPersistence.hysteresisState})`
-              : "WAITING"
+            marketClosed
+              ? "PAUSED"
+              : signalPersistence
+                ? `${signalPersistence.confirmationCount} snaps (${signalPersistence.hysteresisState})`
+                : "WAITING"
           }
           valueColor={
-            signalPersistence?.isConfirmed
-              ? "#20c997"
-              : signalPersistence?.hysteresisState === "CONFIRMING"
-                ? "#74c0fc"
-                : signalPersistence?.hysteresisState === "STALE_HOLD"
-                  ? "#f59f00"
-                  : signalPersistence?.hysteresisState === "INVALIDATED" ||
-                      signalPersistence?.hysteresisState === "REVERSING"
-                    ? "#e03131"
-                    : "#adb5bd"
+            marketClosed
+              ? "#94a3b8"
+              : signalPersistence?.isConfirmed
+                ? "#20c997"
+                : signalPersistence?.hysteresisState === "CONFIRMING"
+                  ? "#74c0fc"
+                  : signalPersistence?.hysteresisState === "STALE_HOLD"
+                    ? "#f59f00"
+                    : signalPersistence?.hysteresisState === "INVALIDATED" ||
+                        signalPersistence?.hysteresisState === "REVERSING"
+                      ? "#e03131"
+                      : "#adb5bd"
           }
         />
       </div>
@@ -1546,7 +1568,11 @@ export function SniperDecisionPanel({
             overflow: "hidden",
           }}
         >
-          {(decision.reason || "No decision reason available.").replace(/\s*\|\s*/g, "; ")}
+          {(decision.reason || "No decision reason available.")
+            .split("|")
+            .map((part) => part.trim().replace(/\.+$/, ""))
+            .filter(Boolean)
+            .join("; ")}
         </div>
       </div>
 
