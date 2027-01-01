@@ -349,9 +349,10 @@ export function SniperDecisionPanel({
         ? "#e03131"
         : "#adb5bd";
 
-  const liquidityColor = isDataStale
-    ? "#868e96"
-    : getLiquidityColor(liquidity?.state);
+  const liquidityColor =
+    isMarketClosed || isDataStale
+      ? "#868e96"
+      : getLiquidityColor(liquidity?.state);
   const opt = optionPlan ?? decision.optionExecutionPlan;
   const isSniperReady =
     !isMarketClosed &&
@@ -458,7 +459,7 @@ export function SniperDecisionPanel({
                 fontSize: 12,
               }}
             >
-              LIQUIDITY: {liquidity.state}
+              LIQUIDITY: {isMarketClosed ? "PAUSED" : liquidity.state}
             </div>
           )}
 
@@ -716,7 +717,7 @@ export function SniperDecisionPanel({
 
         <Metric
           label="LIQUIDITY SCORE"
-          value={liquidity ? `${liquidity.score} / 100` : "—"}
+          value={isMarketClosed ? "— / 100" : liquidity ? `${liquidity.score} / 100` : "—"}
           valueColor={liquidityColor}
         />
 
