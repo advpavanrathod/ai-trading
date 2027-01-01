@@ -334,6 +334,10 @@ export function SniperDecisionPanel({
 
   const agreement = decision.agreement;
   const liquidity = decision.liquidity ?? agreement?.liquidity;
+  const isDataStale = Boolean(dataFreshness && !dataFreshness.isActionable);
+  const liquidityColor = isDataStale
+    ? "#868e96"
+    : getLiquidityColor(liquidity?.state);
   const opt = optionPlan ?? decision.optionExecutionPlan;
   const isSniperReady =
     decision.state === "TRADE_READY" || Boolean(decision.triggerReady);
@@ -432,8 +436,8 @@ export function SniperDecisionPanel({
                 padding: "6px 12px",
                 borderRadius: 999,
                 background: "#1f2937",
-                border: `1px solid ${getLiquidityColor(liquidity.state)}`,
-                color: getLiquidityColor(liquidity.state),
+                border: `1px solid ${liquidityColor}`,
+                color: liquidityColor,
                 fontWeight: 700,
                 fontSize: 12,
               }}
@@ -682,7 +686,7 @@ export function SniperDecisionPanel({
         <Metric
           label="LIQUIDITY SCORE"
           value={liquidity ? `${liquidity.score} / 100` : "—"}
-          valueColor={getLiquidityColor(liquidity?.state)}
+          valueColor={liquidityColor}
         />
 
         <Metric

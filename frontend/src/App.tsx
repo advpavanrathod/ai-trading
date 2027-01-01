@@ -3183,44 +3183,69 @@ export default function App() {
               )}
             </div>
 
-            {/* Sniper Decision Badge (WAIT vs READY) */}
-            <div
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "2px 8px",
-                borderRadius: 999,
-                fontSize: 12,
-                fontWeight: 800,
-                backgroundColor: isSniperReadyNow
-                  ? "rgba(32, 201, 151, 0.2)"
-                  : "rgba(245, 159, 0, 0.16)",
-                color: isSniperReadyNow ? "#20c997" : "#f59f00",
-                border: `1px solid ${isSniperReadyNow ? "#20c997" : "rgba(245, 159, 0, 0.5)"}`,
-              }}
-            >
-              <span>Sniper:</span>
-              <span>{isSniperReadyNow ? "READY" : "WAIT"}</span>
-              {sniperDecision.direction !== null && (
-                <span
+            {/* Sniper Decision Badge (WAIT vs READY vs DATA NOT READY) */}
+            {(() => {
+              const isSniperDataNotReady =
+                sniperDecision.state === "DATA_NOT_READY" ||
+                !dataFreshness.isActionable;
+              return (
+                <div
                   style={{
-                    color: sniperDecision.direction === "LONG" ? "#20c997" : "#ff8787",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    fontSize: 12,
                     fontWeight: 800,
+                    backgroundColor: isSniperDataNotReady
+                      ? "rgba(134, 142, 150, 0.16)"
+                      : isSniperReadyNow
+                        ? "rgba(32, 201, 151, 0.2)"
+                        : "rgba(245, 159, 0, 0.16)",
+                    color: isSniperDataNotReady
+                      ? "#868e96"
+                      : isSniperReadyNow
+                        ? "#20c997"
+                        : "#f59f00",
+                    border: `1px solid ${
+                      isSniperDataNotReady
+                        ? "#868e96"
+                        : isSniperReadyNow
+                          ? "#20c997"
+                          : "rgba(245, 159, 0, 0.5)"
+                    }`,
                   }}
                 >
-                  ·{" "}
-                  {sniperDecision.state === "TRADE_READY" ||
-                  sniperDecision.triggerReady
-                    ? sniperDecision.direction === "LONG"
-                      ? "BUY CE"
-                      : "BUY PE"
-                    : sniperDecision.direction === "LONG"
-                      ? "Leaning CE"
-                      : "Leaning PE"}
-                </span>
-              )}
-            </div>
+                  <span>Sniper:</span>
+                  <span>
+                    {isSniperDataNotReady
+                      ? "DATA NOT READY"
+                      : isSniperReadyNow
+                        ? "READY"
+                        : "WAIT"}
+                  </span>
+                  {sniperDecision.direction !== null && (
+                    <span
+                      style={{
+                        color: sniperDecision.direction === "LONG" ? "#20c997" : "#ff8787",
+                        fontWeight: 800,
+                      }}
+                    >
+                      ·{" "}
+                      {sniperDecision.state === "TRADE_READY" ||
+                      sniperDecision.triggerReady
+                        ? sniperDecision.direction === "LONG"
+                          ? "BUY CE"
+                          : "BUY PE"
+                        : sniperDecision.direction === "LONG"
+                          ? "Leaning CE"
+                          : "Leaning PE"}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Selected Contract */}
             <div
