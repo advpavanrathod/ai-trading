@@ -2257,6 +2257,7 @@ export default function App() {
             direction: sniperDirection,
             spotPrice,
             atmStrike,
+            recommendedContract,
             rows,
             spotExecutionPlan: sniperExecutionPlan,
             freshness: dataFreshness,

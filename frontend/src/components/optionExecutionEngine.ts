@@ -12,6 +12,10 @@ export interface OptionExecutionInput {
   direction: AgreementDirection | null;
   spotPrice: number | null;
   atmStrike: number | null;
+  recommendedContract?: {
+    strike: number;
+    option_type: "CE" | "PE";
+  } | null;
   rows?: OiRow[] | null;
   spotExecutionPlan?: SniperExecutionResult | null;
   freshness?: FreshnessEvaluation | null;
@@ -103,13 +107,29 @@ export function calculateOptionExecutionPlan(
 
   const optionType: "CE" | "PE" = input.direction === "LONG" ? "CE" : "PE";
 
-  // 3. ATM Strike Derivation
-  let atmStrike = input.atmStrike;
-  if (!isFinitePositive(atmStrike) && isFinitePositive(input.spotPrice)) {
-    atmStrike = Math.round(input.spotPrice / 50) * 50;
+  // 3. Target Strike Selection (prefer backend recommended contract when valid & aligned)
+  const rows = input.rows ?? [];
+  const rec = input.recommendedContract;
+  const preferredRow =
+    rec &&
+    rec.option_type === optionType &&
+    isFinitePositive(rec.strike)
+      ? rows.find(
+          (r) =>
+            r.strike === rec.strike &&
+            r.optionType === optionType &&
+            isFinitePositive(r.ltp)
+        )
+      : undefined;
+
+  let targetStrike = input.atmStrike;
+  if (preferredRow) {
+    targetStrike = preferredRow.strike;
+  } else if (!isFinitePositive(targetStrike) && isFinitePositive(input.spotPrice)) {
+    targetStrike = Math.round(input.spotPrice / 50) * 50;
   }
 
-  if (!isFinitePositive(atmStrike)) {
+  if (!isFinitePositive(targetStrike)) {
     return {
       ...baseResult,
       optionType,
@@ -118,18 +138,19 @@ export function calculateOptionExecutionPlan(
     };
   }
 
-  const rows = input.rows ?? [];
-  const selectedRow = rows.find(
-    (r) => r.strike === atmStrike && r.optionType === optionType
-  );
+  const selectedRow =
+    preferredRow ??
+    rows.find(
+      (r) => r.strike === targetStrike && r.optionType === optionType
+    );
 
-  const contractLabel = `NIFTY ${atmStrike} ${optionType}`;
+  const contractLabel = `NIFTY ${targetStrike} ${optionType}`;
 
   if (!selectedRow) {
     return {
       ...baseResult,
       contract: contractLabel,
-      strike: atmStrike,
+      strike: targetStrike,
       optionType,
       state: "WAIT",
       reason: `ATM option contract (${contractLabel}) not found in live snapshot.`,
@@ -145,7 +166,7 @@ export function calculateOptionExecutionPlan(
     return {
       ...baseResult,
       contract: contractLabel,
-      strike: atmStrike,
+      strike: targetStrike,
       optionType,
       token: selectedRow.token,
       volume,
@@ -159,7 +180,7 @@ export function calculateOptionExecutionPlan(
     return {
       ...baseResult,
       contract: contractLabel,
-      strike: atmStrike,
+      strike: targetStrike,
       optionType,
       token: selectedRow.token,
       optionLtp,
@@ -195,7 +216,7 @@ export function calculateOptionExecutionPlan(
     return {
       ...baseResult,
       contract: contractLabel,
-      strike: atmStrike,
+      strike: targetStrike,
       optionType,
       token: selectedRow.token,
       optionLtp,
@@ -259,7 +280,7 @@ export function calculateOptionExecutionPlan(
     state,
     isExecutable,
     contract: contractLabel,
-    strike: atmStrike,
+    strike: targetStrike,
     optionType,
     token: selectedRow.token,
     optionLtp,

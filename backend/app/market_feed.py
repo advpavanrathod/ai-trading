@@ -72,6 +72,8 @@ BACKFILL_MAX_CONSECUTIVE_RATE_LIMITS = 2
 BACKFILL_FRESH_SKIP_SECONDS = 180.0
 BACKFILL_RATE_LIMIT_MAX_RETRIES = 1
 BACKFILL_RATE_LIMIT_BACKOFF_SECONDS = (2.5,)
+FIVE_MIN_MIN_PRICE_CHANGE = 0.25
+FIVE_MIN_MIN_OI_CHANGE = 1.0
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -415,7 +417,15 @@ def _rolling_option_vwap(
 def _classify(
     price_change: float,
     oi_change: float,
+    min_price_change: float = 0.0,
+    min_oi_change: float = 0.0,
 ) -> str:
+
+    if (
+        (min_price_change > 0.0 and abs(price_change) < min_price_change)
+        or (min_oi_change > 0.0 and abs(oi_change) <= min_oi_change)
+    ):
+        return "NEUTRAL"
 
     if (
         price_change > 0
@@ -512,12 +522,15 @@ def _window_signal(
                 oi_change = latest.oi - candidate.oi
                 break
 
+    is_five_min = seconds_ago >= 300.0
     return {
         "oiChange": oi_change,
         "priceChange": price_change,
         "signal": _classify(
             price_change,
             oi_change,
+            min_price_change=FIVE_MIN_MIN_PRICE_CHANGE if is_five_min else 0.0,
+            min_oi_change=FIVE_MIN_MIN_OI_CHANGE if is_five_min else 0.0,
         ),
     }
 
