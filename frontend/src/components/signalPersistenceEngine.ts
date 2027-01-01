@@ -37,7 +37,7 @@ export interface SignalPersistenceConfig {
   REQUIRED_CONFIRMATIONS: number; // default: 2 consecutive snapshots
   MAX_OPPOSING_TOLERANCE: number;  // default: 1 transient opposing snapshot
   PERSISTENCE_TIMEOUT_SECONDS: number; // default: 15.0s
-  STALE_GRACE_SECONDS: number; // default: 25.0s max data age for transient STALE hold
+  STALE_GRACE_SECONDS: number; // default: 60.0s max data age for transient STALE hold
   FAST_PATH_ENABLED?: boolean; // default: true
   FAST_PATH_REQUIRED_CONFIRMATIONS?: number; // default: 1 snapshot
   FAST_PATH_MIN_QUALITY_SCORE?: number; // default: 90
@@ -286,6 +286,8 @@ export function updateSignalPersistence(
         staleSince: null,
         opposingCount: 0,
         lastEvidenceAt: timestamp,
+        hysteresisState:
+          currentState.confirmationCount > 0 ? "CONFIRMING" : "INITIALIZING",
         isConfirmed: false,
       };
     }

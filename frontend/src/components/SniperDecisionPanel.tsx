@@ -560,37 +560,67 @@ export function SniperDecisionPanel({
           subtitle={
             !marketClosed && !decision.triggerReady
               ? (() => {
-                  const blockerText =
-                    dataFreshness && !dataFreshness.isActionable
-                      ? Number.isFinite(dataFreshness.ageSeconds)
-                        ? `${dataFreshness.status} (${dataFreshness.ageSeconds}s)`
-                        : dataFreshness.status
-                      : executionPlan &&
-                          !executionPlan.isExecutable &&
-                          executionPlan.state !== "EXECUTION_READY"
-                        ? executionPlan.structureStatus &&
-                          executionPlan.structureStatus !== "NONE"
-                          ? `${executionPlan.state} (${executionPlan.structureStatus})`
-                          : executionPlan.state
-                        : optionPlan && !optionPlan.isExecutable
-                          ? `OPT: ${optionPlan.state}`
-                          : signalPersistence && !signalPersistence.isConfirmed
-                            ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
-                            : decision.trigger &&
-                                !decision.trigger.triggerReady &&
-                                decision.trigger.reason
-                              ? decision.trigger.reason
-                              : decision.reason || "Waiting for valid setup";
-                  const blockerTitle =
-                    dataFreshness && !dataFreshness.isActionable
-                      ? dataFreshness.reason
-                      : executionPlan &&
-                          !executionPlan.isExecutable &&
-                          executionPlan.reason
+                  const isStaleData = Boolean(dataFreshness && !dataFreshness.isActionable);
+                  const isAgreementBlocked = Boolean(
+                    agreement && agreement.state !== "SNIPER_ARMED"
+                  );
+                  const isQualityBlocked = Boolean(
+                    decision.quality && decision.quality.state !== "QUALIFIED"
+                  );
+                  const isTriggerBlocked = Boolean(
+                    decision.trigger && !decision.trigger.triggerReady
+                  );
+                  const decisionReasonLower = (decision.reason || "").toLowerCase();
+                  const isEarlierDecisionBlocked =
+                    isAgreementBlocked ||
+                    isQualityBlocked ||
+                    isTriggerBlocked ||
+                    decisionReasonLower.includes("dual-vwap") ||
+                    decisionReasonLower.includes("straddle") ||
+                    decisionReasonLower.includes("15:10 ist") ||
+                    decisionReasonLower.includes("late-session cutoff") ||
+                    decisionReasonLower.includes("dangerous market") ||
+                    decisionReasonLower.includes("reversal cooldown") ||
+                    decisionReasonLower.includes("live data is not ready");
+                  const executionBlocker =
+                    executionPlan &&
+                    !executionPlan.isExecutable &&
+                    executionPlan.state !== "EXECUTION_READY"
+                      ? executionPlan.structureStatus &&
+                        executionPlan.structureStatus !== "NONE"
+                        ? `${executionPlan.state} (${executionPlan.structureStatus})`
+                        : executionPlan.state
+                      : null;
+                  const optionBlocker =
+                    optionPlan && !optionPlan.isExecutable
+                      ? `OPT: ${optionPlan.state}`
+                      : null;
+                  const blockerText = isStaleData
+                    ? Number.isFinite(dataFreshness!.ageSeconds)
+                      ? `${dataFreshness!.status} (${dataFreshness!.ageSeconds}s)`
+                      : dataFreshness!.status
+                    : isEarlierDecisionBlocked
+                      ? isTriggerBlocked && decision.trigger?.reason
+                        ? decision.trigger.reason
+                        : decision.reason || "Waiting for valid setup"
+                      : executionBlocker
+                        ? executionBlocker
+                        : signalPersistence && !signalPersistence.isConfirmed
+                          ? `PERSISTENCE (${signalPersistence.confirmationCount} snaps · ${signalPersistence.hysteresisState})`
+                          : optionBlocker
+                            ? optionBlocker
+                            : decision.reason || "Waiting for valid setup";
+                  const blockerTitle = isStaleData
+                    ? dataFreshness!.reason
+                    : isEarlierDecisionBlocked
+                      ? decision.reason || blockerText
+                      : executionBlocker && executionPlan?.reason
                         ? executionPlan.reason
-                        : optionPlan && !optionPlan.isExecutable && optionPlan.reason
-                          ? optionPlan.reason
-                          : blockerText;
+                        : signalPersistence && !signalPersistence.isConfirmed
+                          ? blockerText
+                          : optionBlocker && optionPlan?.reason
+                            ? optionPlan.reason
+                            : decision.reason || blockerText;
                   return (
                     <span
                       title={`Blocked: ${blockerTitle}`}
@@ -706,7 +736,12 @@ export function SniperDecisionPanel({
               ? "#20c997"
               : signalPersistence?.hysteresisState === "CONFIRMING"
                 ? "#74c0fc"
-                : "#adb5bd"
+                : signalPersistence?.hysteresisState === "STALE_HOLD"
+                  ? "#f59f00"
+                  : signalPersistence?.hysteresisState === "INVALIDATED" ||
+                      signalPersistence?.hysteresisState === "REVERSING"
+                    ? "#e03131"
+                    : "#adb5bd"
           }
         />
       </div>
