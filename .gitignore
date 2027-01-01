@@ -21,7 +21,7 @@ backend/env/
 backend/.env
 
 # Python cache
-_pycache_/
+__pycache__/
 *.py[cod]
 *.pyo
 
@@ -55,5 +55,7 @@ yarn-error.log*
 # =========================
 
 backend/data/oi_session_cache.json
+*.tmp
+backend/data/.*.tmp
 *.timestamp-*.mjs
 backend/cache/

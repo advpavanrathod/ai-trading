@@ -79,6 +79,8 @@ export interface SniperDecisionInput {
 
   persistenceConfirmed?: boolean;
 
+  requiredConfirmations?: number;
+
   entryCutoffBlocked?: boolean;
 }
 
@@ -144,7 +146,21 @@ export interface SniperDecisionResult {
 
   persistenceConfirmed?: boolean;
 
+  requiredConfirmations?: number;
+
   entryCutoffBlocked?: boolean;
+}
+
+function formatPersistenceRequirement(
+  requiredConfirmations?: number
+): string {
+  const req =
+    typeof requiredConfirmations === "number" &&
+    Number.isFinite(requiredConfirmations) &&
+    requiredConfirmations >= 1
+      ? Math.round(requiredConfirmations)
+      : 2;
+  return `requires ${req} consecutive ${req === 1 ? "snapshot" : "snapshots"}`;
 }
 
 function enrichFactors(
@@ -195,7 +211,7 @@ function enrichFactors(
       status: input.persistenceConfirmed ? "PASS" : "WAITING",
       reason: input.persistenceConfirmed
         ? "Directional signal persisted across consecutive snapshots."
-        : "Confirming signal persistence (requires 2 consecutive snapshots).",
+        : `Confirming signal persistence (${formatPersistenceRequirement(input.requiredConfirmations)}).`,
     });
   }
 
@@ -256,7 +272,9 @@ function formatBlockingReason(
     input?.persistenceConfirmed === false &&
     !baseLower.includes("persistence")
   ) {
-    additions.push("Signal persistence confirming (requires 2 consecutive snapshots)");
+    additions.push(
+      `Signal persistence confirming (${formatPersistenceRequirement(input.requiredConfirmations)})`
+    );
   }
 
   if (
@@ -746,7 +764,7 @@ export function calculateSniperDecision(
   if (input.persistenceConfirmed !== true) {
     return waitResult(
       direction,
-      "WAIT — confirming signal persistence (requires 2 consecutive snapshots).",
+      `WAIT — confirming signal persistence (${formatPersistenceRequirement(input.requiredConfirmations)}).`,
       factors,
       input,
       earlyMomentumSidewaysBypass

@@ -37,6 +37,7 @@ import {
 
 import {
   calculateSniperDecision,
+  isEarlyMomentumSidewaysBypass,
 } from "./components/sniperDecisionEngine";
 
 import SniperDecisionPanel from "./components/SniperDecisionPanel";
@@ -2323,6 +2324,9 @@ export default function App() {
         persistenceConfirmed:
           updatedPersistence.isConfirmed,
 
+        requiredConfirmations:
+          updatedPersistence.requiredConfirmations,
+
         entryCutoffBlocked:
           Boolean(effectiveDualVwap.entryCutoffBlocked || isPastEntryCutoff),
       }),
@@ -2691,10 +2695,12 @@ export default function App() {
     const wasReady = prevSniperReadyRef.current;
     prevSniperReadyRef.current = isSniperReadyNow;
     const wasTradeReady = prevTradeReadyRef.current;
-    prevTradeReadyRef.current = isTradeReadyNow;
 
-    if (!wasTradeReady && isTradeReadyNow) {
-      if (isMarketLive && effectiveRecommendedContract && isTradeReadyNow) {
+    if (!isTradeReadyNow) {
+      prevTradeReadyRef.current = false;
+    } else if (!wasTradeReady) {
+      if (isMarketLive && effectiveRecommendedContract) {
+        prevTradeReadyRef.current = true;
         const direction =
           sniperDecision.direction === "LONG"
             ? "BULLISH"
@@ -2712,7 +2718,6 @@ export default function App() {
           nowMs - lastPosted.tsMs < 300_000;
 
         if (!alreadyPosted) {
-          lastPostedJournalRef.current = { key: journalKey, tsMs: nowMs };
           void fetch(`${API_BASE_URL}/api/journal`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2743,6 +2748,7 @@ export default function App() {
                 );
                 return;
               }
+              lastPostedJournalRef.current = { key: journalKey, tsMs: nowMs };
               await fetchTodayJournal();
             })
             .catch((err) => {
@@ -2751,9 +2757,12 @@ export default function App() {
         } else {
           void fetchTodayJournal();
         }
-      } else {
+      } else if (!isMarketLive) {
+        prevTradeReadyRef.current = true;
         void fetchTodayJournal();
       }
+      // If isMarketLive && !effectiveRecommendedContract, keep prevTradeReadyRef.current
+      // false so logging/chime fires as soon as the contract resolves.
     }
 
     if (!wasReady && isSniperReadyNow && isMarketLive && soundEnabled) {
@@ -4262,7 +4271,15 @@ export default function App() {
         snapshotLabel={snapshotLabel}
         sniperReady={sniperDecision.triggerReady}
         marketClosed={isMarketClosedOrPost}
-        dualVwapPass={effectiveDualVwap.status === "PASS"}
+        dualVwapPass={
+          effectiveDualVwap.status === "PASS" ||
+          isEarlyMomentumSidewaysBypass({
+            dualVwap: effectiveDualVwap,
+            agreementState: sniperAgreement?.state ?? null,
+            qualityScore: sniperQuality?.score ?? null,
+            triggerReady: Boolean(sniperTrigger?.triggerReady),
+          })
+        }
         straddleBlocked={Boolean(effectiveStraddleMonitor?.isBlocked)}
         entryCutoffBlocked={Boolean(effectiveDualVwap.entryCutoffBlocked || isPastEntryCutoff)}
       />

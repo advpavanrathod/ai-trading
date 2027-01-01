@@ -65,6 +65,7 @@ export interface SignalPersistenceState {
   staleSince?: number | null;
   hysteresisState: HysteresisState;
   isConfirmed: boolean;
+  requiredConfirmations?: number;
 }
 
 export const INITIAL_PERSISTENCE_STATE: SignalPersistenceState = {
@@ -77,6 +78,7 @@ export const INITIAL_PERSISTENCE_STATE: SignalPersistenceState = {
   staleSince: null,
   hysteresisState: "INITIALIZING",
   isConfirmed: false,
+  requiredConfirmations: DEFAULT_PERSISTENCE_CONFIG.REQUIRED_CONFIRMATIONS,
 };
 
 /**
@@ -225,6 +227,7 @@ export function updateSignalPersistence(
       staleSince: null,
       hysteresisState: "INVALIDATED",
       isConfirmed: false,
+      requiredConfirmations: effectiveRequiredConfirmations,
     };
   }
 
@@ -250,6 +253,7 @@ export function updateSignalPersistence(
         staleSince,
         hysteresisState: "STALE_HOLD",
         isConfirmed: false,
+        requiredConfirmations: effectiveRequiredConfirmations,
       };
     }
 
@@ -263,6 +267,7 @@ export function updateSignalPersistence(
       staleSince: null,
       hysteresisState: "INVALIDATED",
       isConfirmed: false,
+      requiredConfirmations: effectiveRequiredConfirmations,
     };
   }
 
@@ -289,6 +294,7 @@ export function updateSignalPersistence(
         hysteresisState:
           currentState.confirmationCount > 0 ? "CONFIRMING" : "INITIALIZING",
         isConfirmed: false,
+        requiredConfirmations: effectiveRequiredConfirmations,
       };
     }
 
@@ -300,6 +306,7 @@ export function updateSignalPersistence(
       return {
         ...INITIAL_PERSISTENCE_STATE,
         lastEvidenceAt: timestamp,
+        requiredConfirmations: effectiveRequiredConfirmations,
       };
     }
 
@@ -309,6 +316,7 @@ export function updateSignalPersistence(
       staleSince: null,
       opposingCount: 0,
       isConfirmed: false,
+      requiredConfirmations: effectiveRequiredConfirmations,
     };
   }
 
@@ -325,6 +333,7 @@ export function updateSignalPersistence(
       staleSince: null,
       hysteresisState: isConfirmed ? "PERSISTING" : "CONFIRMING",
       isConfirmed,
+      requiredConfirmations: effectiveRequiredConfirmations,
     };
   }
 
@@ -341,6 +350,7 @@ export function updateSignalPersistence(
       staleSince: null,
       hysteresisState: isConfirmed ? "PERSISTING" : "CONFIRMING",
       isConfirmed,
+      requiredConfirmations: effectiveRequiredConfirmations,
     };
   }
 
@@ -353,6 +363,7 @@ export function updateSignalPersistence(
       opposingCount: currentState.opposingCount + 1,
       hysteresisState: currentState.hysteresisState,
       isConfirmed: currentState.isConfirmed,
+      requiredConfirmations: effectiveRequiredConfirmations,
     };
   }
 
@@ -368,5 +379,6 @@ export function updateSignalPersistence(
     staleSince: null,
     hysteresisState: isConfirmed ? "PERSISTING" : "REVERSING",
     isConfirmed,
+    requiredConfirmations: effectiveRequiredConfirmations,
   };
 }

@@ -1152,6 +1152,13 @@ class OiFeedEngine:
         """
         try:
             target = Path(cache_path)
+            if target.parent.exists():
+                for orphan in target.parent.glob(f".{target.name}.*.tmp"):
+                    try:
+                        orphan.unlink()
+                        logger.info("Removed orphaned session cache temp file: %s", orphan.name)
+                    except OSError as exc:
+                        logger.debug("Could not remove orphaned temp file %s: %s", orphan.name, exc)
             if not target.exists():
                 return False
 

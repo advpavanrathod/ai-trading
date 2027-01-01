@@ -162,7 +162,8 @@ function getFactorShortLabel(label: string): string {
 function getShortFactorReason(
   key: string,
   reason: string,
-  confirmationCount?: number
+  confirmationCount?: number,
+  requiredConfirmations?: number
 ): string {
   const lower = reason.toLowerCase();
   if (key === "DATA_READY" && lower.includes("market closed")) {
@@ -183,9 +184,15 @@ function getShortFactorReason(
     if (lower.includes("neutral")) return "Straddle NEUTRAL";
   }
   if (key === "SIGNAL_PERSISTENCE") {
+    const req =
+      typeof requiredConfirmations === "number" &&
+      Number.isFinite(requiredConfirmations) &&
+      requiredConfirmations >= 1
+        ? Math.round(requiredConfirmations)
+        : 2;
     return typeof confirmationCount === "number" && Number.isFinite(confirmationCount)
-      ? `Confirming ${confirmationCount}/2 snaps`
-      : "Confirming 0/2 snaps";
+      ? `Confirming ${confirmationCount}/${req} snaps`
+      : `Confirming 0/${req} snaps`;
   }
   if (key === "SESSION_CUTOFF") {
     if (lower.includes("market closed")) {
@@ -1635,7 +1642,8 @@ export function SniperDecisionPanel({
                         {getShortFactorReason(
                           factor.key,
                           displayReason,
-                          signalPersistence?.confirmationCount
+                          signalPersistence?.confirmationCount,
+                          signalPersistence?.requiredConfirmations
                         )}
                       </div>
                     )}
