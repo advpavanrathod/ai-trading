@@ -1523,7 +1523,7 @@ export function SniperDecisionPanel({
           >
             {liquidity && (
               <div>
-                <strong style={{ color: getLiquidityColor(liquidity.state) }}>
+                <strong style={{ color: liquidityColor }}>
                   Liquidity ({liquidity.state} - {liquidity.score}/100):
                 </strong>{" "}
                 <span style={{ color: "#dee2e6" }}>{liquidity.reason}</span>

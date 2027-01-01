@@ -4537,7 +4537,7 @@ export default function App() {
             atmStrike={atmStrike}
           />
 
-          <DataReadiness />
+          <DataReadiness marketClosed={isMarketClosedOrPost} />
 
           {/* SIGNAL QUALITY & SNIPER QUALIFICATION */}
           <div

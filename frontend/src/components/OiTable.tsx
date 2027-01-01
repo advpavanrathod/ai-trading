@@ -1489,6 +1489,7 @@ export function OiTable({
                 {!focusMode && (
                   <ChangeCell
                     change={row.instant}
+                    marketClosed={marketClosed}
                   />
                 )}
 
@@ -1497,6 +1498,7 @@ export function OiTable({
                 {!focusMode && (
                   <ChangeCell
                     change={row.oneMin}
+                    marketClosed={marketClosed}
                   />
                 )}
 

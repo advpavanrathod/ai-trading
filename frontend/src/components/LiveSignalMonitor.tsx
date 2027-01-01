@@ -576,6 +576,10 @@ export default function LiveSignalMonitor({
    * It only updates the freshness display.
    */
   useEffect(() => {
+    if (marketClosed) {
+      return;
+    }
+
     const timer = window.setInterval(() => {
       setClock(Date.now());
     }, 1000);
@@ -583,7 +587,7 @@ export default function LiveSignalMonitor({
     return () => {
       window.clearInterval(timer);
     };
-  }, []);
+  }, [marketClosed]);
 
   /*
    * Count actual spot changes received by React.
@@ -966,11 +970,13 @@ export default function LiveSignalMonitor({
         <Metric
           label="NIFTY Spot"
           value={formatNumber(spotPrice ?? null, 2)}
-          status="good"
+          status={marketClosed ? "neutral" : "good"}
           sub={
-            spotChange !== null
-              ? `${spotChange >= 0 ? "+" : ""}${spotChange.toFixed(2)} vs previous`
-              : "live market price"
+            marketClosed
+              ? "market closed"
+              : spotChange !== null
+                ? `${spotChange >= 0 ? "+" : ""}${spotChange.toFixed(2)} vs previous`
+                : "live market price"
           }
         />
 
@@ -997,15 +1003,19 @@ export default function LiveSignalMonitor({
         <Metric
           label="Feed Age"
           value={
-            freshnessSeconds !== null
-              ? `${freshnessSeconds.toFixed(1)}s`
-              : "—"
+            marketClosed
+              ? "PAUSED"
+              : freshnessSeconds !== null
+                ? `${freshnessSeconds.toFixed(1)}s`
+                : "—"
           }
           status={freshnessStatus}
           sub={
-            frontendTickCount > 0
-              ? `${frontendTickCount} price changes received`
-              : "waiting for ticks"
+            marketClosed
+              ? "market closed"
+              : frontendTickCount > 0
+                ? `${frontendTickCount} price changes received`
+                : "waiting for ticks"
           }
         />
       </div>
@@ -1225,11 +1235,13 @@ export default function LiveSignalMonitor({
             "—"
           }
           status={
-            oiPersistence === "HIGH"
-              ? "good"
-              : oiPersistence === "MODERATE"
-                ? "warning"
-                : "neutral"
+            marketClosed
+              ? "neutral"
+              : oiPersistence === "HIGH"
+                ? "good"
+                : oiPersistence === "MODERATE"
+                  ? "warning"
+                  : "neutral"
           }
           sub={
             oiPersistenceScore !== null
@@ -1331,27 +1343,27 @@ export default function LiveSignalMonitor({
 
           <Gate
             label="3M IMPULSE"
-            pass={threeM === direction}
+            pass={!marketClosed && threeM === direction}
           />
 
           <Gate
             label="1M EXECUTION"
-            pass={oneM === direction}
+            pass={!marketClosed && oneM === direction}
           />
 
           <Gate
             label="OI FLOW"
-            pass={oiSupportsDirection}
+            pass={!marketClosed && oiSupportsDirection}
           />
 
           <Gate
             label="RVOL"
-            pass={volumeStrong}
+            pass={!marketClosed && volumeStrong}
           />
 
           <Gate
             label="5M STRUCTURE"
-            pass={structureConfirmed}
+            pass={!marketClosed && structureConfirmed}
           />
         </div>
       </div>

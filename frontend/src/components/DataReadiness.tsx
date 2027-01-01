@@ -19,6 +19,13 @@ type DataReadinessResponse = {
 };
 
 function stateColor(state: string) {
+  if (state === "PAUSED") {
+    return {
+      background: "rgba(148, 163, 184, 0.14)",
+      color: "#94a3b8",
+    };
+  }
+
   if (state === "READY") {
     return {
       background: "#0f5132",
@@ -142,7 +149,11 @@ function TimeframeCard({
   );
 }
 
-export default function DataReadiness() {
+export default function DataReadiness({
+  marketClosed = false,
+}: {
+  marketClosed?: boolean;
+}) {
   const [data, setData] =
     useState<DataReadinessResponse | null>(null);
 
@@ -150,6 +161,10 @@ export default function DataReadiness() {
     useState<string | null>(null);
 
   useEffect(() => {
+    if (marketClosed) {
+      return;
+    }
+
     let active = true;
     let inFlight = false;
     let controller: AbortController | null = null;
@@ -207,7 +222,104 @@ export default function DataReadiness() {
       window.clearInterval(timer);
       controller?.abort();
     };
-  }, []);
+  }, [marketClosed]);
+
+  if (marketClosed) {
+    const pausedColors = stateColor("PAUSED");
+    const pausedCard: TimeframeReadiness = {
+      state: "PAUSED",
+      ready: false,
+      availableSeconds: data?.oneMinute.availableSeconds ?? 0,
+      requiredSeconds: data?.oneMinute.requiredSeconds ?? 60,
+      remainingSeconds: 0,
+      progressPercent: data?.oneMinute.progressPercent ?? 0,
+    };
+    const pausedFiveCard: TimeframeReadiness = {
+      state: "PAUSED",
+      ready: false,
+      availableSeconds: data?.fiveMinute.availableSeconds ?? 0,
+      requiredSeconds: data?.fiveMinute.requiredSeconds ?? 300,
+      remainingSeconds: 0,
+      progressPercent: data?.fiveMinute.progressPercent ?? 0,
+    };
+
+    return (
+      <div
+        style={{
+          marginBottom: 16,
+          padding: 18,
+          borderRadius: 10,
+          border: "1px solid #343a40",
+          backgroundColor: "#111315",
+          color: "#e9ecef",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 16,
+            flexWrap: "wrap",
+            marginBottom: 14,
+          }}
+        >
+          <div>
+            <div
+              style={{
+                fontSize: 12,
+                color: "#868e96",
+                marginBottom: 5,
+              }}
+            >
+              HISTORICAL DATA READINESS
+            </div>
+
+            <div
+              style={{
+                fontSize: 20,
+                fontWeight: 700,
+                color: "#94a3b8",
+              }}
+            >
+              Market closed — resumes 09:15 IST.
+            </div>
+          </div>
+
+          <span
+            style={{
+              padding: "7px 14px",
+              borderRadius: 6,
+              fontSize: 14,
+              fontWeight: 700,
+              backgroundColor: pausedColors.background,
+              color: pausedColors.color,
+            }}
+          >
+            PAUSED
+          </span>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <TimeframeCard
+            label="1-Minute Engine"
+            data={pausedCard}
+          />
+
+          <TimeframeCard
+            label="5-Minute Engine"
+            data={pausedFiveCard}
+          />
+        </div>
+      </div>
+    );
+  }
 
   if (error) {
     return (
