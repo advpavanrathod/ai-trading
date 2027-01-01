@@ -15,7 +15,7 @@ from .config import settings
 from .historical import router as historical_router
 from .market_feed import engine, read_today_trade_journal
 from .data_readiness import get_readiness_message
-from .log_redaction import install_log_redaction
+from .log_redaction import SecretRedactingFormatter, install_log_redaction
 from .websocket_manager import SEND_TIMEOUT_SECONDS, manager
 
 from .market_session import (
@@ -40,7 +40,7 @@ _log_dir = Path(__file__).resolve().parent.parent / "logs" / datetime.now(tz=IST
 _log_dir.mkdir(parents=True, exist_ok=True)
 _file_handler = logging.FileHandler(_log_dir / "app.log", encoding="utf-8")
 _file_handler.setLevel(logging.WARNING)
-_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+_file_handler.setFormatter(SecretRedactingFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
 logging.getLogger("oi_app").addHandler(_file_handler)
 install_log_redaction(
     extra_secrets=(

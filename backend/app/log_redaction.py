@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover
     logzero = None
 
 REDACTED = "[REDACTED]"
+REDACTED_MPIN = "[REDACTED_MPIN]"
 
 _HEADER_OR_FIELD_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # HTTP headers (dict repr or raw "Key: Value" form)
@@ -26,10 +27,18 @@ _HEADER_OR_FIELD_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         rf"\1{REDACTED}",
     ),
-    # JSON / Python dict credential and token fields
+    # MPIN / PIN (JSON string/int, Python dict repr, query/form params)
+    # Placed before the generic quoted-value pattern so numeric MPINs get [REDACTED_MPIN].
     (
         re.compile(
-            r"""(?i)(['"]?(?:clientcode|client_code|clientid|client_id|password|mpin|totp|api_key|apikey|jwttoken|refreshtoken|feedtoken|access_token|refresh_token|auth_token)['"]?\s*:\s*)(['"])(?:\\.|(?!\2).)*\2"""
+            r"""(?i)(['"]?\b(?:mpin|mpin_code|pin)['"]?\s*[:=]\s*['"]?)(\d{4,6})(['"]?)"""
+        ),
+        rf"\1{REDACTED_MPIN}\3",
+    ),
+    # JSON / Python dict / query-string credential and token fields
+    (
+        re.compile(
+            r"""(?i)(['"]?(?:clientcode|client_code|clientid|client_id|password|mpin|totp|api_key|apikey|jwttoken|refreshtoken|feedtoken|access_token|refresh_token|auth_token)['"]?\s*[:=]\s*)(['"])(?!\[REDACTED_MPIN\])(?:\\.|(?!\2).)*\2"""
         ),
         rf"\1\2{REDACTED}\2",
     ),
@@ -99,6 +108,28 @@ class SecretRedactingFilter(logging.Filter):
         return True
 
 
+class SecretRedactingFormatter(logging.Formatter):
+    """Formatter that runs redact_text() over the full formatted log line,
+    including record.exc_info, record.exc_text, and stack_info."""
+
+    def __init__(
+        self,
+        fmt: str | None = None,
+        datefmt: str | None = None,
+        style: str = "%",
+        base_formatter: logging.Formatter | None = None,
+    ) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt, style=style)
+        self._base_formatter = base_formatter
+
+    def format(self, record: logging.LogRecord) -> str:
+        if self._base_formatter is not None:
+            formatted = self._base_formatter.format(record)
+        else:
+            formatted = super().format(record)
+        return redact_text(formatted)
+
+
 _REDACT_FILTER = SecretRedactingFilter()
 
 
@@ -108,12 +139,15 @@ def _attach_to_logger(target: logging.Logger) -> None:
     for handler in target.handlers:
         if _REDACT_FILTER not in handler.filters:
             handler.addFilter(_REDACT_FILTER)
+        if not isinstance(handler.formatter, SecretRedactingFormatter):
+            handler.setFormatter(SecretRedactingFormatter(base_formatter=handler.formatter))
 
 
 def install_log_redaction(extra_secrets: Iterable[str | None] = ()) -> SecretRedactingFilter:
     """
-    Attach the secret-redacting filter to the root logger, logzero/SmartConnect
-    logger, all currently registered named loggers, and every attached handler.
+    Attach the secret-redacting filter and formatter to the root logger,
+    logzero/SmartConnect logger, all currently registered named loggers, and
+    every attached handler.
     Safe to call repeatedly (e.g. after SmartConnect() attaches a new logfile).
     """
     register_secrets(extra_secrets)

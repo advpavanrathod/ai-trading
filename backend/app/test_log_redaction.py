@@ -1,11 +1,18 @@
 import logging
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import logzero
 
-from .log_redaction import REDACTED, install_log_redaction
+from .log_redaction import (
+    REDACTED,
+    REDACTED_MPIN,
+    SecretRedactingFormatter,
+    install_log_redaction,
+    redact_text,
+)
 
 
 class LogRedactionTests(unittest.TestCase):
@@ -92,6 +99,76 @@ class LogRedactionTests(unittest.TestCase):
                     fake_feed,
                 ):
                     self.assertNotIn(secret, content, f"Secret leaked in {log_path.name}")
+
+    def test_formatter_redacts_exc_info_traceback_and_stack_info(self):
+        fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.FAKE_SIG_TRACE"
+        fake_mpin = "4829"
+        fake_api_key = "FAKE_TRACE_API_KEY_123"
+        fake_totp = "918273"
+
+        formatter = SecretRedactingFormatter("%(levelname)s: %(message)s")
+        try:
+            raise RuntimeError(
+                f"SmartAPI error mpin={fake_mpin} Authorization: Bearer {fake_jwt} "
+                f"api_key='{fake_api_key}' totp='{fake_totp}'"
+            )
+        except RuntimeError:
+            record = logging.LogRecord(
+                name="SmartApi.smartConnect",
+                level=logging.ERROR,
+                pathname=__file__,
+                lineno=1,
+                msg="Unhandled SmartAPI failure",
+                args=(),
+                exc_info=sys.exc_info(),
+                stack_info="Stack frame: {'MPIN': '4829', 'password': 'secret_pass'}",
+            )
+
+        output = formatter.format(record)
+        self.assertIn(REDACTED_MPIN, output)
+        self.assertIn(REDACTED, output)
+        for secret in (fake_jwt, fake_mpin, fake_api_key, fake_totp, "secret_pass"):
+            self.assertNotIn(secret, output, f"Secret leaked in traceback: {secret}")
+
+    def test_mpin_redaction_variants(self):
+        cases = [
+            ('{"mpin": "1234"}', f'{{"mpin": "{REDACTED_MPIN}"}}'),
+            ('{"mpin": 1234}', f'{{"mpin": {REDACTED_MPIN}}}'),
+            ('{"MPIN": "987654"}', f'{{"MPIN": "{REDACTED_MPIN}"}}'),
+            ("{'mpin_code': '5678'}", f"{{'mpin_code': '{REDACTED_MPIN}'}}"),
+            ("{'pin': 4321}", f"{{'pin': {REDACTED_MPIN}}}"),
+            ("mpin=1234&clientcode=ABC123", f"mpin={REDACTED_MPIN}&clientcode=ABC123"),
+            ("MPIN=654321", f"MPIN={REDACTED_MPIN}"),
+            ("mpin_code=2468", f"mpin_code={REDACTED_MPIN}"),
+            ("pin=1357", f"pin={REDACTED_MPIN}"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(redact_text(raw), expected)
+
+    def test_mpin_redaction_avoids_false_positives(self):
+        safe_inputs = [
+            "spin=100",
+            "spin=1234",
+            "mapping: 1234",
+            "opinion=123456",
+            "pinch=4321",
+            "kingpin=9876",
+        ]
+        for text in safe_inputs:
+            with self.subTest(text=text):
+                self.assertEqual(redact_text(text), text)
+
+    def test_install_attaches_secret_redacting_formatter_to_handlers(self):
+        smartapi_logger = logging.getLogger("SmartApi.smartConnect")
+        handler = logging.StreamHandler()
+        smartapi_logger.addHandler(handler)
+        try:
+            install_log_redaction()
+            self.assertIsInstance(handler.formatter, SecretRedactingFormatter)
+        finally:
+            smartapi_logger.removeHandler(handler)
+            handler.close()
 
 
 if __name__ == "__main__":
