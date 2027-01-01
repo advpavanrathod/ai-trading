@@ -26,6 +26,8 @@ export interface SniperQualityInput {
     | "AVOID"
     | "DATA_NOT_READY";
 
+  agreementHardVetoes?: string[];
+
   agreementCount: number;
 
   marketRegime:
@@ -268,8 +270,19 @@ export function calculateSniperQuality(
     };
   }
 
+  const liquidityOnlyAvoid =
+    agreementState === "AVOID" &&
+    (liquidity.state === "MEDIUM" || liquidity.state === "LOW") &&
+    !dangerousMarket &&
+    !reversalCooldown &&
+    (!input.agreementHardVetoes ||
+      (input.agreementHardVetoes.length > 0 &&
+        input.agreementHardVetoes.every(
+          (v) => v === "LIQUIDITY_MEDIUM" || v === "LIQUIDITY_LOW"
+        )));
+
   if (
-    agreementState === "AVOID" ||
+    (agreementState === "AVOID" && !liquidityOnlyAvoid) ||
     dangerousMarket ||
     reversalCooldown
   ) {

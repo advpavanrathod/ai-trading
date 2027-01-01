@@ -506,6 +506,11 @@ export function SniperDecisionPanel({
                 </span>
               );
             }
+            const legSum = QUALITY_FACTOR_ORDER.reduce(
+              (sum, key) => sum + (factorMap.get(key)?.points ?? 0),
+              0
+            );
+            const squeezeBonus = Math.round(decision.score - legSum);
             return (
               <span
                 style={{
@@ -515,10 +520,10 @@ export function SniperDecisionPanel({
                   lineHeight: 1.25,
                 }}
               >
-                {QUALITY_FACTOR_ORDER.map((key) => {
+                {`${QUALITY_FACTOR_ORDER.map((key) => {
                   const f = factorMap.get(key)!;
                   return `${QUALITY_FACTOR_SHORT_LABELS[key]} ${f.points}/${f.maxPoints}`;
-                }).join(" · ")}
+                }).join(" · ")}${squeezeBonus > 0 ? ` · +${squeezeBonus} SQZ` : ""}`}
               </span>
             );
           })()}

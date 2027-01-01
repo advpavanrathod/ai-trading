@@ -1783,6 +1783,9 @@ export default function App() {
       agreementState:
         sniperAgreement.state,
 
+      agreementHardVetoes:
+        sniperAgreement.hardVetoes,
+
       agreementCount:
         sniperAgreement.agreementCount,
 
@@ -2284,6 +2287,9 @@ export default function App() {
 
         agreement:
           sniperAgreement,
+
+        liquidity:
+          sniperLiquidity,
 
         quality:
           sniperQuality,

@@ -71,6 +71,8 @@ export interface SniperDecisionInput {
 
   agreement?: SniperAgreementResult | null;
 
+  liquidity?: LiquidityAssessment | null;
+
   dualVwapConfirmation?: DualVwapConfirmation | null;
 
   straddleMonitor?: StraddleMonitor | null;
@@ -282,7 +284,7 @@ function waitResult(
   const trigger = input?.trigger;
   const quality = input?.quality;
   const agreement = input?.agreement;
-  const liquidity = agreement?.liquidity ?? null;
+  const liquidity = agreement?.liquidity ?? input?.liquidity ?? null;
   const executionPlan = input?.executionPlan ?? null;
   const optionExecutionPlan = input?.optionExecutionPlan ?? null;
 
@@ -811,7 +813,7 @@ export function calculateSniperDecision(
     agreement: input.agreement ?? null,
     quality: input.quality ?? null,
     trigger: input.trigger ?? null,
-    liquidity: input.agreement?.liquidity ?? null,
+    liquidity: input.agreement?.liquidity ?? input.liquidity ?? null,
     executionPlan,
     optionExecutionPlan: input.optionExecutionPlan ?? null,
     dualVwapConfirmation: input.dualVwapConfirmation ?? null,
