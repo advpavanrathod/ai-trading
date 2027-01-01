@@ -66,6 +66,7 @@ TRADE_JOURNAL_COLUMNS = [
 CACHE_SAVE_INTERVAL_SECONDS = 30.0
 TRADE_JOURNAL_DEDUP_SECONDS = 300.0
 TRADE_JOURNAL_DIRECTION_COOLDOWN_SECONDS = 90.0
+_journal_lock = threading.Lock()
 CONTRACT_CACHE_WINDOW_SECONDS = 1500.0  # 25 minutes
 BACKFILL_CALL_TIMEOUT_SECONDS = 2.5
 BACKFILL_CALL_DELAY_SECONDS = 0.85
@@ -100,6 +101,62 @@ def _parse_optional_float(val: Any) -> float | None:
         return None
 
 
+def _ensure_trade_journal_schema(target: Path) -> bool:
+    """
+    Ensure an existing trade_journal.csv header matches TRADE_JOURNAL_COLUMNS.
+    If the header differs (e.g. legacy 14-column file before quality_score and
+    agreement_count were added), atomically rewrite the file with the updated
+    header while preserving existing values mapped by column name.
+    Caller must hold _journal_lock.
+    Returns True if the file was migrated.
+    """
+    if not target.exists() or target.stat().st_size == 0:
+        return False
+
+    with target.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        existing_fields = reader.fieldnames or []
+        if list(existing_fields) == TRADE_JOURNAL_COLUMNS:
+            return False
+        existing_rows = list(reader)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            writer = csv.DictWriter(tmp_file, fieldnames=TRADE_JOURNAL_COLUMNS)
+            writer.writeheader()
+            for row in existing_rows:
+                migrated_row = {col: (row.get(col) if row.get(col) is not None else "") for col in TRADE_JOURNAL_COLUMNS}
+                writer.writerow(migrated_row)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+        logger.info(
+            "Migrated %s header from %d columns to %d columns (%d rows preserved).",
+            target,
+            len(existing_fields),
+            len(TRADE_JOURNAL_COLUMNS),
+            len(existing_rows),
+        )
+        return True
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def read_today_trade_journal(
     journal_path: Path | str = TRADE_JOURNAL_PATH,
     target_date: str | None = None,
@@ -114,35 +171,36 @@ def read_today_trade_journal(
 
     entries: list[dict[str, Any]] = []
     try:
-        with target.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle)
-            for row in reader:
-                row_date = (row.get("date_ist") or "").strip()
-                ts_ist = (row.get("timestamp_ist") or "").strip()
-                if row_date != today_ist and not ts_ist.startswith(today_ist):
-                    continue
-                raw_score = _parse_optional_float(row.get("quality_score"))
-                raw_agreement = _parse_optional_float(row.get("agreement_count"))
-                entries.append(
-                    {
-                        "timestamp_ist": ts_ist,
-                        "date_ist": row_date or today_ist,
-                        "spot_price": _parse_optional_float(row.get("spot_price")),
-                        "direction": (row.get("direction") or "").strip(),
-                        "symbol": (row.get("symbol") or "").strip(),
-                        "moneyness": (row.get("moneyness") or "").strip(),
-                        "entry_price": _parse_optional_float(row.get("entry_price")),
-                        "stop_loss": _parse_optional_float(row.get("stop_loss")),
-                        "target_1": _parse_optional_float(row.get("target_1")),
-                        "target_2": _parse_optional_float(row.get("target_2")),
-                        "adx": _parse_optional_float(row.get("adx")),
-                        "rvol": _parse_optional_float(row.get("rvol")),
-                        "quality_score": raw_score,
-                        "agreement_count": int(raw_agreement) if raw_agreement is not None else None,
-                        "straddle_state": (row.get("straddle_state") or "").strip(),
-                        "key_takeaway": (row.get("key_takeaway") or "").strip(),
-                    }
-                )
+        with _journal_lock:
+            with target.open("r", encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    row_date = (row.get("date_ist") or "").strip()
+                    ts_ist = (row.get("timestamp_ist") or "").strip()
+                    if row_date != today_ist and not ts_ist.startswith(today_ist):
+                        continue
+                    raw_score = _parse_optional_float(row.get("quality_score"))
+                    raw_agreement = _parse_optional_float(row.get("agreement_count"))
+                    entries.append(
+                        {
+                            "timestamp_ist": ts_ist,
+                            "date_ist": row_date or today_ist,
+                            "spot_price": _parse_optional_float(row.get("spot_price")),
+                            "direction": (row.get("direction") or "").strip(),
+                            "symbol": (row.get("symbol") or "").strip(),
+                            "moneyness": (row.get("moneyness") or "").strip(),
+                            "entry_price": _parse_optional_float(row.get("entry_price")),
+                            "stop_loss": _parse_optional_float(row.get("stop_loss")),
+                            "target_1": _parse_optional_float(row.get("target_1")),
+                            "target_2": _parse_optional_float(row.get("target_2")),
+                            "adx": _parse_optional_float(row.get("adx")),
+                            "rvol": _parse_optional_float(row.get("rvol")),
+                            "quality_score": raw_score,
+                            "agreement_count": int(raw_agreement) if raw_agreement is not None else None,
+                            "straddle_state": (row.get("straddle_state") or "").strip(),
+                            "key_takeaway": (row.get("key_takeaway") or "").strip(),
+                        }
+                    )
     except Exception as exc:
         logger.warning("Failed to read trade journal CSV: %s", exc)
 
@@ -1308,22 +1366,81 @@ class OiFeedEngine:
             logger.warning("Failed to load OI session cache: %s", exc)
             return False
 
-    def _log_trade_journal_row(
+    def _hydrate_journal_cooldowns(
+        self,
+        journal_path: Path | str = TRADE_JOURNAL_PATH,
+        target_date: str | None = None,
+    ) -> int:
+        """
+        Hydrate in-memory journal dedup/cooldown timestamps from today's
+        trade_journal.csv so a backend restart doesn't reset the 90s/300s windows.
+        """
+        try:
+            journal = read_today_trade_journal(
+                journal_path=journal_path,
+                target_date=target_date,
+            )
+            entries = journal.get("entries") or []
+            if not entries:
+                return 0
+
+            latest_key: tuple[str, str] | None = None
+            latest_ts = 0.0
+            direction_ts: dict[str, float] = {}
+            hydrated = 0
+
+            for entry in entries:
+                ts_val = _parse_iso_ts_ist(entry.get("timestamp_ist"))
+                if ts_val <= 0.0:
+                    continue
+                direction = str(entry.get("direction") or "").strip().upper()
+                symbol = str(entry.get("symbol") or "").strip()
+                hydrated += 1
+                if ts_val >= latest_ts:
+                    latest_ts = ts_val
+                    latest_key = (symbol, direction)
+                if direction in ("BULLISH", "BEARISH"):
+                    prev_dir_ts = direction_ts.get(direction, 0.0)
+                    if ts_val >= prev_dir_ts:
+                        direction_ts[direction] = ts_val
+
+            with self._state_lock:
+                if latest_key is not None and latest_ts > self._last_logged_signal_ts:
+                    self._last_logged_signal_key = latest_key
+                    self._last_logged_signal_ts = latest_ts
+                for direction, ts_val in direction_ts.items():
+                    if ts_val > self._last_logged_direction_ts.get(direction, 0.0):
+                        self._last_logged_direction_ts[direction] = ts_val
+
+            if hydrated:
+                logger.info(
+                    "Hydrated %d trade journal cooldown entries for %s (directions=%s).",
+                    hydrated,
+                    journal.get("date"),
+                    sorted(direction_ts.keys()),
+                )
+            return hydrated
+        except Exception as exc:
+            logger.warning("Failed to hydrate trade journal cooldowns: %s", exc)
+            return 0
+
+    def _log_trade_journal_row_with_reason(
         self,
         timestamp: float,
         spot_price: float | None,
         market_signal: Any,
         option_rows: list[dict[str, Any]] | None = None,
         journal_path: Path | str = TRADE_JOURNAL_PATH,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
         """
         Append an entry to trade_journal.csv whenever SNIPER READY flips to YES
-        during live market hours.
+        during live market hours. Performs disk I/O under _journal_lock (never
+        holding _state_lock during file I/O).
         """
         try:
             rec = getattr(market_signal, "recommendedContract", None)
             if not isinstance(rec, dict):
-                return False
+                return False, None
 
             dv = getattr(market_signal, "dualVwapConfirmation", None) or {}
             raw_bias = str(getattr(market_signal, "bias", "") or "").strip().upper()
@@ -1334,21 +1451,22 @@ class OiFeedEngine:
             )
             symbol = str(rec.get("symbol", "") or "").strip()
             signal_key = (symbol, direction)
-            if (
-                self._last_logged_signal_key == signal_key
-                and 0.0 <= (timestamp - self._last_logged_signal_ts) < TRADE_JOURNAL_DEDUP_SECONDS
-            ):
-                skip_reason = (
-                    f"Skipping duplicate trade journal entry for {symbol} ({direction}) "
-                    f"within {TRADE_JOURNAL_DEDUP_SECONDS:.0f}s window."
-                )
-                self.last_journal_skip_reason = skip_reason
-                logger.debug("%s", skip_reason)
-                return False
+
+            with self._state_lock:
+                if (
+                    self._last_logged_signal_key == signal_key
+                    and 0.0 <= (timestamp - self._last_logged_signal_ts) < TRADE_JOURNAL_DEDUP_SECONDS
+                ):
+                    skip_reason = (
+                        f"Skipping duplicate trade journal entry for {symbol} ({direction}) "
+                        f"within {TRADE_JOURNAL_DEDUP_SECONDS:.0f}s window."
+                    )
+                    self.last_journal_skip_reason = skip_reason
+                    logger.debug("%s", skip_reason)
+                    return False, skip_reason
 
             target = Path(journal_path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            write_header = (not target.exists()) or target.stat().st_size == 0
 
             ist_dt = datetime.fromtimestamp(timestamp, tz=IST)
             sm = getattr(market_signal, "straddleMonitor", None) or {}
@@ -1394,17 +1512,21 @@ class OiFeedEngine:
                 "key_takeaway": takeaway_label,
             }
 
-            with target.open("a", encoding="utf-8", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=TRADE_JOURNAL_COLUMNS)
-                if write_header:
-                    writer.writeheader()
-                writer.writerow(row_data)
+            with _journal_lock:
+                _ensure_trade_journal_schema(target)
+                write_header = (not target.exists()) or target.stat().st_size == 0
+                with target.open("a", encoding="utf-8", newline="") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=TRADE_JOURNAL_COLUMNS)
+                    if write_header:
+                        writer.writeheader()
+                    writer.writerow(row_data)
 
-            self._last_logged_signal_key = signal_key
-            self._last_logged_signal_ts = float(timestamp)
-            if direction in ("BULLISH", "BEARISH"):
-                self._last_logged_direction_ts[direction] = float(timestamp)
-            self.last_journal_skip_reason = None
+            with self._state_lock:
+                self._last_logged_signal_key = signal_key
+                self._last_logged_signal_ts = float(timestamp)
+                if direction in ("BULLISH", "BEARISH"):
+                    self._last_logged_direction_ts[direction] = float(timestamp)
+                self.last_journal_skip_reason = None
 
             logger.info(
                 "Logged SNIPER READY signal to %s: %s (%s) entry=%s score=%s agreement=%s",
@@ -1415,12 +1537,29 @@ class OiFeedEngine:
                 row_data["quality_score"],
                 row_data["agreement_count"],
             )
-            return True
+            return True, None
         except Exception as exc:
             logger.warning("Failed to append trade journal entry: %s", exc)
-            return False
+            return False, None
 
-    def record_verified_journal_entry(
+    def _log_trade_journal_row(
+        self,
+        timestamp: float,
+        spot_price: float | None,
+        market_signal: Any,
+        option_rows: list[dict[str, Any]] | None = None,
+        journal_path: Path | str = TRADE_JOURNAL_PATH,
+    ) -> bool:
+        logged, _ = self._log_trade_journal_row_with_reason(
+            timestamp=timestamp,
+            spot_price=spot_price,
+            market_signal=market_signal,
+            option_rows=option_rows,
+            journal_path=journal_path,
+        )
+        return logged
+
+    def record_verified_journal_entry_with_reason(
         self,
         *,
         timestamp: float | None = None,
@@ -1440,12 +1579,13 @@ class OiFeedEngine:
         key_takeaway: str = "",
         journal_path: Path | str = TRADE_JOURNAL_PATH,
         direction_cooldown_seconds: float = TRADE_JOURNAL_DIRECTION_COOLDOWN_SECONDS,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
         """
         Log a frontend-verified TRADE_READY signal with:
           1. Same-direction cooldown (`direction_cooldown_seconds`, default 90s)
              to prevent overlapping breakout entries on adjacent strikes seconds apart.
           2. `_log_trade_journal_row` deduplication (300s per (symbol, direction)).
+        Returns `(logged, skip_reason)` without holding `_state_lock` during disk I/O.
         """
         from types import SimpleNamespace
 
@@ -1471,40 +1611,83 @@ class OiFeedEngine:
                 )
                 self.last_journal_skip_reason = skip_reason
                 logger.info("%s", skip_reason)
-                return False
+                return False, skip_reason
 
             resolved_spot = spot_price if spot_price is not None else self.current_spot
-            fake_signal = SimpleNamespace(
-                bias=norm_dir,
-                score=quality_score if quality_score is not None else 0.0,
-                agreementCount=agreement_count,
-                recommendedContract={
-                    "symbol": str(symbol or "").strip(),
-                    "moneyness": str(strike_type or "").strip(),
-                    "entry_price": entry if entry is not None else "",
-                    "stop_loss": sl if sl is not None else "",
-                    "target_1": t1 if t1 is not None else "",
-                    "target_2": t2 if t2 is not None else "",
-                    "rvol": rvol if rvol is not None else "",
-                    "key_takeaway": {"label": str(key_takeaway or "").strip()},
-                },
-                dualVwapConfirmation={
-                    "effectiveBias": norm_dir,
-                    "adx": adx,
-                },
-                straddleMonitor={
-                    "straddleState": str(straddle_state or "").strip(),
-                },
-                relativeVolume={
-                    "ratio": rvol if rvol is not None else "",
-                },
-            )
-            return self._log_trade_journal_row(
-                timestamp=ts,
-                spot_price=resolved_spot,
-                market_signal=fake_signal,
-                journal_path=journal_path,
-            )
+
+        fake_signal = SimpleNamespace(
+            bias=norm_dir,
+            score=quality_score if quality_score is not None else 0.0,
+            agreementCount=agreement_count,
+            recommendedContract={
+                "symbol": str(symbol or "").strip(),
+                "moneyness": str(strike_type or "").strip(),
+                "entry_price": entry if entry is not None else "",
+                "stop_loss": sl if sl is not None else "",
+                "target_1": t1 if t1 is not None else "",
+                "target_2": t2 if t2 is not None else "",
+                "rvol": rvol if rvol is not None else "",
+                "key_takeaway": {"label": str(key_takeaway or "").strip()},
+            },
+            dualVwapConfirmation={
+                "effectiveBias": norm_dir,
+                "adx": adx,
+            },
+            straddleMonitor={
+                "straddleState": str(straddle_state or "").strip(),
+            },
+            relativeVolume={
+                "ratio": rvol if rvol is not None else "",
+            },
+        )
+        return self._log_trade_journal_row_with_reason(
+            timestamp=ts,
+            spot_price=resolved_spot,
+            market_signal=fake_signal,
+            journal_path=journal_path,
+        )
+
+    def record_verified_journal_entry(
+        self,
+        *,
+        timestamp: float | None = None,
+        symbol: str,
+        direction: str,
+        strike_type: str = "",
+        entry: float | None = None,
+        sl: float | None = None,
+        t1: float | None = None,
+        t2: float | None = None,
+        adx: float | None = None,
+        rvol: float | None = None,
+        quality_score: float | None = None,
+        agreement_count: int | None = None,
+        spot_price: float | None = None,
+        straddle_state: str = "",
+        key_takeaway: str = "",
+        journal_path: Path | str = TRADE_JOURNAL_PATH,
+        direction_cooldown_seconds: float = TRADE_JOURNAL_DIRECTION_COOLDOWN_SECONDS,
+    ) -> bool:
+        logged, _ = self.record_verified_journal_entry_with_reason(
+            timestamp=timestamp,
+            symbol=symbol,
+            direction=direction,
+            strike_type=strike_type,
+            entry=entry,
+            sl=sl,
+            t1=t1,
+            t2=t2,
+            adx=adx,
+            rvol=rvol,
+            quality_score=quality_score,
+            agreement_count=agreement_count,
+            spot_price=spot_price,
+            straddle_state=straddle_state,
+            key_takeaway=key_takeaway,
+            journal_path=journal_path,
+            direction_cooldown_seconds=direction_cooldown_seconds,
+        )
+        return logged
 
     def _seed_straddle_from_token_history(
         self,
@@ -4090,6 +4273,7 @@ class OiFeedEngine:
     async def start(self):
 
         self._load_session_cache()
+        self._hydrate_journal_cooldowns()
 
         await self._ensure_login()
 

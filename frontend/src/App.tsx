@@ -111,6 +111,7 @@ import {
 import {
   calculateSwingStructure,
 } from "./components/swingStructureEngine";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
 import { API_BASE_URL } from "./config";
 
@@ -3065,7 +3066,7 @@ export default function App() {
   // ==========================================================
 
   return (
-
+    <ErrorBoundary name="OI Cockpit">
     <div
       style={{
         minHeight: "100vh",
@@ -3772,20 +3773,22 @@ export default function App() {
           STEP 39 & 40 — SNIPER DECISION & VOLATILITY PANEL
       ===================================================== */}
 
-      <SniperDecisionPanel
-        decision={sniperDecision}
-        priceAction={priceAction}
-        dataFreshness={dataFreshness}
-        brokerLagActive={brokerLagActive}
-        signalPersistence={updatedPersistence}
-        signalQuality={signalQuality}
-        executionPlan={sniperExecutionPlan}
-        optionPlan={sniperOptionExecutionPlan}
-        recommendedContract={effectiveRecommendedContract}
-        optionRows={rows}
-        marketClosed={isMarketClosedOrPost}
-        focusMode={focusMode}
-      />
+      <ErrorBoundary name="Sniper Decision Panel">
+        <SniperDecisionPanel
+          decision={sniperDecision}
+          priceAction={priceAction}
+          dataFreshness={dataFreshness}
+          brokerLagActive={brokerLagActive}
+          signalPersistence={updatedPersistence}
+          signalQuality={signalQuality}
+          executionPlan={sniperExecutionPlan}
+          optionPlan={sniperOptionExecutionPlan}
+          recommendedContract={effectiveRecommendedContract}
+          optionRows={rows}
+          marketClosed={isMarketClosedOrPost}
+          focusMode={focusMode}
+        />
+      </ErrorBoundary>
 
       {/* =====================================================
           PRICE ACTION CONFIRMATION
@@ -4639,6 +4642,7 @@ export default function App() {
       </div>
 
     </div>
+    </ErrorBoundary>
   );
 }
 

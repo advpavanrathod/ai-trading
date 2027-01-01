@@ -63,3 +63,5 @@ backend/data/.*.tmp
 backend/cache/
 
 backend/data/*.tmp
+backend/data/trade_journal.csv
+frontend/tsconfig.tsbuildinfo

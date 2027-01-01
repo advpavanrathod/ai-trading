@@ -1436,6 +1436,149 @@ class TestUpgrades(unittest.TestCase):
                 ["NIFTY 25250 CE", "NIFTY 25250 PE", "NIFTY 25300 CE"],
             )
 
+    def test_trade_journal_migrates_legacy_14_column_header(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime as _dt
+        from .market_feed import OiFeedEngine, TRADE_JOURNAL_COLUMNS, read_today_trade_journal
+
+        legacy_header = [
+            "timestamp_ist",
+            "date_ist",
+            "spot_price",
+            "direction",
+            "symbol",
+            "moneyness",
+            "entry_price",
+            "stop_loss",
+            "target_1",
+            "target_2",
+            "adx",
+            "rvol",
+            "straddle_state",
+            "key_takeaway",
+        ]
+        today_ist = _dt.now(tz=IST).date().isoformat()
+        now_dt = _dt.now(tz=IST).replace(microsecond=0)
+        legacy_ts = now_dt.isoformat(timespec="seconds")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "trade_journal.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(legacy_header)
+                writer.writerow([
+                    legacy_ts,
+                    today_ist,
+                    25300.0,
+                    "BULLISH",
+                    "NIFTY 25250 CE",
+                    "1-ITM",
+                    150.0,
+                    140.0,
+                    165.0,
+                    175.0,
+                    22.5,
+                    1.8,
+                    "EXPANDING",
+                    "SQUEEZE IN PROGRESS",
+                ])
+
+            feed = OiFeedEngine()
+            logged, skip_reason = feed.record_verified_journal_entry_with_reason(
+                timestamp=now_dt.timestamp() + 120.0,
+                symbol="NIFTY 25300 CE",
+                direction="BULLISH",
+                strike_type="ATM",
+                entry=135.0,
+                sl=125.0,
+                t1=150.0,
+                t2=160.0,
+                adx=25.0,
+                rvol=2.1,
+                quality_score=84.5,
+                agreement_count=7,
+                spot_price=25325.0,
+                straddle_state="EXPANDING",
+                key_takeaway="PUT SUPPORT",
+                journal_path=csv_path,
+            )
+            self.assertTrue(logged)
+            self.assertIsNone(skip_reason)
+
+            with csv_path.open("r", encoding="utf-8", newline="") as fh:
+                header = next(csv.reader(fh))
+            self.assertEqual(header, TRADE_JOURNAL_COLUMNS)
+
+            journal = read_today_trade_journal(journal_path=csv_path, target_date=today_ist)
+            self.assertEqual(journal["count"], 2)
+
+            legacy_entry, new_entry = journal["entries"]
+            self.assertIsNone(legacy_entry["quality_score"])
+            self.assertIsNone(legacy_entry["agreement_count"])
+            self.assertEqual(legacy_entry["straddle_state"], "EXPANDING")
+            self.assertEqual(legacy_entry["key_takeaway"], "SQUEEZE IN PROGRESS")
+
+            self.assertEqual(new_entry["quality_score"], 84.5)
+            self.assertEqual(new_entry["agreement_count"], 7)
+            self.assertEqual(new_entry["straddle_state"], "EXPANDING")
+            self.assertEqual(new_entry["key_takeaway"], "PUT SUPPORT")
+
+    def test_hydrate_journal_cooldowns_suppresses_post_restart_duplicate(self):
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime as _dt
+        from .market_feed import OiFeedEngine, read_today_trade_journal
+
+        base_dt = _dt.now(tz=IST).replace(microsecond=0)
+        base_ts = base_dt.timestamp()
+        today_ist = base_dt.date().isoformat()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "trade_journal.csv"
+
+            # Before restart: log initial BULLISH entry
+            feed_before = OiFeedEngine()
+            self.assertTrue(
+                feed_before.record_verified_journal_entry(
+                    timestamp=base_ts,
+                    symbol="NIFTY 25250 CE",
+                    direction="BULLISH",
+                    entry=150.0,
+                    quality_score=85.0,
+                    agreement_count=7,
+                    journal_path=csv_path,
+                    direction_cooldown_seconds=90.0,
+                )
+            )
+
+            # Simulate restart with a brand new engine instance
+            feed_after = OiFeedEngine()
+            hydrated = feed_after._hydrate_journal_cooldowns(
+                journal_path=csv_path,
+                target_date=today_ist,
+            )
+            self.assertEqual(hydrated, 1)
+
+            # Same-direction adjacent strike 20s later must be suppressed
+            logged, skip_reason = feed_after.record_verified_journal_entry_with_reason(
+                timestamp=base_ts + 20.0,
+                symbol="NIFTY 25300 CE",
+                direction="BULLISH",
+                entry=120.0,
+                quality_score=88.0,
+                agreement_count=8,
+                journal_path=csv_path,
+                direction_cooldown_seconds=90.0,
+            )
+            self.assertFalse(logged)
+            self.assertIsNotNone(skip_reason)
+            self.assertIn("cooldown", skip_reason.lower())
+
+            journal = read_today_trade_journal(journal_path=csv_path, target_date=today_ist)
+            self.assertEqual(journal["count"], 1)
+
     def test_orb_status_and_pre_breakout_coil(self):
         from datetime import datetime as _dt
 

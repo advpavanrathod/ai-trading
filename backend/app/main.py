@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import threading
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -324,8 +324,8 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
     Append a frontend-verified TRADE_READY signal to trade_journal.csv
     using the engine's 300s (symbol, direction) deduplication.
     """
-    logged = await asyncio.to_thread(
-        engine.record_verified_journal_entry,
+    logged, skip_reason = await asyncio.to_thread(
+        engine.record_verified_journal_entry_with_reason,
         timestamp=payload.timestamp,
         symbol=payload.symbol,
         direction=payload.direction,
@@ -342,8 +342,8 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
         straddle_state=payload.straddle_state,
         key_takeaway=payload.key_takeaway,
     )
-    if not logged and engine.last_journal_skip_reason:
-        return {"status": "ok", "logged": False, "reason": engine.last_journal_skip_reason}
+    if not logged and skip_reason:
+        return {"status": "ok", "logged": False, "reason": skip_reason}
     return {"status": "ok", "logged": logged}
 
 
@@ -353,6 +353,7 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
 
 _signal_log_lock = threading.Lock()
 _LOGS_ROOT = Path(__file__).resolve().parent.parent / "logs"
+MAX_SIGNAL_LOG_BYTES = 128 * 1024  # 128 KiB per event
 
 
 class SignalDecisionLogRequest(BaseModel):
@@ -390,7 +391,14 @@ async def append_signal_log(payload: SignalDecisionLogRequest):
     Append a single frontend signal-decision event to
     backend/logs/<YYYY-MM-DD>/signal_decisions.jsonl.
     """
-    await asyncio.to_thread(_append_signal_decision_jsonl, payload.model_dump())
+    record = payload.model_dump()
+    encoded_size = len(json.dumps(record, separators=(",", ":")).encode("utf-8"))
+    if encoded_size > MAX_SIGNAL_LOG_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Signal log payload too large ({encoded_size} bytes > {MAX_SIGNAL_LOG_BYTES} bytes).",
+        )
+    await asyncio.to_thread(_append_signal_decision_jsonl, record)
     return {"status": "ok"}
 
 

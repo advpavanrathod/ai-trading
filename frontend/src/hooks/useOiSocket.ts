@@ -38,10 +38,21 @@ function wsDebugWarn(...args: unknown[]) {
   }
 }
 
-const RECONNECT_DELAY_MS = 2000;
+const RECONNECT_BASE_DELAY_MS = 2000;
+const RECONNECT_MAX_DELAY_MS = 15_000;
+const RECONNECT_JITTER_MS = 500;
 const WS_IDLE_CHECK_INTERVAL_MS = 10_000;
 const WS_IDLE_TIMEOUT_MS = 45_000;
 const MAX_PRICE_HISTORY = 1200;
+
+function computeNextReconnectDelay(attempt: number): number {
+  const expDelay = Math.min(
+    RECONNECT_MAX_DELAY_MS,
+    RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt)
+  );
+  const jitter = Math.floor(Math.random() * RECONNECT_JITTER_MS);
+  return Math.min(RECONNECT_MAX_DELAY_MS + RECONNECT_JITTER_MS, expDelay + jitter);
+}
 
 /**
  * Runtime-safe numeric validation.
@@ -247,6 +258,9 @@ export function useOiSocket(isMarketLive = false) {
   const reconnectTimerRef =
     useRef<number | null>(null);
 
+  const reconnectAttemptRef =
+    useRef(0);
+
   const cancelledRef =
     useRef(false);
 
@@ -348,6 +362,7 @@ export function useOiSocket(isMarketLive = false) {
         }
 
         setStatus("open");
+        reconnectAttemptRef.current = 0;
         lastReceivedAtMsRef.current = Date.now();
         lastHistorySignatureRef.current = "";
 
@@ -908,6 +923,10 @@ export function useOiSocket(isMarketLive = false) {
           reconnectTimerRef.current ===
           null
         ) {
+          const delayMs = computeNextReconnectDelay(
+            reconnectAttemptRef.current
+          );
+          reconnectAttemptRef.current += 1;
           reconnectTimerRef.current =
             window.setTimeout(
               () => {
@@ -916,7 +935,7 @@ export function useOiSocket(isMarketLive = false) {
 
                 connect();
               },
-              RECONNECT_DELAY_MS
+              delayMs
             );
         }
       };

@@ -153,10 +153,14 @@ class Settings:
     # ---------------------------------------------------------
     # Frontend CORS
     # ---------------------------------------------------------
-    CORS_ORIGINS = os.getenv(
-        "CORS_ORIGINS",
-        "http://localhost:5173",
-    ).split(",")
+    CORS_ORIGINS = [
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:5173",
+        ).split(",")
+        if origin.strip()
+    ]
 
     # ---------------------------------------------------------
     # Signal Engine Weights
