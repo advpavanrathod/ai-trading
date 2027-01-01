@@ -1048,7 +1048,7 @@ export function OiTable({
         className="tabular-nums oi-table"
         style={{
           width: "100%",
-          minWidth: focusMode ? 630 : 1200,
+          minWidth: focusMode ? 560 : 1200,
           borderCollapse: "collapse",
           color: "#e9ecef",
           fontSize: 12,

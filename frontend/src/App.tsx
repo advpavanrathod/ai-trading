@@ -351,7 +351,16 @@ export default function App() {
   // COCKPIT ERGONOMICS (FOCUS MODE & AUDIO CHIME)
   // ==========================================================
 
-  const [focusMode, setFocusMode] = useState<boolean>(true);
+  const [focusMode, setFocusMode] = useState<boolean>(() => {
+    try {
+      const stored = window.localStorage.getItem("oi_focus_mode");
+      if (stored === "false") return false;
+      if (stored === "true") return true;
+    } catch {
+      // Ignore storage access errors
+    }
+    return true;
+  });
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     try {
       const stored = window.localStorage.getItem("oi_sound_enabled");
@@ -3630,6 +3639,11 @@ export default function App() {
                 onClick={() => {
                   unlockAudioContext();
                   setFocusMode(true);
+                  try {
+                    window.localStorage.setItem("oi_focus_mode", "true");
+                  } catch {
+                    // Ignore storage access errors
+                  }
                 }}
                 style={{
                   padding: "3px 7px",
@@ -3652,6 +3666,11 @@ export default function App() {
                 onClick={() => {
                   unlockAudioContext();
                   setFocusMode(false);
+                  try {
+                    window.localStorage.setItem("oi_focus_mode", "false");
+                  } catch {
+                    // Ignore storage access errors
+                  }
                 }}
                 style={{
                   padding: "3px 7px",
@@ -4508,6 +4527,10 @@ export default function App() {
         recommendedContract={effectiveRecommendedContract}
       />
 
+        </div>
+
+      </div>
+
       {/* =====================================================
           DIAGNOSTICS MODE ONLY: SECONDARY DIAGNOSTIC PANELS
       ===================================================== */}
@@ -4775,10 +4798,6 @@ export default function App() {
           </div>
         </div>
       )}
-
-        </div>
-
-      </div>
 
       </div>
 
