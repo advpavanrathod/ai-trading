@@ -438,4 +438,31 @@ describe("sniperAgreementEngine", () => {
     });
     expect(failedRetestSideways.legs.find((l) => l.key === "BREAKOUT_RETEST")?.status).toBe("FAIL");
   });
+
+  it("applies squeezeBonus consistently and clamps score to [0, 100]", () => {
+    const withoutBonus = calculateSniperAgreement({
+      ...baseInput(),
+      breakoutRetest: "NONE",
+      breakoutRetestConfirmed: false,
+      volumeRatio: 1.1,
+      volumeConfirmed: true,
+    });
+
+    const withBonus = calculateSniperAgreement({
+      ...baseInput(),
+      breakoutRetest: "NONE",
+      breakoutRetestConfirmed: false,
+      volumeRatio: 1.1,
+      volumeConfirmed: true,
+      squeezeBonus: 10,
+    });
+
+    expect(withBonus.score).toBe(Math.min(100, withoutBonus.score + 10));
+
+    const clamped = calculateSniperAgreement({
+      ...baseInput(),
+      squeezeBonus: 25,
+    });
+    expect(clamped.score).toBe(100);
+  });
 });

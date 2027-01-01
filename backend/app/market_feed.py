@@ -58,11 +58,14 @@ TRADE_JOURNAL_COLUMNS = [
     "target_2",
     "adx",
     "rvol",
+    "quality_score",
+    "agreement_count",
     "straddle_state",
     "key_takeaway",
 ]
 CACHE_SAVE_INTERVAL_SECONDS = 30.0
 TRADE_JOURNAL_DEDUP_SECONDS = 300.0
+TRADE_JOURNAL_DIRECTION_COOLDOWN_SECONDS = 90.0
 CONTRACT_CACHE_WINDOW_SECONDS = 1500.0  # 25 minutes
 BACKFILL_CALL_TIMEOUT_SECONDS = 2.5
 BACKFILL_CALL_DELAY_SECONDS = 0.85
@@ -118,6 +121,8 @@ def read_today_trade_journal(
                 ts_ist = (row.get("timestamp_ist") or "").strip()
                 if row_date != today_ist and not ts_ist.startswith(today_ist):
                     continue
+                raw_score = _parse_optional_float(row.get("quality_score"))
+                raw_agreement = _parse_optional_float(row.get("agreement_count"))
                 entries.append(
                     {
                         "timestamp_ist": ts_ist,
@@ -132,6 +137,8 @@ def read_today_trade_journal(
                         "target_2": _parse_optional_float(row.get("target_2")),
                         "adx": _parse_optional_float(row.get("adx")),
                         "rvol": _parse_optional_float(row.get("rvol")),
+                        "quality_score": raw_score,
+                        "agreement_count": int(raw_agreement) if raw_agreement is not None else None,
                         "straddle_state": (row.get("straddle_state") or "").strip(),
                         "key_takeaway": (row.get("key_takeaway") or "").strip(),
                     }
@@ -590,6 +597,8 @@ class OiFeedEngine:
         self._prev_sniper_ready: bool = False  # retained for test_snapshot_journal_requires_score_at_least_75
         self._last_logged_signal_key: tuple[str, str] | None = None
         self._last_logged_signal_ts: float = 0.0
+        self._last_logged_direction_ts: dict[str, float] = {}
+        self.last_journal_skip_reason: str | None = None
 
         # ----------------------------------------------------
         # LOGIN
@@ -1329,12 +1338,12 @@ class OiFeedEngine:
                 self._last_logged_signal_key == signal_key
                 and 0.0 <= (timestamp - self._last_logged_signal_ts) < TRADE_JOURNAL_DEDUP_SECONDS
             ):
-                logger.debug(
-                    "Skipping duplicate trade journal entry for %s (%s) within %.0fs window.",
-                    symbol,
-                    direction,
-                    TRADE_JOURNAL_DEDUP_SECONDS,
+                skip_reason = (
+                    f"Skipping duplicate trade journal entry for {symbol} ({direction}) "
+                    f"within {TRADE_JOURNAL_DEDUP_SECONDS:.0f}s window."
                 )
+                self.last_journal_skip_reason = skip_reason
+                logger.debug("%s", skip_reason)
                 return False
 
             target = Path(journal_path)
@@ -1363,6 +1372,9 @@ class OiFeedEngine:
                 else ""
             )
 
+            raw_quality_score = _parse_optional_float(getattr(market_signal, "score", None))
+            raw_agreement_count = _parse_optional_float(getattr(market_signal, "agreementCount", None))
+
             row_data = {
                 "timestamp_ist": ist_dt.isoformat(timespec="seconds"),
                 "date_ist": ist_dt.date().isoformat(),
@@ -1376,6 +1388,8 @@ class OiFeedEngine:
                 "target_2": rec.get("target_2", ""),
                 "adx": dv.get("adx") if dv.get("adx") is not None else "",
                 "rvol": rec.get("rvol") if rec.get("rvol") is not None else rv.get("ratio", ""),
+                "quality_score": round(raw_quality_score, 2) if raw_quality_score is not None else "",
+                "agreement_count": int(raw_agreement_count) if raw_agreement_count is not None else "",
                 "straddle_state": sm.get("straddleState", ""),
                 "key_takeaway": takeaway_label,
             }
@@ -1388,13 +1402,18 @@ class OiFeedEngine:
 
             self._last_logged_signal_key = signal_key
             self._last_logged_signal_ts = float(timestamp)
+            if direction in ("BULLISH", "BEARISH"):
+                self._last_logged_direction_ts[direction] = float(timestamp)
+            self.last_journal_skip_reason = None
 
             logger.info(
-                "Logged SNIPER READY signal to %s: %s (%s) entry=%s",
+                "Logged SNIPER READY signal to %s: %s (%s) entry=%s score=%s agreement=%s",
                 target,
                 row_data["symbol"],
                 row_data["direction"],
                 row_data["entry_price"],
+                row_data["quality_score"],
+                row_data["agreement_count"],
             )
             return True
         except Exception as exc:
@@ -1420,21 +1439,40 @@ class OiFeedEngine:
         straddle_state: str = "",
         key_takeaway: str = "",
         journal_path: Path | str = TRADE_JOURNAL_PATH,
+        direction_cooldown_seconds: float = TRADE_JOURNAL_DIRECTION_COOLDOWN_SECONDS,
     ) -> bool:
         """
-        Log a frontend-verified TRADE_READY signal using the existing
-        _log_trade_journal_row deduplication (300s per (symbol, direction)).
+        Log a frontend-verified TRADE_READY signal with:
+          1. Same-direction cooldown (`direction_cooldown_seconds`, default 90s)
+             to prevent overlapping breakout entries on adjacent strikes seconds apart.
+          2. `_log_trade_journal_row` deduplication (300s per (symbol, direction)).
         """
         from types import SimpleNamespace
 
         ts = float(timestamp) if timestamp is not None and math.isfinite(timestamp) else time.time()
         norm_dir = str(direction or "").strip().upper()
-        if norm_dir == "LONG":
+        if norm_dir in ("LONG", "CE"):
             norm_dir = "BULLISH"
-        elif norm_dir == "SHORT":
+        elif norm_dir in ("SHORT", "PE"):
             norm_dir = "BEARISH"
 
         with self._state_lock:
+            last_dir_ts = self._last_logged_direction_ts.get(norm_dir)
+            if (
+                norm_dir in ("BULLISH", "BEARISH")
+                and last_dir_ts is not None
+                and 0.0 <= (ts - last_dir_ts) < direction_cooldown_seconds
+            ):
+                elapsed = ts - last_dir_ts
+                skip_reason = (
+                    f"Same-direction cooldown active for {norm_dir} "
+                    f"({elapsed:.1f}s < {direction_cooldown_seconds:.0f}s window); "
+                    f"suppressed {str(symbol or '').strip()}."
+                )
+                self.last_journal_skip_reason = skip_reason
+                logger.info("%s", skip_reason)
+                return False
+
             resolved_spot = spot_price if spot_price is not None else self.current_spot
             fake_signal = SimpleNamespace(
                 bias=norm_dir,

@@ -195,6 +195,8 @@ export interface TradeJournalEntry {
   target_2: number | null;
   adx: number | null;
   rvol: number | null;
+  quality_score?: number | null;
+  agreement_count?: number | null;
   straddle_state: string;
   key_takeaway: string;
 }

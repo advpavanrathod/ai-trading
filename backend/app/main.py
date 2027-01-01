@@ -342,6 +342,8 @@ async def create_trade_journal_entry(payload: TradeJournalCreateRequest):
         straddle_state=payload.straddle_state,
         key_takeaway=payload.key_takeaway,
     )
+    if not logged and engine.last_journal_skip_reason:
+        return {"status": "ok", "logged": False, "reason": engine.last_journal_skip_reason}
     return {"status": "ok", "logged": logged}
 
 

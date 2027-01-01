@@ -1696,6 +1696,7 @@ export default function App() {
             dataReady:
               sniperDataReady,
 
+            // TODO: Wire to real market-safety signal or remove hard-coded disabled flag
             dangerousMarket:
               false,
 
@@ -1703,8 +1704,12 @@ export default function App() {
               priceAction.cooldownRemainingSeconds >
               0,
 
+            // TODO: Wire to explicit upstream veto or remove hard-coded disabled flag
             existingEngineVeto:
               false,
+
+            squeezeBonus:
+              effectiveDualVwap.squeezeBonus ?? 0,
           }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [engineEpoch]
@@ -1862,6 +1867,7 @@ export default function App() {
       dataReady:
         sniperDataReady,
 
+      // TODO: Wire to real market-safety signal or remove hard-coded disabled flag
       dangerousMarket:
         false,
 
@@ -3626,6 +3632,7 @@ export default function App() {
                     <th style={{ padding: "6px 8px" }}>T1</th>
                     <th style={{ padding: "6px 8px" }}>ADX</th>
                     <th style={{ padding: "6px 8px" }}>RVOL</th>
+                    <th style={{ padding: "6px 8px" }}>Score</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -3677,6 +3684,15 @@ export default function App() {
                           </td>
                           <td style={{ padding: "6px 8px" }}>
                             {entry.rvol !== null ? `${entry.rvol.toFixed(2)}x` : "—"}
+                          </td>
+                          <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>
+                            {entry.quality_score != null
+                              ? `${entry.quality_score.toFixed(0)}${
+                                  entry.agreement_count != null
+                                    ? ` (${entry.agreement_count}/8)`
+                                    : ""
+                                }`
+                              : "—"}
                           </td>
                         </tr>
                       );

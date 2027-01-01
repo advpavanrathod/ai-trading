@@ -1726,10 +1726,10 @@ def evaluate_dual_vwap_confirmation(
     """
     Upgrade 3: Dual-VWAP confirmation gating SNIPER READY.
     Requires BOTH:
-      1. Spot confirmation: 20 EMA sloped in trade direction, ADX > 20, regime != SIDEWAYS
-         (or confirmed 5M + 15M TRENDING alignment while 20 EMA / ADX warms up).
+      1. Spot confirmation: 20 EMA sloped in trade direction, ADX > config.SPOT_ADX_MIN (18.0),
+         regime != SIDEWAYS (or confirmed 5M + 15M TRENDING alignment while 20 EMA / ADX warms up).
       2. Option confirmation: Recommended contract (or ATM/1-ITM fallback) has
-         LTP > 10M VWAP (Above) AND RVOL >= 1.2x.
+         LTP > 10M VWAP (Above) AND RVOL >= config.OPTION_MIN_RVOL_RATIO (1.0x).
     """
     spot_eval = _spot_eval if _spot_eval is not None else _evaluate_spot_vwap_leg(
         spot_history=spot_history,

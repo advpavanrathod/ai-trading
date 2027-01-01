@@ -146,6 +146,12 @@ export interface SniperAgreementInput {
    */
   existingEngineVeto?: boolean;
   existingEngineVetoReason?: string;
+
+  /**
+   * Optional writer-squeeze bonus synced with sniperQualityEngine
+   * so both engines evaluate the 75-point threshold consistently.
+   */
+  squeezeBonus?: number;
 }
 
 export interface SniperAgreementResult {
@@ -950,12 +956,25 @@ export function calculateSniperAgreement(
    * --------------------------------------------------------
    * SCORE
    * --------------------------------------------------------
+   * Apply optional squeezeBonus (clamped to [0, 100]) to stay
+   * aligned with calculateSniperQuality() around the 75 threshold.
    */
-  const score = Math.round(
+  const squeezeBonus =
+    typeof input.squeezeBonus === "number" &&
+    Number.isFinite(input.squeezeBonus) &&
+    input.squeezeBonus > 0
+      ? input.squeezeBonus
+      : 0;
+
+  const baseScore = Math.round(
     legs.reduce(
       (sum, leg) => sum + leg.points,
       0
     )
+  );
+  const score = Math.max(
+    0,
+    Math.min(100, baseScore + squeezeBonus)
   );
 
   /**

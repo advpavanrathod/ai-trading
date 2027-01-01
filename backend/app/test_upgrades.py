@@ -1299,6 +1299,143 @@ class TestUpgrades(unittest.TestCase):
             journal = read_today_trade_journal(journal_path=csv_path, target_date=base_dt.date().isoformat())
             self.assertEqual(journal["count"], 4)
 
+    def test_trade_journal_persists_quality_score_and_agreement_count(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime as _dt
+        from app.market_feed import read_today_trade_journal, TRADE_JOURNAL_COLUMNS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            csv_path = Path(tmp_dir) / "trade_journal.csv"
+            feed = OiFeedEngine()
+            ts = _dt.now(tz=IST).replace(hour=12, minute=20, second=56, microsecond=0).timestamp()
+
+            self.assertIn("quality_score", TRADE_JOURNAL_COLUMNS)
+            self.assertIn("agreement_count", TRADE_JOURNAL_COLUMNS)
+
+            logged = feed.record_verified_journal_entry(
+                timestamp=ts,
+                symbol="NIFTY 25250 CE",
+                direction="LONG",
+                strike_type="1-ITM",
+                entry=140.0,
+                sl=125.0,
+                t1=165.0,
+                t2=185.0,
+                adx=22.5,
+                rvol=1.4,
+                quality_score=87.5,
+                agreement_count=7,
+                spot_price=25280.0,
+                straddle_state="EXPANDING",
+                key_takeaway="SQUEEZE IN PROGRESS",
+                journal_path=csv_path,
+            )
+            self.assertTrue(logged)
+
+            with csv_path.open("r", encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["quality_score"], "87.5")
+            self.assertEqual(rows[0]["agreement_count"], "7")
+
+            journal = read_today_trade_journal(journal_path=csv_path)
+            self.assertEqual(journal["count"], 1)
+            self.assertEqual(journal["entries"][0]["quality_score"], 87.5)
+            self.assertEqual(journal["entries"][0]["agreement_count"], 7)
+
+            # Backward compatibility: legacy CSV without quality_score/agreement_count
+            legacy_csv = Path(tmp_dir) / "legacy_journal.csv"
+            today_str = _dt.now(tz=IST).date().isoformat()
+            legacy_csv.write_text(
+                "timestamp_ist,date_ist,spot_price,direction,symbol,moneyness,entry_price,stop_loss,target_1,target_2,adx,rvol,straddle_state,key_takeaway\n"
+                f"{today_str}T10:00:00+05:30,{today_str},25100.0,BULLISH,NIFTY 25100 CE,ATM,120.0,105.0,145.0,165.0,20.0,1.2,NEUTRAL,\n",
+                encoding="utf-8",
+            )
+            legacy_journal = read_today_trade_journal(journal_path=legacy_csv, target_date=today_str)
+            self.assertEqual(legacy_journal["count"], 1)
+            self.assertIsNone(legacy_journal["entries"][0]["quality_score"])
+            self.assertIsNone(legacy_journal["entries"][0]["agreement_count"])
+
+    def test_record_verified_journal_entry_same_direction_cooldown(self):
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime as _dt
+        from app.market_feed import read_today_trade_journal
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            csv_path = Path(tmp_dir) / "trade_journal.csv"
+            feed = OiFeedEngine()
+            base_ts = _dt.now(tz=IST).replace(hour=12, minute=20, second=56, microsecond=0).timestamp()
+
+            # 1. First CE entry logs
+            self.assertTrue(
+                feed.record_verified_journal_entry(
+                    timestamp=base_ts,
+                    symbol="NIFTY 25250 CE",
+                    direction="LONG",
+                    entry=140.0,
+                    quality_score=85.0,
+                    agreement_count=7,
+                    journal_path=csv_path,
+                    direction_cooldown_seconds=90.0,
+                )
+            )
+            self.assertIsNone(feed.last_journal_skip_reason)
+
+            # 2. Adjacent strike same-direction CE 7s later is suppressed with a clear reason
+            self.assertFalse(
+                feed.record_verified_journal_entry(
+                    timestamp=base_ts + 7.0,
+                    symbol="NIFTY 25300 CE",
+                    direction="CE",
+                    entry=118.0,
+                    quality_score=86.0,
+                    agreement_count=7,
+                    journal_path=csv_path,
+                    direction_cooldown_seconds=90.0,
+                )
+            )
+            self.assertIsNotNone(feed.last_journal_skip_reason)
+            self.assertIn("cooldown", feed.last_journal_skip_reason.lower())
+            self.assertIn("BULLISH", feed.last_journal_skip_reason)
+
+            # 3. Opposite-direction PE within the window IS allowed
+            self.assertTrue(
+                feed.record_verified_journal_entry(
+                    timestamp=base_ts + 15.0,
+                    symbol="NIFTY 25250 PE",
+                    direction="SHORT",
+                    entry=130.0,
+                    quality_score=88.0,
+                    agreement_count=8,
+                    journal_path=csv_path,
+                    direction_cooldown_seconds=90.0,
+                )
+            )
+
+            # 4. Same-direction CE AFTER the 90s cooldown window IS allowed
+            self.assertTrue(
+                feed.record_verified_journal_entry(
+                    timestamp=base_ts + 95.0,
+                    symbol="NIFTY 25300 CE",
+                    direction="LONG",
+                    entry=122.0,
+                    quality_score=86.0,
+                    agreement_count=7,
+                    journal_path=csv_path,
+                    direction_cooldown_seconds=90.0,
+                )
+            )
+
+            journal = read_today_trade_journal(journal_path=csv_path)
+            self.assertEqual(journal["count"], 3)
+            self.assertEqual(
+                [e["symbol"] for e in journal["entries"]],
+                ["NIFTY 25250 CE", "NIFTY 25250 PE", "NIFTY 25300 CE"],
+            )
+
     def test_orb_status_and_pre_breakout_coil(self):
         from datetime import datetime as _dt
 
