@@ -296,26 +296,9 @@ export default function App() {
     status,
   } = useOiSocket(Boolean(marketSession?.isLive));
 
-  // Advance engine recalculation epoch on full snapshot updates
-  // or at most once every 500ms so 40ms `tick` frames only update
-  // Spot price & Option Chain LTP cells without re-running heavy engines.
-  const engineEpochRef = useRef<{ seq: number; tsMs: number; epoch: number }>({
-    seq: -1,
-    tsMs: 0,
-    epoch: 0,
-  });
-  const engineNowMs = Date.now();
-  if (
-    snapshotSeq !== engineEpochRef.current.seq ||
-    engineNowMs - engineEpochRef.current.tsMs >= 500
-  ) {
-    engineEpochRef.current = {
-      seq: snapshotSeq,
-      tsMs: engineNowMs,
-      epoch: engineEpochRef.current.epoch + 1,
-    };
-  }
-  const engineEpoch = engineEpochRef.current.epoch;
+  // Note: engineEpoch render-time ref mutation removed for React StrictMode
+  // and concurrent-rendering safety. Downstream engine memos now declare
+  // explicit dependency arrays instead of relying on an impure epoch counter.
   useEffect(() => {
     debugLog(
       "========== [APP] HISTORY PROP ==========",
@@ -1144,8 +1127,7 @@ export default function App() {
         marketClosed:
           isMarketClosedOrPost,
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [overall.bias, spotPrice, priceHistory, isMarketClosedOrPost]
   );
   // ==========================================================
   // STEP 36 — MULTI-TIMEFRAME PRICE ACTION DIAGNOSTIC
@@ -1263,22 +1245,26 @@ export default function App() {
   // STEP 37 — SIGNAL QUALITY & SNIPER ENTRY QUALIFICATION
   // ==========================================================
 
-  const effectiveDualVwap: DualVwapConfirmation = dualVwapConfirmation ?? {
-    status: "WAITING",
-    spotConfirmed: false,
-    optionConfirmed: false,
-    spotReason: "Waiting for Spot 20 EMA, ADX > 18, and trending regime.",
-    optionReason: "Waiting for candidate option LTP > 10M VWAP and RVOL >= 1.2x.",
-    missingLeg: "BOTH",
-    reason: "Waiting for Spot and Option 10M VWAP confirmation.",
-    ema20: null,
-    ema20Slope: null,
-    adx: null,
-    regime: priceAction.marketRegime,
-    candidateContract: null,
-    candidateVwapStatus: "Warming",
-    candidateVolumeRatio: null,
-  };
+  const effectiveDualVwap: DualVwapConfirmation = useMemo(
+    () =>
+      dualVwapConfirmation ?? {
+        status: "WAITING",
+        spotConfirmed: false,
+        optionConfirmed: false,
+        spotReason: "Waiting for Spot 20 EMA, ADX > 18, and trending regime.",
+        optionReason: "Waiting for candidate option LTP > 10M VWAP and RVOL >= 1.2x.",
+        missingLeg: "BOTH",
+        reason: "Waiting for Spot and Option 10M VWAP confirmation.",
+        ema20: null,
+        ema20Slope: null,
+        adx: null,
+        regime: priceAction.marketRegime,
+        candidateContract: null,
+        candidateVwapStatus: "Warming",
+        candidateVolumeRatio: null,
+      },
+    [dualVwapConfirmation, priceAction.marketRegime]
+  );
 
   const effectiveStraddleMonitor: StraddleMonitor | null = straddleMonitor ?? null;
 
@@ -1303,8 +1289,20 @@ export default function App() {
         dualVwapConfirmation: effectiveDualVwap,
         straddleMonitor: effectiveStraddleMonitor,
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [
+      overall.bias,
+      overall.confidence,
+      overall.marketState,
+      overall.activeContracts,
+      priceAction,
+      fourLeg,
+      fourLegTransition,
+      marketSession,
+      rows,
+      atmStrike,
+      effectiveDualVwap,
+      effectiveStraddleMonitor,
+    ]
   );
 
   debugLog("========== SIGNAL QUALITY DIAGNOSTIC ==========");
@@ -1506,13 +1504,26 @@ export default function App() {
   const liveRvolLevel =
     marketSignal?.relativeVolume?.level ?? null;
 
-  const liveImpulse3m = {
-    direction: (marketSignal?.impulse3m?.direction ?? priceAction.threeMinDirection ?? "NEUTRAL") as "BULLISH" | "BEARISH" | "NEUTRAL",
-    change: marketSignal?.impulse3m?.change ?? priceAction.threeMinChange ?? null,
-    percent: marketSignal?.impulse3m?.percent ?? priceAction.threeMinPercent ?? null,
-    strength: marketSignal?.impulse3m?.strength ?? (priceAction.threeMinDirection !== "NEUTRAL" ? "NORMAL" : "NONE"),
-    isReady: marketSignal?.impulse3m?.isReady ?? (priceHistory.length >= 4),
-  };
+  const liveImpulse3m = useMemo(
+    () => ({
+      direction: (marketSignal?.impulse3m?.direction ?? priceAction.threeMinDirection ?? "NEUTRAL") as "BULLISH" | "BEARISH" | "NEUTRAL",
+      change: marketSignal?.impulse3m?.change ?? priceAction.threeMinChange ?? null,
+      percent: marketSignal?.impulse3m?.percent ?? priceAction.threeMinPercent ?? null,
+      strength: marketSignal?.impulse3m?.strength ?? (priceAction.threeMinDirection !== "NEUTRAL" ? "NORMAL" : "NONE"),
+      isReady: marketSignal?.impulse3m?.isReady ?? (priceHistory.length >= 4),
+    }),
+    [
+      marketSignal?.impulse3m?.direction,
+      marketSignal?.impulse3m?.change,
+      marketSignal?.impulse3m?.percent,
+      marketSignal?.impulse3m?.strength,
+      marketSignal?.impulse3m?.isReady,
+      priceAction.threeMinDirection,
+      priceAction.threeMinChange,
+      priceAction.threeMinPercent,
+      priceHistory.length,
+    ]
+  );
 
   const coreTargetBias: "BULLISH" | "BEARISH" | "NEUTRAL" =
     sniperDirection === "LONG"
@@ -1553,55 +1564,58 @@ export default function App() {
       ? liveRvolRatio >= 1.0
       : coreRowsHaveLiveVolume;
 
-  const sniperLiquidity =
-    sniperCoreRows.length === 0
-      ? {
-        state: "NOT_READY" as const,
-        score: 0,
-        reason:
-          "Four core option rows are not available.",
-      }
-      : liveRvolRatio !== null
-        ? liveRvolRatio >= 0.65
-          ? {
-            state: "HIGH" as const,
-            score: 100,
-            reason:
-              `Relative volume participation is verified (${liveRvolRatio.toFixed(2)}x RVOL${liveRvolLevel ? ` — ${liveRvolLevel}` : ""}).`,
-          }
-          : liveRvolRatio >= 0.35
+  const sniperLiquidity = useMemo(
+    () =>
+      sniperCoreRows.length === 0
+        ? {
+          state: "NOT_READY" as const,
+          score: 0,
+          reason:
+            "Four core option rows are not available.",
+        }
+        : liveRvolRatio !== null
+          ? liveRvolRatio >= 0.65
             ? {
-              state: "MEDIUM" as const,
-              score: 60,
+              state: "HIGH" as const,
+              score: 100,
               reason:
-                `Relative volume is moderate (${liveRvolRatio.toFixed(2)}x RVOL; >= 0.65x needed for HIGH liquidity).`,
+                `Relative volume participation is verified (${liveRvolRatio.toFixed(2)}x RVOL${liveRvolLevel ? ` — ${liveRvolLevel}` : ""}).`,
             }
-            : {
-              state: "LOW" as const,
-              score: 30,
-              reason:
-                `Relative volume is thin (${liveRvolRatio.toFixed(2)}x RVOL < 0.35x).`,
-            }
-        : coreRowsHaveLiveVolume
-          ? {
-            state: "HIGH" as const,
-            score: 100,
-            reason:
-              "All four core option contracts have live volume; participation proxy is HIGH.",
-          }
-          : sniperCoreRows.length >= 2
+            : liveRvolRatio >= 0.35
+              ? {
+                state: "MEDIUM" as const,
+                score: 60,
+                reason:
+                  `Relative volume is moderate (${liveRvolRatio.toFixed(2)}x RVOL; >= 0.65x needed for HIGH liquidity).`,
+              }
+              : {
+                state: "LOW" as const,
+                score: 30,
+                reason:
+                  `Relative volume is thin (${liveRvolRatio.toFixed(2)}x RVOL < 0.35x).`,
+              }
+          : coreRowsHaveLiveVolume
             ? {
-              state: "MEDIUM" as const,
-              score: 60,
+              state: "HIGH" as const,
+              score: 100,
               reason:
-                "Core option data is available but full volume participation is not confirmed.",
+                "All four core option contracts have live volume; participation proxy is HIGH.",
             }
-            : {
-              state: "LOW" as const,
-              score: 30,
-              reason:
-                "Insufficient live option volume participation.",
-            };
+            : sniperCoreRows.length >= 2
+              ? {
+                state: "MEDIUM" as const,
+                score: 60,
+                reason:
+                  "Core option data is available but full volume participation is not confirmed.",
+              }
+              : {
+                state: "LOW" as const,
+                score: 30,
+                reason:
+                  "Insufficient live option volume participation.",
+              },
+    [sniperCoreRows.length, liveRvolRatio, liveRvolLevel, coreRowsHaveLiveVolume]
+  );
 
   const breakoutRetestConfirmed = priceAction.breakoutRetest
     ? priceAction.breakoutRetest.state === "RETEST_CONFIRMED" ||
@@ -1711,8 +1725,34 @@ export default function App() {
             squeezeBonus:
               effectiveDualVwap.squeezeBonus ?? 0,
           }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [
+      sniperDirection,
+      sniperMarketRegime,
+      priceAction.fifteenMinDirection,
+      priceAction.fiveMinDirection,
+      liveImpulse3m,
+      atmOiAgreement.signal,
+      atmOiAgreement.confirmed,
+      atmOiAgreement.reason,
+      liveRvolRatio,
+      liveRvolLevel,
+      sniperVolumeConfirmed,
+      atmVwapConfirmation.bias,
+      atmVwapConfirmation.status,
+      fourLeg.direction,
+      fourLeg.availableLegs,
+      fourLeg.requiredLegs,
+      fourLegStability.isStable,
+      priceAction.breakoutRetest,
+      priceAction.breakout,
+      priceAction.breakdown,
+      breakoutRetestConfirmed,
+      sniperLiquidity,
+      sniperDataReady,
+      isDangerousMarket,
+      priceAction.cooldownRemainingSeconds,
+      effectiveDualVwap.squeezeBonus,
+    ]
   );
 
   debugLog(
@@ -1961,8 +2001,39 @@ export default function App() {
       sniperQuality: nextQuality,
       sniperTrigger: nextTrigger,
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engineEpoch]);
+  }, [
+    sniperAgreement,
+    sniperDirection,
+    sniperMarketRegime,
+    priceAction.fifteenMinDirection,
+    priceAction.fiveMinDirection,
+    priceAction.breakoutRetest,
+    priceAction.breakout,
+    priceAction.breakdown,
+    priceAction.cooldownRemainingSeconds,
+    priceAction.recentHigh,
+    priceAction.recentLow,
+    priceAction.atr,
+    liveImpulse3m,
+    atmOiAgreement.signal,
+    atmOiAgreement.confirmed,
+    atmOiAgreement.reason,
+    liveRvolRatio,
+    liveRvolLevel,
+    sniperVolumeConfirmed,
+    atmVwapConfirmation.bias,
+    atmVwapConfirmation.status,
+    fourLeg.direction,
+    fourLeg.availableLegs,
+    fourLeg.requiredLegs,
+    fourLegStability.isStable,
+    breakoutRetestConfirmed,
+    sniperLiquidity,
+    sniperDataReady,
+    isDangerousMarket,
+    effectiveDualVwap.squeezeBonus,
+    spotPrice,
+  ]);
 
   // ==========================================================
   // STEP 43.2 — SIGNAL PERSISTENCE & HYSTERESIS EVALUATION
@@ -2222,8 +2293,20 @@ export default function App() {
             agreementState: sniperAgreement?.state ?? null,
           })
         : null,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [
+      sniperDirection,
+      priceHistory,
+      spotPrice,
+      sniperTrigger?.entryPrice,
+      priceAction.atr,
+      priceAction.marketRegime,
+      priceAction.breakoutRetest,
+      latestSpotSample?.timestamp,
+      lastUpdate,
+      priceAction.timeframeAlignment,
+      sniperQuality?.score,
+      sniperAgreement?.state,
+    ]
   );
 
   // ==========================================================
@@ -2248,8 +2331,20 @@ export default function App() {
             straddle: effectiveStraddleMonitor,
           })
         : null,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [
+      sniperDirection,
+      spotPrice,
+      priceAction.atr,
+      priceAction.breakoutRetest,
+      sniperTrigger,
+      dataFreshness,
+      hasHardInvalidation,
+      sniperSwingStructure,
+      sniperAgreement?.state,
+      sniperQuality?.score,
+      effectiveDualVwap,
+      effectiveStraddleMonitor,
+    ]
   );
 
   // ==========================================================
@@ -2271,8 +2366,17 @@ export default function App() {
             hasHardInvalidation,
           })
         : null,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [
+      sniperDirection,
+      spotPrice,
+      atmStrike,
+      recommendedContract,
+      rows,
+      sniperExecutionPlan,
+      dataFreshness,
+      sniperTrigger?.triggerReady,
+      hasHardInvalidation,
+    ]
   );
 
   // ==========================================================
@@ -2335,8 +2439,22 @@ export default function App() {
         entryCutoffBlocked:
           Boolean(effectiveDualVwap.entryCutoffBlocked || isPastEntryCutoff),
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [engineEpoch]
+    [
+      sniperAgreement,
+      sniperDataReady,
+      sniperLiquidity,
+      sniperQuality,
+      sniperTrigger,
+      sniperExecutionPlan,
+      sniperOptionExecutionPlan,
+      isDangerousMarket,
+      priceAction.cooldownRemainingSeconds,
+      effectiveDualVwap,
+      effectiveStraddleMonitor,
+      updatedPersistence.isConfirmed,
+      updatedPersistence.requiredConfirmations,
+      isPastEntryCutoff,
+    ]
   );
 
   debugLog(
