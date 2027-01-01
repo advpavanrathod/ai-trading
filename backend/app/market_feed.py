@@ -20,7 +20,7 @@ from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
 from .auth import login
 from .config import settings
-from .market_session import IST, LIVE_START, is_market_closed
+from .market_session import IST, LIVE_START, is_market_closed, is_market_live
 from .oi_event_engine import detect_oi_event
 from .instruments import (
     get_atm_strike,
@@ -2169,7 +2169,7 @@ class OiFeedEngine:
     def _build_snapshot_payload(self, *, full_history: bool = False):
 
         now = time.time()
-        market_closed = is_market_closed()
+        market_closed = not is_market_live()
 
         engine_config = SignalEngineConfig(
             WEIGHT_5M_STRUCTURE=getattr(settings, "SIGNAL_WEIGHT_5M", 25.0),
@@ -2823,30 +2823,46 @@ class OiFeedEngine:
 
                     try:
                         timestamp = float(timestamp_raw) / 1000.0
-                        now_wall = time.time()
-                        if not math.isfinite(timestamp) or timestamp <= 0.0:
-                            timestamp = now_wall
-                        elif abs(now_wall - timestamp) > 15.0:
-                            if not is_market_closed():
-                                now_mono = time.monotonic()
-                                if self._ws_lag_started_mono <= 0.0:
-                                    self._ws_lag_started_mono = now_mono
-                                self._ws_fresh_since_mono = 0.0
-                                if (now_mono - self._last_spot_ts_lag_warn_ts) >= 60.0:
-                                    self._last_spot_ts_lag_warn_ts = now_mono
-                                    logger.warning(
-                                        "Dropping lagged NIFTY Spot WS tick: "
-                                        "ws_ts=%.2f wall=%.2f delta=%.1fs.",
-                                        timestamp,
-                                        now_wall,
-                                        now_wall - timestamp,
-                                    )
-                            return
                     except (
                         TypeError,
                         ValueError,
                     ):
-                        timestamp = time.time()
+                        now_mono = time.monotonic()
+                        if (now_mono - self._last_spot_ts_lag_warn_ts) >= 60.0:
+                            self._last_spot_ts_lag_warn_ts = now_mono
+                            logger.warning(
+                                "Dropping NIFTY Spot WS tick with unparseable exchange_timestamp=%r.",
+                                timestamp_raw,
+                            )
+                        return
+
+                    if not math.isfinite(timestamp) or timestamp <= 0.0:
+                        now_mono = time.monotonic()
+                        if (now_mono - self._last_spot_ts_lag_warn_ts) >= 60.0:
+                            self._last_spot_ts_lag_warn_ts = now_mono
+                            logger.warning(
+                                "Dropping NIFTY Spot WS tick with invalid exchange_timestamp=%r.",
+                                timestamp_raw,
+                            )
+                        return
+
+                    now_wall = time.time()
+                    if abs(now_wall - timestamp) > 15.0:
+                        if is_market_live():
+                            now_mono = time.monotonic()
+                            if self._ws_lag_started_mono <= 0.0:
+                                self._ws_lag_started_mono = now_mono
+                            self._ws_fresh_since_mono = 0.0
+                            if (now_mono - self._last_spot_ts_lag_warn_ts) >= 60.0:
+                                self._last_spot_ts_lag_warn_ts = now_mono
+                                logger.warning(
+                                    "Dropping lagged NIFTY Spot WS tick: "
+                                    "ws_ts=%.2f wall=%.2f delta=%.1fs.",
+                                    timestamp,
+                                    now_wall,
+                                    now_wall - timestamp,
+                                )
+                        return
 
                 else:
                     timestamp = time.time()
@@ -3014,33 +3030,55 @@ class OiFeedEngine:
                         float(timestamp_raw)
                         / 1000.0
                     )
-                    now_wall = time.time()
-                    if not math.isfinite(timestamp) or timestamp <= 0.0:
-                        timestamp = now_wall
-                    elif abs(now_wall - timestamp) > 15.0:
-                        if not is_market_closed():
-                            now_mono = time.monotonic()
-                            if self._ws_lag_started_mono <= 0.0:
-                                self._ws_lag_started_mono = now_mono
-                            self._ws_fresh_since_mono = 0.0
-                            if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
-                                state.last_ts_lag_warn_ts = now_mono
-                                logger.warning(
-                                    "Dropping lagged WS tick for %s %s (token=%s): "
-                                    "ws_ts=%.2f wall=%.2f delta=%.1fs.",
-                                    state.strike,
-                                    state.option_type,
-                                    token,
-                                    timestamp,
-                                    now_wall,
-                                    now_wall - timestamp,
-                                )
-                        return
                 except (
                     TypeError,
                     ValueError,
                 ):
-                    timestamp = time.time()
+                    now_mono = time.monotonic()
+                    if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
+                        state.last_ts_lag_warn_ts = now_mono
+                        logger.warning(
+                            "Dropping WS tick for %s %s (token=%s) with unparseable exchange_timestamp=%r.",
+                            state.strike,
+                            state.option_type,
+                            token,
+                            timestamp_raw,
+                        )
+                    return
+
+                if not math.isfinite(timestamp) or timestamp <= 0.0:
+                    now_mono = time.monotonic()
+                    if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
+                        state.last_ts_lag_warn_ts = now_mono
+                        logger.warning(
+                            "Dropping WS tick for %s %s (token=%s) with invalid exchange_timestamp=%r.",
+                            state.strike,
+                            state.option_type,
+                            token,
+                            timestamp_raw,
+                        )
+                    return
+
+                now_wall = time.time()
+                if abs(now_wall - timestamp) > 15.0:
+                    if is_market_live():
+                        now_mono = time.monotonic()
+                        if self._ws_lag_started_mono <= 0.0:
+                            self._ws_lag_started_mono = now_mono
+                        self._ws_fresh_since_mono = 0.0
+                        if (now_mono - state.last_ts_lag_warn_ts) >= 60.0:
+                            state.last_ts_lag_warn_ts = now_mono
+                            logger.warning(
+                                "Dropping lagged WS tick for %s %s (token=%s): "
+                                "ws_ts=%.2f wall=%.2f delta=%.1fs.",
+                                state.strike,
+                                state.option_type,
+                                token,
+                                timestamp,
+                                now_wall,
+                                now_wall - timestamp,
+                            )
+                    return
 
             else:
                 timestamp = time.time()
@@ -4130,7 +4168,7 @@ class OiFeedEngine:
             if (
                 not self.websocket_connected
                 and not self._stop.is_set()
-                and not is_market_closed()
+                and is_market_live()
             ):
                 now_reconnect = time.monotonic()
                 if now_reconnect >= self._next_ws_reconnect_ts:
@@ -4150,7 +4188,7 @@ class OiFeedEngine:
             elif (
                 self.websocket_connected
                 and not self._stop.is_set()
-                and not is_market_closed()
+                and is_market_live()
             ):
                 now_mono = time.monotonic()
                 if self._ws_lag_started_mono > 0.0:

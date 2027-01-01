@@ -81,7 +81,7 @@ class TestUpgrades(unittest.TestCase):
         feed._record_option_snapshot(ce, Snapshot(ts=t1, ltp=120.0, oi=950_000.0, volume=40_000.0))
         feed._record_option_snapshot(pe, Snapshot(ts=t1, ltp=95.0, oi=1_080_000.0, volume=50_000.0))
 
-        with patch("app.market_feed.is_market_closed", return_value=False):
+        with patch("app.market_feed.is_market_live", return_value=True):
             payload = feed._build_snapshot_payload()
 
         self.assertIn("dualVwapConfirmation", payload)
@@ -1235,7 +1235,7 @@ class TestUpgrades(unittest.TestCase):
             )
 
             with patch("app.market_feed.TRADE_JOURNAL_PATH", csv_path), \
-                 patch("app.market_feed.is_market_closed", return_value=False), \
+                 patch("app.market_feed.is_market_live", return_value=True), \
                  patch("app.market_feed.evaluate_market_signal", return_value=low_score_sig):
                 feed._build_snapshot_payload()
 

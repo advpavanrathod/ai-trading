@@ -4472,7 +4472,8 @@ export default function App() {
         priceAction={priceAction}
         snapshotLabel={snapshotLabel}
         sniperReady={sniperDecision.triggerReady}
-        marketClosed={isMarketClosedOrPost}
+        marketClosed={isMarketClosedOrPost || isPreOpen}
+        isStale={Boolean(dataFreshness && !dataFreshness.isActionable)}
         dualVwapPass={
           effectiveDualVwap.status === "PASS" ||
           isEarlyMomentumSidewaysBypass({

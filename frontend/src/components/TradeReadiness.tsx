@@ -11,11 +11,12 @@ type MarketState =
   | "MIXED"
   | "WAIT";
 
-type Readiness = "WAIT" | "WATCH" | "ALIGNED_GATED" | "READY";
+type Readiness = "WAIT" | "WATCH" | "ALIGNED_GATED" | "READY" | "DATA_NOT_READY";
 
 interface TradeReadinessOptions {
   sniperReady?: boolean;
   marketClosed?: boolean;
+  isStale?: boolean;
   dualVwapPass?: boolean;
   straddleBlocked?: boolean;
   entryCutoffBlocked?: boolean;
@@ -435,6 +436,7 @@ function calculateTradeReadiness(
   const {
     sniperReady = true,
     marketClosed = false,
+    isStale = false,
     dualVwapPass = true,
     straddleBlocked = false,
     entryCutoffBlocked = false,
@@ -548,7 +550,36 @@ function calculateTradeReadiness(
   if (marketClosed) {
     return {
       readiness: "WAIT",
-      reason: "WAIT — Market is closed.",
+      reason: "WAIT — Market is closed or pre-open.",
+      confidence,
+
+      oneMinBias: oneMin.bias,
+      fiveMinBias: fiveMin.bias,
+      oneMinStrength: oneMin.strength,
+      fiveMinStrength: fiveMin.strength,
+
+      ceBullish: chain.ceBullish,
+      ceBearish: chain.ceBearish,
+
+      peBullish: chain.peBullish,
+      peBearish: chain.peBearish,
+
+      timeframeAgreement,
+      optionChainAgreement:
+        chain.agreement,
+      atmAgreement,
+
+      priceActionConfirmed,
+
+      weightedScore,
+      activeContracts,
+    };
+  }
+
+  if (isStale) {
+    return {
+      readiness: "DATA_NOT_READY",
+      reason: "DATA NOT READY — Live market data feed is stale.",
       confidence,
 
       oneMinBias: oneMin.bias,
@@ -821,6 +852,12 @@ function ReadinessBadge({
       color: "#f8d7da",
     },
 
+    DATA_NOT_READY: {
+      label: "⚪ DATA NOT READY",
+      background: "rgba(134, 142, 150, 0.20)",
+      color: "#ced4da",
+    },
+
     WATCH: {
       label: "🟡 WATCH",
       background: "#664d03",
@@ -900,6 +937,7 @@ export function TradeReadiness({
   snapshotLabel,
   sniperReady = true,
   marketClosed = false,
+  isStale = false,
   dualVwapPass = true,
   straddleBlocked = false,
   entryCutoffBlocked = false,
@@ -913,6 +951,7 @@ export function TradeReadiness({
   snapshotLabel: string;
   sniperReady?: boolean;
   marketClosed?: boolean;
+  isStale?: boolean;
   dualVwapPass?: boolean;
   straddleBlocked?: boolean;
   entryCutoffBlocked?: boolean;
@@ -928,6 +967,7 @@ export function TradeReadiness({
     {
       sniperReady,
       marketClosed,
+      isStale,
       dualVwapPass,
       straddleBlocked,
       entryCutoffBlocked,

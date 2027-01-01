@@ -335,7 +335,12 @@ export function SniperDecisionPanel({
   const closedDecisionReason =
     "Market is closed — live signals paused until 09:15 IST.";
 
-  const stateColor = getStateColor(decision.state);
+  const agreement = decision.agreement;
+  const liquidity = decision.liquidity ?? agreement?.liquidity;
+  const isDataStale = Boolean(dataFreshness && !dataFreshness.isActionable);
+  const effectiveState: SniperDecisionResult["state"] =
+    isMarketClosed || isDataStale ? "DATA_NOT_READY" : decision.state;
+  const stateColor = getStateColor(effectiveState);
 
   const directionColor =
     decision.direction === "LONG"
@@ -344,15 +349,14 @@ export function SniperDecisionPanel({
         ? "#e03131"
         : "#adb5bd";
 
-  const agreement = decision.agreement;
-  const liquidity = decision.liquidity ?? agreement?.liquidity;
-  const isDataStale = Boolean(dataFreshness && !dataFreshness.isActionable);
   const liquidityColor = isDataStale
     ? "#868e96"
     : getLiquidityColor(liquidity?.state);
   const opt = optionPlan ?? decision.optionExecutionPlan;
   const isSniperReady =
-    decision.state === "TRADE_READY" || Boolean(decision.triggerReady);
+    !isMarketClosed &&
+    !isDataStale &&
+    (decision.state === "TRADE_READY" || Boolean(decision.triggerReady));
   const hasDirectionConflict = Boolean(
     recommendedContract &&
     (decision.direction === null ||
@@ -463,12 +467,12 @@ export function SniperDecisionPanel({
               padding: "8px 16px",
               borderRadius: 999,
               background: stateColor,
-              color: decision.state === "AVOID" ? "#ffffff" : "#111",
+              color: effectiveState === "AVOID" ? "#ffffff" : "#111",
               fontWeight: 800,
               fontSize: 14,
             }}
           >
-            {getStateLabel(decision.state)}
+            {getStateLabel(effectiveState)}
           </div>
         </div>
       </div>

@@ -13,7 +13,7 @@ class WsResilienceTests(unittest.TestCase):
             engine._stop.set()
 
         with (
-            patch("app.market_feed.is_market_closed", return_value=False),
+            patch("app.market_feed.is_market_live", return_value=True),
             patch.object(engine, "_recompute_strikes", new_callable=AsyncMock),
             patch.object(engine, "_poll_once", side_effect=stop_after_poll),
             patch.object(engine, "_save_session_cache"),
