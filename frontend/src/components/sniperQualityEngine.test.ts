@@ -238,15 +238,53 @@ describe("sniperQualityEngine", () => {
     expect(sidewaysResult.triggerReady).toBe(false);
   });
 
-  it("does not qualify a sideways market", () => {
+  it("does not qualify a sideways market without EARLY_MOMENTUM confirmation", () => {
+    const result = calculateSniperQuality(
+      baseInput({
+        marketRegime: "SIDEWAYS",
+        volumeRatio: 0.9,
+        volumeConfirmed: false,
+      })
+    );
+
+    expect(result.state).toBe("WATCH");
+    expect(result.triggerReady).toBe(false);
+  });
+
+  it("qualifies a sideways market under strict EARLY_MOMENTUM bypass (score >= 85)", () => {
     const result = calculateSniperQuality(
       baseInput({
         marketRegime: "SIDEWAYS",
       })
     );
 
-    expect(result.state).toBe("WATCH");
-    expect(result.triggerReady).toBe(false);
+    expect(result.state).toBe("QUALIFIED");
+    expect(result.triggerReady).toBe(true);
+    expect(result.score).toBe(85);
+  });
+
+  it("allows early 3M impulse when 5M is NEUTRAL and 15M is NEUTRAL, but blocks opposing 15M", () => {
+    const neutral15m = calculateSniperQuality(
+      baseInput({
+        momentum5m: "NEUTRAL",
+        impulse3m: "BULLISH",
+        structure15m: "NEUTRAL",
+      })
+    );
+    const neutralFactor = neutral15m.factors.find((f) => f.key === "MOMENTUM_5M");
+    expect(neutralFactor?.status).toBe("PASS");
+    expect(neutralFactor?.points).toBe(15);
+
+    const opposing15m = calculateSniperQuality(
+      baseInput({
+        momentum5m: "NEUTRAL",
+        impulse3m: "BULLISH",
+        structure15m: "BEARISH",
+      })
+    );
+    const opposingFactor = opposing15m.factors.find((f) => f.key === "MOMENTUM_5M");
+    expect(opposingFactor?.status).toBe("NEUTRAL");
+    expect(opposingFactor?.points).toBe(0);
   });
 
   it("does not qualify neutral OI signal", () => {

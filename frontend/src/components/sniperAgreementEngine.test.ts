@@ -143,14 +143,34 @@ describe("sniperAgreementEngine", () => {
     expect(result.legs.find((l) => l.key === "OI_PRICE")?.status).toBe("NEUTRAL");
   });
 
-  it("rejects a sideways market through the regime leg", () => {
+  it("rejects a sideways market when EARLY_MOMENTUM confirmation is incomplete", () => {
     const result = calculateSniperAgreement({
       ...baseInput(),
       marketRegime: "SIDEWAYS",
+      volumeRatio: 0.9,
+      volumeConfirmed: false,
     });
 
     expect(result.state).toBe("WATCH");
     expect(result.legs.find((l) => l.key === "MARKET_REGIME")?.status).toBe("NEUTRAL");
+  });
+
+  it("allows EARLY_MOMENTUM bypass when MARKET_REGIME is SIDEWAYS or STRUCTURE_15M is NEUTRAL with score >= 85", () => {
+    const sidewaysBypass = calculateSniperAgreement({
+      ...baseInput(),
+      marketRegime: "SIDEWAYS",
+    });
+    expect(sidewaysBypass.state).toBe("SNIPER_ARMED");
+    expect(sidewaysBypass.score).toBe(85);
+    expect(sidewaysBypass.agreementCount).toBe(7);
+
+    const neutral15mBypass = calculateSniperAgreement({
+      ...baseInput(),
+      structure15m: "NEUTRAL",
+    });
+    expect(neutral15mBypass.state).toBe("SNIPER_ARMED");
+    expect(neutral15mBypass.score).toBe(90);
+    expect(neutral15mBypass.agreementCount).toBe(7);
   });
 
   it("can infer ATM CE/PE OI agreement without inventing a signal", () => {

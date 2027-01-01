@@ -1,5 +1,8 @@
 import type { OiSignal } from "../types";
-import { SNIPER_LEG_WEIGHTS } from "./sniperAgreementEngine";
+import {
+  SNIPER_AGREEMENT_CONFIG,
+  SNIPER_LEG_WEIGHTS,
+} from "./sniperAgreementEngine";
 
 export { SNIPER_LEG_WEIGHTS };
 
@@ -481,6 +484,11 @@ export function calculateSniperQuality(
 
   const partialMomentumPoints = Math.ceil(w.MOMENTUM_5M / 2);
 
+  const structureOpposes =
+    structure15m !== "UNKNOWN" &&
+    structure15m !== "NEUTRAL" &&
+    !structureMatches;
+
   if (
     momentum5m !== "UNKNOWN" &&
     momentum5m !== "NEUTRAL" &&
@@ -528,7 +536,7 @@ export function calculateSniperQuality(
       score += w.MOMENTUM_5M;
     }
   } else if (momentum5m === "NEUTRAL") {
-    if (impulse3mMatches && structureMatches) {
+    if (impulse3mMatches && !structureOpposes) {
       factors.push(
         makeFactor(
           "MOMENTUM_5M",
@@ -541,7 +549,7 @@ export function calculateSniperQuality(
       );
 
       score += w.MOMENTUM_5M;
-    } else if (impulse3mMatches && !structureMatches) {
+    } else if (impulse3mMatches && structureOpposes) {
       factors.push(
         makeFactor(
           "MOMENTUM_5M",
@@ -903,6 +911,19 @@ export function calculateSniperQuality(
     oiPriceConfirmed &&
     oiSupportsDirection(direction, oiSignal);
 
+  const volumeRatioHigh =
+    typeof volRatio === "number" &&
+    Number.isFinite(volRatio) &&
+    volRatio >= 1.5;
+
+  const earlyMomentumSidewaysBypass =
+    marketRegime === "SIDEWAYS" &&
+    oiConfirmedForQualification &&
+    fourLegMatches &&
+    vwapMatches &&
+    (volumeIsGood || volumeRatioHigh) &&
+    score >= SNIPER_AGREEMENT_CONFIG.EARLY_MOMENTUM_MIN_SCORE;
+
   /*
    * Qualification requires:
    *
@@ -915,7 +936,7 @@ export function calculateSniperQuality(
   const qualifies =
     agreementState === "SNIPER_ARMED" &&
     agreementCount >= 7 &&
-    marketRegime !== "SIDEWAYS" &&
+    (marketRegime !== "SIDEWAYS" || earlyMomentumSidewaysBypass) &&
     !hasBlockingFailure &&
     oiConfirmedForQualification &&
     liquidity.state === "HIGH" &&
@@ -954,7 +975,7 @@ export function calculateSniperQuality(
     );
   }
 
-  if (marketRegime === "SIDEWAYS") {
+  if (marketRegime === "SIDEWAYS" && !earlyMomentumSidewaysBypass) {
     watchReasons.push(
       "market regime is SIDEWAYS"
     );

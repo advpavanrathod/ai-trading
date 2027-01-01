@@ -634,9 +634,11 @@ export function SniperDecisionPanel({
               : "—"
           }
           valueColor={
-            agreement && agreement.agreementCount >= agreement.requiredAgreement
+            agreement?.state === "SNIPER_ARMED"
               ? "#20c997"
-              : "#f59f00"
+              : agreement?.state === "AVOID"
+                ? "#e03131"
+                : "#f59f00"
           }
         />
 

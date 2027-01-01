@@ -230,6 +230,12 @@ export const SNIPER_AGREEMENT_CONFIG = {
 
   ARM_SCORE: 75,
 
+  /**
+   * Minimum score required for an EARLY_MOMENTUM bypass when
+   * MARKET_REGIME or STRUCTURE_15M is NEUTRAL (never FAIL).
+   */
+  EARLY_MOMENTUM_MIN_SCORE: 85,
+
   MIN_LIQUIDITY: "HIGH" as const,
 
   MAX_VERTICAL_VOLUME_RATIO: 4.5,
@@ -241,7 +247,10 @@ export const SNIPER_AGREEMENT_CONFIG = {
   /**
    * These four legs are mandatory directional gates.
    *
-   * They must PASS before SNIPER_ARMED is allowed.
+   * They must PASS before SNIPER_ARMED is allowed, except that
+   * MARKET_REGIME / STRUCTURE_15M may be NEUTRAL under strict
+   * EARLY_MOMENTUM confirmation (OI_PRICE + FOUR_LEG_STABILITY +
+   * ATM_VWAP + VOLUME passing and score >= EARLY_MOMENTUM_MIN_SCORE).
    */
   CRITICAL_LEGS: [
     "MARKET_REGIME",
@@ -980,20 +989,49 @@ export function calculateSniperAgreement(
    * This prevents a misleading 7/8 setup from arming
    * when the missing leg is actually a core directional gate.
    */
+  const legByKey = new Map<AgreementLegKey, AgreementLeg>(
+    legs.map((leg) => [leg.key, leg])
+  );
+
+  const oiLeg = legByKey.get("OI_PRICE");
+  const fourLeg = legByKey.get("FOUR_LEG_STABILITY");
+  const vwapLeg = legByKey.get("ATM_VWAP");
+  const volumeLeg = legByKey.get("VOLUME");
+  const volumeRatioOk =
+    typeof input.volumeRatio === "number" &&
+    Number.isFinite(input.volumeRatio) &&
+    input.volumeRatio >= 1.5;
+
+  const earlyMomentumBypassEligible =
+    oiLeg?.status === "PASS" &&
+    fourLeg?.status === "PASS" &&
+    vwapLeg?.status === "PASS" &&
+    (volumeLeg?.status === "PASS" || volumeRatioOk) &&
+    score >= SNIPER_AGREEMENT_CONFIG.EARLY_MOMENTUM_MIN_SCORE;
+
   const criticalLegs =
     SNIPER_AGREEMENT_CONFIG.CRITICAL_LEGS.map(
-      (key) =>
-        legs.find(
-          (leg) => leg.key === key
-        )
+      (key) => legByKey.get(key)
     );
 
+  const isCriticalLegBlocked = (
+    leg: AgreementLeg | undefined
+  ): boolean => {
+    if (!leg) return true;
+    if (leg.status === "PASS") return false;
+    if (
+      (leg.key === "MARKET_REGIME" ||
+        leg.key === "STRUCTURE_15M") &&
+      leg.status === "NEUTRAL" &&
+      earlyMomentumBypassEligible
+    ) {
+      return false;
+    }
+    return true;
+  };
+
   const criticalFailure =
-    criticalLegs.some(
-      (leg) =>
-        !leg ||
-        leg.status !== "PASS"
-    );
+    criticalLegs.some(isCriticalLegBlocked);
 
   /**
    * Human-readable critical reasons.
@@ -1004,7 +1042,7 @@ export function calculateSniperAgreement(
         leg
       ): leg is AgreementLeg =>
         Boolean(leg) &&
-        leg?.status !== "PASS"
+        isCriticalLegBlocked(leg)
     )
     .map(
       (leg) =>
